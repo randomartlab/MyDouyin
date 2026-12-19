@@ -55,7 +55,7 @@ func init() {
 	reg, err := plugin.NewRegistry(plugin.RegistryOptions{})
 	if err == nil {
 		defaultPluginReg = reg
-		for _, m := range reg.Manifests() {
+		for _, m := range reg.ContentManifests() {
 			internPluginManifest(m)
 		}
 	}
@@ -295,7 +295,7 @@ func (a *app) ensurePluginRegistry() *plugin.Registry {
 	}
 	a.modes.reg = a.pluginReg
 	if a.pluginReg != nil {
-		for _, m := range a.pluginReg.Manifests() {
+		for _, m := range a.pluginReg.ContentManifests() {
 			internPluginManifest(m)
 		}
 	}
@@ -307,7 +307,7 @@ func (a *app) pluginManifests() []plugin.Manifest {
 	if reg == nil {
 		return nil
 	}
-	ms := reg.Manifests()
+	ms := reg.ContentManifests()
 	for _, m := range ms {
 		internPluginManifest(m)
 	}

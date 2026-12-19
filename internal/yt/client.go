@@ -1029,6 +1029,25 @@ func (c *Client) fetchIOSCaptionTracks(ctx context.Context, videoID string) []Su
 	return parseCaptions(doc)
 }
 
+// FetchAdvertisedSubtitles reads exactly the supplied track and never invokes
+// the multi-client fallback used by FetchSubtitles.
+func (c *Client) FetchAdvertisedSubtitles(ctx context.Context, track SubtitleTrack) ([]SubtitleCue, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(track.BaseURL) == "" {
+		return nil, nil
+	}
+	cues := c.tryFetchSubtitleURL(ctx, track.BaseURL, DefaultUA)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(cues) == 0 {
+		return nil, errors.New("yt: 无法读取所选字幕轨")
+	}
+	return cues, nil
+}
+
 func (c *Client) FetchSubtitles(ctx context.Context, track SubtitleTrack) ([]SubtitleCue, error) {
 	if strings.TrimSpace(track.BaseURL) == "" {
 		return nil, nil

@@ -20,23 +20,24 @@ type resolvedHook struct {
 }
 
 type pluginHooks struct {
-	channels        resolvedHook
-	homeFeed        resolvedHook
-	browseCatalog   resolvedHook
-	suggest         resolvedHook
-	shortDramaFeed  resolvedHook
-	watchCalendar   resolvedHook
-	detail          resolvedHook
-	episodes        resolvedHook
-	allEpisodes     resolvedHook
-	resolveEpisode  resolvedHook
-	resolveLine     resolvedHook
-	resolvePlayable resolvedHook
-	danmaku         resolvedHook
-	aiSearch        resolvedHook
-	authStatus      resolvedHook
-	importCookie    resolvedHook
-	logout          resolvedHook
+	transcriptPolicy resolvedHook
+	channels         resolvedHook
+	homeFeed         resolvedHook
+	browseCatalog    resolvedHook
+	suggest          resolvedHook
+	shortDramaFeed   resolvedHook
+	watchCalendar    resolvedHook
+	detail           resolvedHook
+	episodes         resolvedHook
+	allEpisodes      resolvedHook
+	resolveEpisode   resolvedHook
+	resolveLine      resolvedHook
+	resolvePlayable  resolvedHook
+	danmaku          resolvedHook
+	aiSearch         resolvedHook
+	authStatus       resolvedHook
+	importCookie     resolvedHook
+	logout           resolvedHook
 }
 
 type compiledPlugin struct {
@@ -82,6 +83,9 @@ func compilePluginFS(m Manifest, fsys fs.FS) (*compiledPlugin, error) {
 		Resolve: cp.resolveModule,
 	}
 	cp.hooks = resolveAllHooks(linked)
+	if m.IsPlayerExtension() && !cp.hooks.transcriptPolicy.ok {
+		return nil, errors.New("player_transcript_v1 requires transcriptPolicy")
+	}
 	return cp, nil
 }
 
@@ -97,23 +101,24 @@ func resolveOneHook(mod *moejs.Module, name string) resolvedHook {
 
 func resolveAllHooks(mod *moejs.Module) pluginHooks {
 	return pluginHooks{
-		channels:        resolveOneHook(mod, "channels"),
-		homeFeed:        resolveOneHook(mod, "homeFeed"),
-		browseCatalog:   resolveOneHook(mod, "browseCatalog"),
-		suggest:         resolveOneHook(mod, "suggest"),
-		shortDramaFeed:  resolveOneHook(mod, "shortDramaFeed"),
-		watchCalendar:   resolveOneHook(mod, "watchCalendar"),
-		detail:          resolveOneHook(mod, "detail"),
-		episodes:        resolveOneHook(mod, "episodes"),
-		allEpisodes:     resolveOneHook(mod, "allEpisodes"),
-		resolveEpisode:  resolveOneHook(mod, "resolveEpisode"),
-		resolveLine:     resolveOneHook(mod, "resolveLine"),
-		resolvePlayable: resolveOneHook(mod, "resolvePlayable"),
-		danmaku:         resolveOneHook(mod, "danmaku"),
-		aiSearch:        resolveOneHook(mod, "aiSearch"),
-		authStatus:      resolveOneHook(mod, "authStatus"),
-		importCookie:    resolveOneHook(mod, "importCookie"),
-		logout:          resolveOneHook(mod, "logout"),
+		transcriptPolicy: resolveOneHook(mod, "transcriptPolicy"),
+		channels:         resolveOneHook(mod, "channels"),
+		homeFeed:         resolveOneHook(mod, "homeFeed"),
+		browseCatalog:    resolveOneHook(mod, "browseCatalog"),
+		suggest:          resolveOneHook(mod, "suggest"),
+		shortDramaFeed:   resolveOneHook(mod, "shortDramaFeed"),
+		watchCalendar:    resolveOneHook(mod, "watchCalendar"),
+		detail:           resolveOneHook(mod, "detail"),
+		episodes:         resolveOneHook(mod, "episodes"),
+		allEpisodes:      resolveOneHook(mod, "allEpisodes"),
+		resolveEpisode:   resolveOneHook(mod, "resolveEpisode"),
+		resolveLine:      resolveOneHook(mod, "resolveLine"),
+		resolvePlayable:  resolveOneHook(mod, "resolvePlayable"),
+		danmaku:          resolveOneHook(mod, "danmaku"),
+		aiSearch:         resolveOneHook(mod, "aiSearch"),
+		authStatus:       resolveOneHook(mod, "authStatus"),
+		importCookie:     resolveOneHook(mod, "importCookie"),
+		logout:           resolveOneHook(mod, "logout"),
 	}
 }
 

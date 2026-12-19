@@ -61,7 +61,7 @@ func TestGlobalDefaultSpeedDouyinAndPersistence(t *testing.T) {
 	}
 
 	// Temporary adjustment via keyboard shortcut (keySpeed) -> autoNext resets to 2x.
-	a.keySpeed(1.25)
+	a.keySpeed(1.25, time.Now())
 	if a.speedOf(modeDouyin) != 1.25 {
 		t.Fatalf("keySpeed temp = %g, want 1.25", a.speedOf(modeDouyin))
 	}

@@ -427,7 +427,15 @@ func newTVTestApp(t *testing.T, svc tvbox.Service) (*app, *ui.Tester, *tvOpened)
 	})
 	a.openHubLog()
 	tt := newTester(a)
-	t.Cleanup(func() { a.tvClose() })
+	t.Cleanup(func() {
+		a.tvClose()
+		if err := a.hub.Flush(); err != nil {
+			t.Error(err)
+		}
+		if err := a.flushSettings(); err != nil {
+			t.Error(err)
+		}
+	})
 	return a, tt, opened
 }
 

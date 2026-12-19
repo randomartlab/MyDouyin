@@ -26,6 +26,7 @@ import (
 	"github.com/egoist/mygo/audio"
 	"github.com/egoist/mygo/ui"
 
+	"douyin/internal/aisub"
 	"douyin/internal/bili"
 	"douyin/internal/dy"
 	"douyin/internal/fq"
@@ -660,6 +661,7 @@ type app struct {
 	settingsKeyBox           ui.Handle       // focus handle for 快捷键 search input
 	settingsKeyScope         string          // active scope filter pill on 快捷键 ("", "all", "window", "player", "short", "hongguo", "bili", "fanqie")
 	settingsAISubOpen        bool            // collapsible AI 实时字幕接口 panel
+	settingsDigestModelsOpen bool            // collapsible 视频摘录模型 panel
 	settingsTVAdvOpen        bool            // collapsible MyTV 高级 · TMDB 与安卓源引擎 panel
 	settingsExtAdvOpen       bool            // collapsible 外部播放器高级选项 panel
 	settingsCompOpen         bool            // collapsible 客厅电视伴侣 panel
@@ -673,6 +675,7 @@ type app struct {
 	saved                    settings    // latest settings queued for disk
 	settingsSave             settingsWriter
 	backup                   backupState // the settings' 备份 page (#189)
+	digest                   digestState // current in-memory video transcript; never persisted
 
 	hub     *hub.Log   // the cross-mode watch timeline and recent searches (hub_ui.go)
 	hubUI   hubUIState // its 历史 / 全部来源搜索 panel
@@ -738,6 +741,12 @@ type app struct {
 	subtitleLang         string
 	subtitleOpen         bool
 	aiSub                aiSubState
+	digestModels         aisub.DigestModels
+	digestASRSessionKeys map[string]string
+	digestChatSessionKey string
+	digestSecrets        digestSecretBackend
+	digestSecretBusy     bool
+	digestModelsForm     *digestModelsForm
 	fetchSubtitle        func(string) ([]tiktok.SubtitleCue, error)
 	translateCues        func([]tiktok.SubtitleCue, string) ([]tiktok.SubtitleCue, error)
 	translateText        func(string, string) (string, error)
@@ -2277,7 +2286,7 @@ const speedSettle = 120 * time.Millisecond
 
 // keySpeed records the speed a key chose; settleSpeed plays it once the
 // presses stop.
-func (a *app) keySpeed(s float64) {
+func (a *app) keySpeed(s float64, now time.Time) {
 	cs := clampSpeed(s)
 	if int(a.mode) >= 0 && int(a.mode) < modeCount {
 		a.speeds[a.mode] = cs
@@ -2288,7 +2297,7 @@ func (a *app) keySpeed(s float64) {
 		}
 		a.pluginSpeeds[a.resolvePluginID(a.mode)] = cs
 	}
-	a.speedDue = time.Now().Add(speedSettle)
+	a.speedDue = now.Add(speedSettle)
 }
 
 // settleSpeed plays the speed the keys chose once speedSettle has passed
@@ -2297,7 +2306,7 @@ func (a *app) settleSpeed(c *ui.Context) {
 	if a.speedDue.IsZero() {
 		return
 	}
-	if wait := time.Until(a.speedDue); wait > 0 {
+	if wait := a.speedDue.Sub(c.Now()); wait > 0 {
 		c.After(wait)
 		return
 	}
@@ -5764,6 +5773,7 @@ func Run() error {
 		a.win.OnClose(func(e *mygo.CloseEvent) {
 			if a.keepInTray() {
 				e.PreventDefault()
+				a.closeVideoDigest()
 				a.hideToTray()
 			}
 		})
@@ -5786,6 +5796,7 @@ func Run() error {
 		a.followWhileMinimized(a.win)
 		a.win.OnMinimize(func() { a.post(a.minimizedToTray) }) // out of the minimize's own messages
 		a.win.OnClosed(func() {
+			a.closeVideoDigest()
 			// Flush settings immediately before closing players and WebViews
 			// so a slow teardown hitting stopGrace cannot drop pending changes (#504).
 			if err := a.flushSettings(); err != nil {

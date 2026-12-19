@@ -192,6 +192,12 @@ func (a *app) biliSubtitleMenu(c *ui.Context, bp *biliPlayer) {
 		if allowAI {
 			a.aiSubMenuItems(c, "bili-sub", func() { bp.subtitleOpen = false }, func() { a.biliSelectSubtitle(bp, -1) })
 		}
+		if a.mode == modeBili && bp.owner == nil && bp.pgc == nil && bp.currentCID() > 0 && bili.ExtractBVID(bp.video.BVID) == bp.video.BVID && strings.HasPrefix(bp.shareLink(), "https://www.bilibili.com/video/") {
+			if id := a.transcriptMenu(c); id != "" {
+				bp.subtitleOpen = false
+				a.openBiliDigest(id, bp)
+			}
+		}
 		a.subtitleSizeRow(c, "bili-sub-size")
 	})
 }

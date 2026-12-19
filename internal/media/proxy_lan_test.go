@@ -71,11 +71,28 @@ func TestExposeLANProxyServesPlaylistsAtLANAddress(t *testing.T) {
 
 	t.Run("loopback target", func(t *testing.T) { check(t, "127.0.0.1:49152", "127.0.0.1") })
 	t.Run("LAN target", func(t *testing.T) {
-		ip, err := lanIPFor("")
-		if err != nil || net.ParseIP(ip).IsLoopback() {
-			t.Skipf("no LAN route: %q %v", ip, err)
+		// The default multicast route can select a VPN rather than the LAN.
+		interfaces, err := net.Interfaces()
+		if err != nil {
+			t.Fatal(err)
 		}
-		check(t, "", ip)
+		for _, iface := range interfaces {
+			if iface.Flags&net.FlagUp == 0 || iface.Flags&(net.FlagLoopback|net.FlagPointToPoint) != 0 {
+				continue
+			}
+			addrs, err := iface.Addrs()
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, addr := range addrs {
+				ip, _, err := net.ParseCIDR(addr.String())
+				if err == nil && ip.To4() != nil && ip.IsGlobalUnicast() {
+					check(t, ip.String(), ip.String())
+					return
+				}
+			}
+		}
+		t.Skip("no directly attached LAN IPv4 address")
 	})
 	if host, _, _ := net.SplitHostPort(lanProxy.addr); net.ParseIP(host).IsLoopback() {
 		t.Fatalf("LAN proxy listens on loopback only: %s", lanProxy.addr)

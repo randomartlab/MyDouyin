@@ -1739,6 +1739,10 @@ func (a *app) ytStage(c *ui.Context, y *ytApp, yp *ytPlayer) {
 func (a *app) ytControlsBar(c *ui.Context, yp *ytPlayer, at, dur time.Duration, alpha float32) {
 	ui.Column(c.Key("yt-hud")).Absolute().Left(0).Right(0).Bottom(0).Padding(22, 14, 10, 14).Gap(6).
 		Gradient(ui.RGBA(0, 0, 0, 0), ui.RGBA(0, 0, 0, 0.82), 180).Opacity(alpha).ZIndex(16).Children(func() {
+		if a.mode == modeYouTube && yp.session != nil && !yp.isLive() && yp.video.ID != "" && a.digestShortcut(c) {
+			yp.subtitleOpen = false
+			a.openYTDigest("video-digest", yp)
+		}
 		// Scrubber bar with chapter markers.
 		frac := float32(0)
 		if yp.dragging {
@@ -2044,6 +2048,12 @@ func (a *app) ytStagePopovers(c *ui.Context, yp *ytPlayer) bool {
 						a.preferNativeSubtitles(key)
 						a.ytSelectSubtitle(yp, i)
 					}
+				}
+			}
+			if a.mode == modeYouTube && a.yt != nil && a.yt.player == yp && yp.session != nil && !yp.isLive() {
+				if id := a.transcriptMenu(c); id != "" {
+					yp.subtitleOpen = false
+					a.openYTDigest(id, yp)
 				}
 			}
 			a.aiSubMenuItems(c, "yt-sub", func() { yp.subtitleOpen = false }, func() { a.ytSelectSubtitle(yp, -1) })

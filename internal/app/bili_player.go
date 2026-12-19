@@ -2498,6 +2498,10 @@ func (a *app) biliControls(c *ui.Context, bp *biliPlayer, at, dur time.Duration,
 		col.PassThrough()
 	}
 	col.Children(func() {
+		if inMain && a.mode == modeBili && bp.currentCID() > 0 && bp.video.BVID != "" && a.digestShortcut(c) {
+			bp.subtitleOpen = false
+			a.openBiliDigest("video-digest", bp)
+		}
 		a.biliProgress(c, bp, at, dur)
 		ui.Row(c).Height(44).PaddingX(10).Gap(4).AlignItems(ui.Center).Children(func() {
 			icon, label := iconPause, "暂停"

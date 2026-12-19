@@ -2962,7 +2962,7 @@ func TestSpeedIndicator(t *testing.T) {
 	a := withRoots(&app{pages: []*page{stub("推荐", 3)}})
 	tt := newTester(a)
 	for range 3 {
-		a.nudgeSpeed(1)
+		a.nudgeSpeed(1, time.Now())
 		tt.Frame()
 	}
 	// The indicator's label stands alone; the speed button's is "倍速：…".
@@ -2981,7 +2981,7 @@ func TestSpeedIndicator(t *testing.T) {
 	a = &app{pages: []*page{g}, feed: stub("推荐", 3), picks: g}
 	tt = newTester(a)
 	for range 3 {
-		a.nudgeSpeed(1)
+		a.nudgeSpeed(1, time.Now())
 		tt.Frame()
 	}
 	want = fmt.Sprintf("倍速 %gx", a.playSpeed())

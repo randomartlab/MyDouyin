@@ -1763,7 +1763,7 @@ func (c *Core) listPlugins(*http.Request) (any, error) {
 	c.syncPluginModes()
 	var list []PluginInfo
 	if c.plugins != nil {
-		for _, m := range c.plugins.Manifests() {
+		for _, m := range c.plugins.ContentManifests() {
 			list = append(list, toPluginInfo(m))
 		}
 	}

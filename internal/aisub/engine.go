@@ -28,11 +28,13 @@ type subtitleEngine struct {
 
 // NewEngine connects subtitle sessions to the playback proxy and desktop decoders.
 func NewEngine() Engine {
-	return subtitleEngine{openAudio: func(ctx context.Context, src StreamSource) (subtitleAudio, error) {
-		return media.OpenSubtitleAudio(ctx, src.Media, src.URL, media.StreamOptions{
-			Headers: src.Headers, DecryptKey: src.DecryptKey, Client: src.Client,
-		}, src.Live)
-	}}
+	return subtitleEngine{openAudio: openStreamSubtitleAudio}
+}
+
+func openStreamSubtitleAudio(ctx context.Context, src StreamSource) (subtitleAudio, error) {
+	return media.OpenSubtitleAudio(ctx, src.Media, src.URL, media.StreamOptions{
+		Headers: src.Headers, DecryptKey: src.DecryptKey, Client: src.Client,
+	}, src.Live)
 }
 
 func (e subtitleEngine) Start(ctx context.Context, cfg Config, src StreamSource, onUpdate func()) (Session, error) {

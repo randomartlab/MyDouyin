@@ -211,7 +211,7 @@ func TestSpeedKeys(t *testing.T) {
 	if a.playSpeed() != 1.3 || a.speedBits.Load() != before || !says("1.3x") {
 		t.Fatalf("] ×3 by 0.1, pressing: %gx, players at %gx", a.playSpeed(), math.Float64frombits(a.speedBits.Load()))
 	}
-	time.Sleep(speedSettle)
+	tt.Advance(speedSettle)
 	tt.Frame()
 	if a.playSpeed() != 1.3 || math.Float64frombits(a.speedBits.Load()) != 1.3 || !says("1.3x") {
 		t.Fatalf("] ×3 by 0.1: %gx, texts %q", a.playSpeed(), tt.Texts())
@@ -266,7 +266,7 @@ func TestSpeedKeysMyTV(t *testing.T) {
 	if got != 1 {
 		t.Fatalf("[ ×2 in MyTV, pressing: player at %g; want 1 until the presses stop", got)
 	}
-	time.Sleep(speedSettle)
+	tt.Advance(speedSettle)
 	tt.Frame()
 	fp.mu.Lock()
 	got = fp.speed

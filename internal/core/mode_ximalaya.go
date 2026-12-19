@@ -934,6 +934,15 @@ const (
 )
 
 func (x *ximalayaMode) Report(ctx context.Context, p ProgressReport) error {
+	if syncHistory := x.recordProgress(p); syncHistory != nil {
+		return syncHistory(ctx)
+	}
+	return nil
+}
+
+// recordProgress advances the local ledger before the HTTP acknowledgement.
+// The returned work only syncs history and can run off the request path.
+func (x *ximalayaMode) recordProgress(p ProgressReport) func(context.Context) error {
 	if p.PositionSec <= 0 {
 		return nil
 	}
@@ -1016,7 +1025,7 @@ func (x *ximalayaMode) Report(ctx context.Context, p ProgressReport) error {
 	x.lastReport[key] = now
 	x.mu.Unlock()
 
-	return x.svc.ReportHistory(ctx, xm.HistoryEntry{
+	entry := xm.HistoryEntry{
 		AlbumID:     albumID,
 		AlbumTitle:  albumTitle,
 		CoverURL:    cover,
@@ -1027,7 +1036,8 @@ func (x *ximalayaMode) Report(ctx context.Context, p ProgressReport) error {
 		PositionSec: p.PositionSec,
 		DurationSec: p.DurationSec,
 		UpdatedAt:   now,
-	})
+	}
+	return func(ctx context.Context) error { return x.svc.ReportHistory(ctx, entry) }
 }
 
 func (x *ximalayaMode) Interact(ctx context.Context, in Interaction) (PlayActions, error) {

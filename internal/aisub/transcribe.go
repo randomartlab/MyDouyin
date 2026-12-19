@@ -18,47 +18,54 @@ import (
 )
 
 type transcription struct {
-	Text     string `json:"text"`
-	Language string `json:"language"`
-	Segments []struct {
-		Start    float64 `json:"start"`
-		End      float64 `json:"end"`
-		Text     string  `json:"text"`
-		NoSpeech float64 `json:"no_speech_prob"`
-	} `json:"segments"`
+	Text     string                 `json:"text"`
+	Language string                 `json:"language"`
+	Segments []transcriptionSegment `json:"segments"`
+}
+
+type transcriptionSegment = struct {
+	Start    float64 `json:"start"`
+	End      float64 `json:"end"`
+	Text     string  `json:"text"`
+	NoSpeech float64 `json:"no_speech_prob"`
 }
 
 func transcribe(ctx context.Context, client *http.Client, cfg Config, pcm []int16) (transcription, error) {
-	request := func(verbose bool) (transcription, error) {
-		var body bytes.Buffer
-		form := multipart.NewWriter(&body)
-		file, err := form.CreateFormFile("file", "speech.wav")
-		if err != nil {
-			return transcription{}, err
-		}
-		writeWAV(file, pcm)
-		for _, field := range []struct{ key, value string }{{"model", cfg.Model}, {"language", cfg.Language}} {
-			if field.value != "" {
-				_ = form.WriteField(field.key, field.value)
-			}
-		}
-		if verbose {
-			_ = form.WriteField("response_format", "verbose_json")
-			_ = form.WriteField("timestamp_granularities[]", "segment")
-		} else {
-			_ = form.WriteField("response_format", "json")
-		}
-		_ = form.Close()
-		var reply transcription
-		err = endpointRequest(ctx, client, "语音识别", http.MethodPost, cfg.BaseURL, "audio/transcriptions", cfg.APIKey, form.FormDataContentType(), &body, &reply)
-		return reply, err
-	}
-	reply, err := request(true)
+	reply, err := requestTranscription(ctx, client, cfg, pcm, "verbose_json", true)
 	var status endpointStatus
 	if errors.As(err, &status) && (status == 400 || status == 422) {
-		return request(false)
+		return requestTranscription(ctx, client, cfg, pcm, "json", false)
 	}
 	return reply, err
+}
+
+func requestTranscription(ctx context.Context, client *http.Client, cfg Config, pcm []int16, format string, segmentTimes bool) (transcription, error) {
+	var reply transcription
+	err := postTranscription(ctx, client, cfg, pcm, format, segmentTimes, true, func(body io.Reader) error {
+		return decodeEndpointJSON(body, "语音识别", &reply)
+	})
+	return reply, err
+}
+
+func postTranscription(ctx context.Context, client *http.Client, cfg Config, pcm []int16, format string, segmentTimes, allowReplay bool, decode func(io.Reader) error) error {
+	var body bytes.Buffer
+	body.Grow(44 + len(pcm)*2 + 1024)
+	form := multipart.NewWriter(&body)
+	file, err := form.CreateFormFile("file", "speech.wav")
+	if err != nil {
+		return err
+	}
+	writeWAV(file, pcm)
+	for _, field := range []struct{ key, value string }{{"model", cfg.Model}, {"language", cfg.Language}, {"response_format", format}} {
+		if field.value != "" {
+			_ = form.WriteField(field.key, field.value)
+		}
+	}
+	if segmentTimes {
+		_ = form.WriteField("timestamp_granularities[]", "segment")
+	}
+	_ = form.Close()
+	return exchangeEndpoint(ctx, client, "语音识别", http.MethodPost, cfg.BaseURL, "audio/transcriptions", cfg.APIKey, form.FormDataContentType(), &body, allowReplay, decode)
 }
 
 func (r transcription) cues(chunk media.SubtitlePCM) []Cue {
@@ -131,12 +138,30 @@ func hasSpeechEnergy(pcm []int16) bool {
 }
 
 var errEndpointJSON = errors.New("接口返回无法读取的 JSON，请检查接口地址和服务协议")
+var errEndpointConnection = errors.New("无法连接")
+
+const endpointResponseLimit = 2 << 20
 
 type endpointStatus int
 
 func (s endpointStatus) Error() string { return fmt.Sprintf("HTTP %d", s) }
 
 func endpointRequest(ctx context.Context, client *http.Client, label, method, base, path, key, contentType string, body io.Reader, reply any) error {
+	return exchangeEndpoint(ctx, client, label, method, base, path, key, contentType, body, true, func(body io.Reader) error {
+		return decodeEndpointJSON(body, label, reply)
+	})
+}
+
+func decodeEndpointJSON(body io.Reader, label string, reply any) error {
+	if reply != nil {
+		if err := json.NewDecoder(io.LimitReader(body, endpointResponseLimit)).Decode(reply); err != nil {
+			return fmt.Errorf("%s%w", label, errEndpointJSON)
+		}
+	}
+	return nil
+}
+
+func exchangeEndpoint(ctx context.Context, client *http.Client, label, method, base, path, key, contentType string, body io.Reader, allowReplay bool, decode func(io.Reader) error) error {
 	endpoint, err := endpointURL(base, path)
 	if err != nil {
 		return fmt.Errorf("%s接口地址无效", label)
@@ -146,6 +171,10 @@ func endpointRequest(ctx context.Context, client *http.Client, label, method, ba
 	req, err := http.NewRequestWithContext(ctx, method, endpoint, body)
 	if err != nil {
 		return fmt.Errorf("%s接口地址无效", label)
+	}
+	if !allowReplay {
+		// A digest POST has a billing side effect: do not make its body replayable.
+		req.GetBody = nil
 	}
 	if key != "" {
 		req.Header.Set("Authorization", "Bearer "+key)
@@ -158,7 +187,7 @@ func endpointRequest(ctx context.Context, client *http.Client, label, method, ba
 		if ctx.Err() != nil {
 			return fmt.Errorf("%s请求已取消或超时（%w）", label, ctx.Err())
 		}
-		return fmt.Errorf("无法连接%s接口，请检查地址、服务和代理设置", label)
+		return fmt.Errorf("%w%s接口，请检查地址、服务和代理设置", errEndpointConnection, label)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -173,10 +202,5 @@ func endpointRequest(ctx context.Context, client *http.Client, label, method, ba
 		}
 		return fmt.Errorf("%s接口返回 %w，%s", label, endpointStatus(resp.StatusCode), hint)
 	}
-	if reply != nil {
-		if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(reply); err != nil {
-			return fmt.Errorf("%s%w", label, errEndpointJSON)
-		}
-	}
-	return nil
+	return decode(resp.Body)
 }

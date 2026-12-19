@@ -1,0 +1,8 @@
+{
+  "id": "video-digest",
+  "name": "Video Digest",
+  "label": "视频摘录",
+  "entry": "plugin.ts",
+  "version": "0.1.0",
+  "capabilities": ["player_transcript_v1"]
+}

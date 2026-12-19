@@ -315,13 +315,13 @@ func (c *Core) Stop() {
 	}
 }
 
-// syncPluginModes reconciles c.modes, c.modeList, and hub sources with c.plugins.Manifests().
+// syncPluginModes reconciles c.modes, c.modeList, and hub sources with c.plugins.ContentManifests().
 // It never opens plugin instances so unloaded plugins stay lazy.
 func (c *Core) syncPluginModes() {
 	if c.plugins == nil {
 		return
 	}
-	manifests := c.plugins.Manifests()
+	manifests := c.plugins.ContentManifests()
 	var stale []*lazyMode
 
 	c.modesMu.Lock()

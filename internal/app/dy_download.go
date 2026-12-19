@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -680,6 +681,63 @@ func (a *app) downloadsDialog(c *ui.Context) {
 	})
 }
 
+// dySubtitleHTTPError retains the response status so the digest panel can
+// distinguish rate limiting without inspecting an error string.
+type dySubtitleHTTPError struct {
+	status int
+}
+
+func (e dySubtitleHTTPError) Error() string {
+	return fmt.Sprintf("subtitle request returned HTTP %d", e.status)
+}
+
+// fetchDySubtitleTrack reads a single advertised public subtitle URL. It
+// never forwards the app's account cookies or any player request headers.
+func fetchDySubtitleTrack(ctx context.Context, rawURL string) ([]subtitleSRTCue, error) {
+	return fetchDySubtitleTrackWithClient(ctx, rawURL, http.DefaultClient)
+}
+
+func fetchDySubtitleTrackWithClient(ctx context.Context, rawURL string, client *http.Client) ([]subtitleSRTCue, error) {
+	if client == nil {
+		return nil, errors.New("missing subtitle HTTP client")
+	}
+	if strings.TrimSpace(rawURL) == "" {
+		return nil, errors.New("empty subtitle URL")
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Host == "" || u.User != nil || (u.Scheme != "https" && u.Scheme != "http") {
+		return nil, errors.New("invalid subtitle URL")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, errors.New("invalid subtitle URL")
+	}
+	clientCopy := *client
+	clientCopy.CheckRedirect = func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := clientCopy.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, (4<<20)+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > 4<<20 {
+		return nil, errors.New("subtitle response exceeds size limit")
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, dySubtitleHTTPError{status: resp.StatusCode}
+	}
+	cues := parseWebVTTToSRT(raw)
+	if len(cues) == 0 {
+		return nil, errors.New("subtitle response contains no readable cues")
+	}
+	return cues, nil
+}
+
 // saveDySidecars writes optional cover (<basename>.jpg), subtitles
 // (<basename>.<lang>.srt), and Douyin danmaku (<basename>.ass / .xml) beside a
 // downloaded Douyin/TikTok video. Best-effort: errors are logged only.
@@ -702,24 +760,11 @@ func saveDySidecars(ctx context.Context, client dyClient, v dy.Video, dst string
 				continue
 			}
 			sctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-			req, err := http.NewRequestWithContext(sctx, http.MethodGet, tr.URL, nil)
-			if err != nil {
-				cancel()
-				continue
-			}
-			resp, err := http.DefaultClient.Do(req)
-			if err != nil {
-				cancel()
-				log.Printf("douyin: subtitle fetch %s: %v", tr.URL, err)
-				continue
-			}
-			raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-			resp.Body.Close()
+			cues, err := fetchDySubtitleTrack(sctx, tr.URL)
 			cancel()
-			if rerr != nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			if err != nil {
 				continue
 			}
-			cues := parseWebVTTToSRT(raw)
 			if len(cues) == 0 {
 				continue
 			}

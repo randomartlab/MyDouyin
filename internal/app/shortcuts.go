@@ -149,9 +149,9 @@ var keyActions = [actCount]keyAction{
 	actTheater:    {"theater", scopePlayer, "网页全屏", key1(ui.KeyY), func(a *app, _ *slot) { a.toggleTheater() }},
 	actVolumeUp:   {"volumeUp", scopePlayer, "增大音量", []keyCombo{{ui.Shift, ui.KeyEqual}}, func(a *app, _ *slot) { a.nudgeVolume(0.1) }},
 	actVolumeDown: {"volumeDown", scopePlayer, "减小音量", []keyCombo{{ui.Shift, ui.KeyMinus}}, func(a *app, _ *slot) { a.nudgeVolume(-0.1) }},
-	actSpeedUp:    {"speedUp", scopePlayer, "加速", key1(ui.KeyBracketRight), func(a *app, _ *slot) { a.nudgeSpeed(1) }},
-	actSpeedDown:  {"speedDown", scopePlayer, "减速", key1(ui.KeyBracketLeft), func(a *app, _ *slot) { a.nudgeSpeed(-1) }},
-	actSpeedReset: {"speedReset", scopePlayer, "恢复 1 倍速", key1(ui.KeyBackslash), func(a *app, _ *slot) { a.resetSpeed() }},
+	actSpeedUp:    {"speedUp", scopePlayer, "加速", key1(ui.KeyBracketRight), nil},
+	actSpeedDown:  {"speedDown", scopePlayer, "减速", key1(ui.KeyBracketLeft), nil},
+	actSpeedReset: {"speedReset", scopePlayer, "恢复 1 倍速", key1(ui.KeyBackslash), nil},
 
 	actLike: {"like", scopeDouyin, "点赞", key1(ui.KeyZ), func(a *app, s *slot) {
 		if s.v.Live == nil {
@@ -903,6 +903,12 @@ func (a *app) playerKeys(c *ui.Context, blocked, pip bool) {
 		run, in := keyActions[id].run, keyActions[id].scope
 		active := in == scopePlayer || in == scope
 		switch id {
+		case actSpeedUp:
+			run = func(a *app, _ *slot) { a.nudgeSpeed(1, c.Now()) }
+		case actSpeedDown:
+			run = func(a *app, _ *slot) { a.nudgeSpeed(-1, c.Now()) }
+		case actSpeedReset:
+			run = func(a *app, _ *slot) { a.resetSpeed(c.Now()) }
 		case actNotInterested:
 			active = a.canMarkNotInterested(s)
 		case actRecommend:
@@ -1043,20 +1049,20 @@ func (a *app) noSpeed() bool {
 }
 
 // nudgeSpeed plays a 调速步进 faster (sign 1) or slower (-1).
-func (a *app) nudgeSpeed(sign int) {
+func (a *app) nudgeSpeed(sign int, now time.Time) {
 	if a.noSpeed() {
 		return
 	}
-	a.keySpeed(max(minSpeed, a.playSpeed()+float64(sign)*a.playSpeedStep()))
+	a.keySpeed(max(minSpeed, a.playSpeed()+float64(sign)*a.playSpeedStep()), now)
 	a.indicate("倍速", fmt.Sprintf("%gx", a.playSpeed()))
 }
 
 // resetSpeed plays at 1x again.
-func (a *app) resetSpeed() {
+func (a *app) resetSpeed(now time.Time) {
 	if a.noSpeed() {
 		return
 	}
-	a.keySpeed(1)
+	a.keySpeed(1, now)
 	a.indicate("倍速", "1x")
 }
 

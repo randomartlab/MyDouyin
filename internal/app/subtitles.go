@@ -405,6 +405,12 @@ func (a *app) subtitleMenu(c *ui.Context, s *slot) {
 				}
 			}
 		}
+		if a.mode == modeDouyin && !a.isTikTok() && s.v.Live == nil && !s.v.IsAlbum() {
+			if id := a.transcriptMenu(c); id != "" {
+				a.subtitleOpen = false
+				a.openDouyinDigest(id, s)
+			}
+		}
 		a.aiSubMenuItems(c, "dy-sub", func() { a.subtitleOpen = false }, nil)
 		a.subtitleSizeRow(c, "subtitle-size")
 	})

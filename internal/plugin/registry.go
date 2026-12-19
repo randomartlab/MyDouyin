@@ -315,6 +315,11 @@ func (r *Registry) Reload() error {
 	return nil
 }
 
+func (r *Registry) ContentManifests() []Manifest {
+	ms := r.Manifests()
+	return slices.DeleteFunc(ms, Manifest.IsPlayerExtension)
+}
+
 func (r *Registry) Manifests() []Manifest {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -338,7 +343,7 @@ func (r *Registry) FindByAlias(raw string) (Manifest, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, id := range r.order {
-		if e, ok := r.entries[id]; ok && e.manifest.MatchesAlias(raw) {
+		if e, ok := r.entries[id]; ok && !e.manifest.IsPlayerExtension() && e.manifest.MatchesAlias(raw) {
 			return e.manifest, true
 		}
 	}
@@ -355,6 +360,9 @@ func (r *Registry) MatchOpen(text string) (pluginID, itemID, rawURL, searchQuery
 	}
 	r.mu.Unlock()
 	for _, m := range manifests {
+		if m.IsPlayerExtension() {
+			continue
+		}
 		if id, u, sq, matched := m.MatchOpen(text); matched {
 			return m.ID, id, u, sq, true
 		}
@@ -804,6 +812,17 @@ func Verify(ctx context.Context, inst Instance, probeNetwork bool) VerifyReport 
 		}
 		return m.ID + " (" + m.Label + ")", nil
 	})
+	if m.IsPlayerExtension() {
+		addStep("transcriptPolicy", func() (string, error) {
+			for _, platform := range []string{"douyin", "youtube", "bilibili"} {
+				if _, err := ReadTranscriptPolicy(ctx, inst, platform); err != nil {
+					return platform, err
+				}
+			}
+			return "player_transcript_v1", nil
+		})
+		return rep
+	}
 	addStep("channels", func() (string, error) {
 		chs, err := inst.Channels(ctx)
 		if err != nil {

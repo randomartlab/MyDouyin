@@ -509,13 +509,21 @@ func (c *Core) progress(r *http.Request) (any, error) {
 	if l := c.lazyModeOf(p.Source); l != nil {
 		loadedAdapter = l.loaded()
 	}
-	if loadedAdapter != nil {
-		go func(a adapter) {
+	var syncProgress func(context.Context) error
+	switch a := loadedAdapter.(type) {
+	case *ximalayaMode:
+		syncProgress = a.recordProgress(p)
+	case nil:
+	default:
+		syncProgress = func(ctx context.Context) error { return a.Report(ctx, p) }
+	}
+	if syncProgress != nil {
+		go func() {
 			defer c.profileMu.RUnlock()
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
-			_ = a.Report(ctx, p)
-		}(loadedAdapter)
+			_ = syncProgress(ctx)
+		}()
 	} else {
 		c.profileMu.RUnlock()
 	}

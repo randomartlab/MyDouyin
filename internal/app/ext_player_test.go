@@ -516,6 +516,7 @@ func TestYTHandoffHandsTheStreamItPlays(t *testing.T) {
 				pages: []*page{stub("推荐", 1)}, posted: make(chan func(), 128),
 				settingsFile: filepath.Join(t.TempDir(), "settings.json"), volume: 1,
 				newYTService: func(yt.Config) yt.Service { return svc },
+				ext:          extPlayback{players: []tvbox.ExternalPlayer{{ID: "mpv", Name: "mpv", Path: "/usr/bin/mpv"}}, scanned: true},
 				prepareYTSABR: func(_ context.Context, _ yt.Service, ws *yt.WatchSession) (string, []byte, error) {
 					return strings.Replace(ws.ServerABRURL, "rawN", "solvedN", 1), []byte("po-token"), nil
 				},
@@ -533,6 +534,8 @@ func TestYTHandoffHandsTheStreamItPlays(t *testing.T) {
 			waitUntil(t, a, tt, "video playing", func() bool { return a.yt.player.pl.vp != nil && !a.yt.player.loading })
 			opened.at(0).setPos(40 * time.Second)
 			extFits(t, tt, true)
+			tt.SetSize(1400, 760)
+			tt.Frame()
 
 			got := h.click(t, a, tt, 1)
 			if live {

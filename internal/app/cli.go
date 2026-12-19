@@ -371,7 +371,10 @@ func runCLIPluginVerify(reg *plugin.Registry, target string, probe bool, stdout,
 			fmt.Fprintf(stderr, "mydouyin plugin verify: 未找到插件 %q\n", trimmed)
 			return 1
 		}
-		m, ok := reg.FindByAlias(trimmed)
+		m, ok := reg.Manifest(trimmed)
+		if !ok {
+			m, ok = reg.FindByAlias(trimmed)
+		}
 		if !ok {
 			fmt.Fprintf(stderr, "mydouyin plugin verify: 未找到插件或目录 %q\n", trimmed)
 			return 1

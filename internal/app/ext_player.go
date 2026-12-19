@@ -210,6 +210,8 @@ func (a *app) extPlayers() []tvbox.ExternalPlayer {
 	return a.ext.players
 }
 
+func (a *app) hasExternalPlayer() bool { return len(a.extPlayers()) > 0 }
+
 // extPlayer is the player 外部播放 opens, with its options: the one chosen,
 // else the first found.
 func (a *app) extPlayer() (tvbox.ExternalPlayer, bool) {

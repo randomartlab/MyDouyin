@@ -205,7 +205,7 @@ func (a *app) settingsPluginsBody(s *settingsUI) {
 	a.ensurePluginMarketLoaded()
 
 	installedMap := map[string]plugin.Manifest{}
-	for _, m := range a.pluginManifests() {
+	for _, m := range a.ensurePluginRegistry().Manifests() {
 		installedMap[m.ID] = m
 	}
 
@@ -394,7 +394,7 @@ func (a *app) mergedMarketItems(installedMap map[string]plugin.Manifest) []plugi
 		seen[it.ID] = true
 	}
 	// Append any locally or URL-installed plugins not present in market index.
-	for _, m := range a.pluginManifests() {
+	for _, m := range a.ensurePluginRegistry().Manifests() {
 		if seen[m.ID] {
 			continue
 		}
@@ -433,16 +433,26 @@ func (a *app) renderMarketSearchRow(s *settingsUI, it plugin.MarketItem, inst pl
 						a.pullAndInstallMarketItem(it)
 					}
 				}
-				if ui.Button(c.Key("plg-srch-open-"+it.ID), tl("打开")).Clicked() {
-					a.settingsOpen = false
-					a.switchMode(pluginMode(it.ID))
-				}
+				a.marketOpenButton(c, "plg-srch-open-", inst)
 				if ui.Button(c.Key("plg-srch-rm-"+it.ID), tl("卸载")).Disabled(pulling).Clicked() {
 					a.uninstallPlugin(it.ID)
 				}
 			}
 		})
 	})
+}
+
+func (a *app) marketOpenButton(c *ui.Context, prefix string, inst plugin.Manifest) {
+	if inst.IsPlayerExtension() {
+		if ui.Button(c.Key(prefix+inst.ID), tl("配置模型")).Clicked() {
+			a.openSettings(settingsDigest)
+		}
+		return
+	}
+	if ui.Button(c.Key(prefix+inst.ID), tl("打开")).Clicked() {
+		a.settingsOpen = false
+		a.switchMode(pluginMode(inst.ID))
+	}
 }
 
 func (a *app) renderMarketCard(c *ui.Context, it plugin.MarketItem, inst plugin.Manifest, isInstalled bool) {
@@ -563,10 +573,7 @@ func (a *app) renderMarketCard(c *ui.Context, it plugin.MarketItem, inst plugin.
 				}
 			}
 
-			if ui.Button(c.Key("plg-open-"+it.ID), tl("打开")).Clicked() {
-				a.settingsOpen = false
-				a.switchMode(pluginMode(it.ID))
-			}
+			a.marketOpenButton(c, "plg-open-", inst)
 			verifyLbl := onOff(verifying, "校验中…", "自检")
 			if ui.Button(c.Key("plg-verify-"+it.ID), tl(verifyLbl)).Disabled(verifying).Clicked() {
 				a.verifyPluginAsync(it.ID)
@@ -744,8 +751,13 @@ func (a *app) applyInstalledBundleOpts(bundle plugin.Bundle, silent bool) (plugi
 	if err != nil {
 		return plugin.Manifest{}, err
 	}
-	internPluginManifest(m)
-	hub.RegisterSource(hub.Source(m.ID), pluginDisplayLabel(m))
+	if a.digest.extensionID == m.ID {
+		a.closeVideoDigest()
+	}
+	if !m.IsPlayerExtension() {
+		internPluginManifest(m)
+		hub.RegisterSource(hub.Source(m.ID), pluginDisplayLabel(m))
+	}
 	if a.plugins != nil {
 		if prev := a.plugins[m.ID]; prev != nil {
 			if silent && prev.player != nil {
@@ -841,6 +853,13 @@ func (a *app) uninstallPlugin(id string) {
 	}
 	if a.pluginLogos != nil {
 		delete(a.pluginLogos, id)
+	}
+	if a.digest.extensionID == id {
+		a.closeVideoDigest()
+	}
+	if prevManifest.IsPlayerExtension() {
+		a.toast = fmt.Sprintf("已卸载插件：%s", pluginDisplayLabel(prevManifest))
+		return
 	}
 	hub.UnregisterSource(hub.Source(id))
 	if a.mode == pluginMode(id) {

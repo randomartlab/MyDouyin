@@ -826,6 +826,7 @@ func (a *app) switchMode(next appMode) {
 	if next == modeTikTok && a.ensureTikTokClient() == nil {
 		return
 	}
+	a.closeVideoDigest()
 	a.closeAISubSession()
 	a.sheet, a.notes, a.dms = nil, nil, nil
 	a.sugSeq++
@@ -1039,14 +1040,14 @@ func (a *app) modeGroupOf(m appMode) modeGroupID {
 
 func (l modeLayout) manifests() []plugin.Manifest {
 	if l.reg != nil {
-		ms := l.reg.Manifests()
+		ms := l.reg.ContentManifests()
 		for _, m := range ms {
 			internPluginManifest(m)
 		}
 		return ms
 	}
 	if defaultPluginReg != nil {
-		return defaultPluginReg.Manifests()
+		return defaultPluginReg.ContentManifests()
 	}
 	return nil
 }

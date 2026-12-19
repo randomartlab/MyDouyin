@@ -749,6 +749,16 @@ func newPluginTestEnv(t *testing.T) *pluginTestEnv {
 	})
 	env.dp = registerFakeDPPlugin(a)
 	a.openHubLog()
+	t.Cleanup(func() {
+		a.pluginsClose()
+		a.fqClose()
+		if err := a.hub.Flush(); err != nil {
+			t.Error(err)
+		}
+		if err := a.flushSettings(); err != nil {
+			t.Error(err)
+		}
+	})
 	tt := newTester(a)
 	tt.SetSize(1280, 820)
 	tt.Frame()
