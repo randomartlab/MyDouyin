@@ -231,6 +231,7 @@ var enTextSettings = map[string]string{
 	"打不开日志文件夹：%s": "Couldn't open the log folder: %s",
 	"复制":          "Copy",
 	"这个版本不是正式打包的，不能自动更新": "This build isn't an official release, so it can't update itself",
+	"此构建不连接官方更新通道，请从发布页手动安装新版": "This build doesn't connect to the official update channel; install new versions manually from the release page",
 	"正在检查…":          "Checking…",
 	"正在下载 %s":        "Downloading %s",
 	"正在安装":           "Installing",
