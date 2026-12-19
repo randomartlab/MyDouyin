@@ -47,7 +47,7 @@ func TestDigestPlayerControls(t *testing.T) {
 				ui.Box(c).FillWidth().FillHeight().Background(ui.RGB(45, 50, 56)).Children(func() {
 					switch platform {
 					case "douyin":
-						a.controls(c, p.list[0], 0, 640, 1, true)
+						a.controls(c, p.list[0], 0, 640, 1, true, nil)
 					case "bilibili":
 						a.biliControls(c, bp, 0, time.Minute, 640, 1, true, false)
 					case "youtube":
@@ -129,10 +129,10 @@ func TestTranscriptExtensionLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b.ManifestJSON = bytes.ReplaceAll(b.ManifestJSON, []byte("0.1.0"), []byte("0.1.1"))
+	b.ManifestJSON = bytes.ReplaceAll(b.ManifestJSON, []byte("0.1.1"), []byte("0.1.2"))
 	b.Files["plugin.ts"] = bytes.ReplaceAll(b.Files["plugin.ts"], []byte(", \"srt\""), nil)
 	m, err := a.applyInstalledBundle(b)
-	if err != nil || m.Version != "0.1.1" || a.digest.open {
+	if err != nil || m.Version != "0.1.2" || a.digest.open {
 		t.Fatalf("upgrade: %v %s", err, m.Version)
 	}
 	open()

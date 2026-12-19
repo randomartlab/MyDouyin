@@ -1,3 +1,14 @@
+const REQUIRES_DIGEST_HOST =
+  "视频摘录插件需要带视频摘录功能的 MyDouyin 安装包，请先从 https://github.com/randomartlab/MyDouyin/releases 安装新版后再试。";
+
+export function channels(): never {
+  throw REQUIRES_DIGEST_HOST;
+}
+
+export function homeFeed(): never {
+  throw REQUIRES_DIGEST_HOST;
+}
+
 export function transcriptPolicy(platform: string) {
   return {
     translation: "Keep speaker names and domain terms consistent across lines.",

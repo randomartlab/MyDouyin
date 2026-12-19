@@ -214,7 +214,7 @@ func parseOpenWithPlugins(text string, reg *plugin.Registry) (openTarget, bool) 
 		return parseXimalayaOpen(u, segs, raw), true
 	}
 	if reg != nil {
-		for _, m := range reg.Manifests() {
+		for _, m := range reg.ContentManifests() {
 			if m.MatchesHost(u.Hostname()) {
 				if itemID, _, _, matched := m.MatchOpen(raw); matched && itemID != "" {
 					return openTarget{Source: Mode(m.ID), ID: itemID, URL: raw}, true
@@ -286,7 +286,7 @@ func parseOpenSearchFallbackWithPlugins(text string, reg *plugin.Registry) (quer
 	if reg != nil {
 		if raw := reURL.FindString(trimmed); raw != "" {
 			if u, err := url.Parse(raw); err == nil {
-				for _, m := range reg.Manifests() {
+				for _, m := range reg.ContentManifests() {
 					if !m.MatchesHost(u.Hostname()) {
 						continue
 					}

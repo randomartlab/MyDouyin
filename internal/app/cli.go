@@ -174,8 +174,9 @@ macOS 终端快捷方式（任选其一）:
 func defaultCLIRegistry() *plugin.Registry {
 	if cfgDir, err := appUserConfigDir(); err == nil && strings.TrimSpace(cfgDir) != "" {
 		reg, err := plugin.NewRegistry(plugin.RegistryOptions{
-			PluginsDir: plugin.DefaultPluginsDir(cfgDir),
-			ProfileDir: filepath.Join(cfgDir, "Douyin"),
+			PluginsDir:  plugin.DefaultPluginsDir(cfgDir),
+			ProfileDir:  filepath.Join(cfgDir, "Douyin"),
+			HostVersion: pluginHostVersion(),
 		})
 		if err == nil {
 			for _, m := range reg.Manifests() {

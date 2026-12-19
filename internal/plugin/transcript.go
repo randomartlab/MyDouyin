@@ -9,7 +9,7 @@ import (
 	"github.com/MoeForge/moejs"
 )
 
-func (m Manifest) IsPlayerExtension() bool { return m.HasCapability("player_transcript_v1") }
+func (m Manifest) IsPlayerExtension() bool { return m.HasCapability(CapPlayerTranscript) }
 
 // TranscriptPolicy describes host operations. Only the platform enum crosses into JS.
 type TranscriptPolicy struct {

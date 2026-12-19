@@ -287,6 +287,9 @@ func (r *Registry) Reload() error {
 				if err != nil {
 					continue
 				}
+				if err := m.CheckHostCompatibility(r.opts.HostVersion); err != nil {
+					continue
+				}
 				if bVer, isBuiltin := builtinVersions[m.ID]; isBuiltin && bVer != "" && strings.TrimSpace(m.Version) != "" && CompareVersions(bVer, m.Version) > 0 {
 					continue
 				}
@@ -325,6 +328,28 @@ func (r *Registry) Reload() error {
 
 	r.order = nextOrder
 	r.entries = nextEntries
+	return nil
+}
+
+// CheckHostCompatibility rejects manifests that require a capability this
+// host does not implement or a newer MyDouyin version. An empty hostVersion
+// (development builds) skips the version comparison but still checks
+// capabilities.
+func (m Manifest) CheckHostCompatibility(hostVersion string) error {
+	for _, c := range m.Capabilities {
+		c = strings.TrimSpace(c)
+		if c == "" {
+			continue
+		}
+		if !slices.Contains(knownCapabilities, c) {
+			return fmt.Errorf("插件 %s 使用了当前 MyDouyin 不支持的能力 %q，请先更新 MyDouyin", m.ID, c)
+		}
+	}
+	cur := strings.TrimPrefix(strings.TrimSpace(hostVersion), "v")
+	min := strings.TrimPrefix(strings.TrimSpace(m.MinAppVersion), "v")
+	if min != "" && cur != "" && CompareVersions(cur, min) < 0 {
+		return fmt.Errorf("插件 %s 需要 MyDouyin v%s 或更高版本（当前 v%s），请先更新 MyDouyin", m.ID, min, cur)
+	}
 	return nil
 }
 
@@ -477,6 +502,9 @@ func (r *Registry) Install(b Bundle) (Manifest, error) {
 	}
 	m.ID = strings.TrimSpace(m.ID)
 	if err := validatePluginID(m.ID); err != nil {
+		return Manifest{}, err
+	}
+	if err := m.CheckHostCompatibility(r.opts.HostVersion); err != nil {
 		return Manifest{}, err
 	}
 	if bid := strings.TrimSpace(b.ID); bid != "" && bid != m.ID {

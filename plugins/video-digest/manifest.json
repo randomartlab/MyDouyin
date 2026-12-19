@@ -3,6 +3,7 @@
   "name": "Video Digest",
   "label": "视频摘录",
   "entry": "plugin.ts",
-  "version": "0.1.0",
+  "version": "0.1.1",
+  "minAppVersion": "0.3.25",
   "capabilities": ["player_transcript_v1"]
 }

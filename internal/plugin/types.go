@@ -51,7 +51,33 @@ const (
 	// CapAudio declares the plugin's works are listened to (radio, podcasts,
 	// music): the desktop shows its library and history as audio.
 	CapAudio = "audio"
+	// CapPlayerTranscript declares the plugin supplies transcript policy for
+	// the host's video digest player extension.
+	CapPlayerTranscript = "player_transcript_v1"
 )
+
+// knownCapabilities lists every capability this host implements. Plugins
+// declaring anything else require a newer MyDouyin.
+var knownCapabilities = []string{
+	CapHome,
+	CapCatalog,
+	CapShortDrama,
+	CapCalendar,
+	CapDetail,
+	CapSearch,
+	CapSuggest,
+	CapDanmaku,
+	CapAISearch,
+	CapCookieAuth,
+	CapWebLogin,
+	CapQRLogin,
+	CapComments,
+	CapCommentPost,
+	CapInteract,
+	CapReader,
+	CapAudio,
+	CapPlayerTranscript,
+}
 
 // RuntimeConfig configures network and persistence paths for one plugin instance.
 type RuntimeConfig struct {
@@ -101,15 +127,16 @@ type OpenMatcher struct {
 }
 
 type Manifest struct {
-	ID          string   `json:"id"`
-	Version     string   `json:"version,omitempty"`
-	Name        string   `json:"name"`
-	Label       string   `json:"label"`
-	Aliases     []string `json:"aliases,omitempty"`
-	Group       string   `json:"group,omitempty"`
-	AccentColor string   `json:"accentColor,omitempty"`
-	IsVertical  bool     `json:"isVertical,omitempty"`
-	HomePreload bool     `json:"homePreload,omitempty"`
+	ID            string   `json:"id"`
+	Version       string   `json:"version,omitempty"`
+	MinAppVersion string   `json:"minAppVersion,omitempty"`
+	Name          string   `json:"name"`
+	Label         string   `json:"label"`
+	Aliases       []string `json:"aliases,omitempty"`
+	Group         string   `json:"group,omitempty"`
+	AccentColor   string   `json:"accentColor,omitempty"`
+	IsVertical    bool     `json:"isVertical,omitempty"`
+	HomePreload   bool     `json:"homePreload,omitempty"`
 	// Layout "waterfall" (LayoutWaterfall): the desktop shows the plugin's
 	// channels in its sidebar and their notes as a masonry of covers, as
 	// xiaohongshu.com does.
@@ -836,5 +863,6 @@ type RegistryOptions struct {
 	PluginsDir     string
 	ProfileDir     string
 	ProxyURL       string
+	HostVersion    string
 	DisableBuiltin bool
 }

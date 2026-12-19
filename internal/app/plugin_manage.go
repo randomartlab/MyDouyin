@@ -89,12 +89,19 @@ func (a *app) ensurePluginMarketLoaded() {
 	a.refreshPluginMarket(false)
 }
 
+// digestMarketSourceURL serves video-digest package updates independently of
+// MyDouyin releases.
+const digestMarketSourceURL = "https://raw.githubusercontent.com/randomartlab/mydouyin-video-digest/main/index.json"
+
 func (a *app) refreshPluginMarket(showToast bool) {
 	if a.pluginMarketLoading {
 		return
 	}
 	a.pluginMarketLoading = true
 	sources := slices.Clone(a.pluginMarketURLs)
+	if !testing.Testing() && !slices.Contains(sources, digestMarketSourceURL) {
+		sources = append(sources, digestMarketSourceURL)
+	}
 	proxyURL := strings.TrimSpace(a.proxyURL)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)

@@ -53,8 +53,16 @@ var (
 	defaultPluginReg     *plugin.Registry
 )
 
+func pluginHostVersion() string {
+	v := strings.TrimSpace(mygo.App.Version())
+	if v == "" || strings.Contains(v, "-dev") {
+		return ""
+	}
+	return strings.TrimPrefix(v, "v")
+}
+
 func init() {
-	reg, err := plugin.NewRegistry(plugin.RegistryOptions{})
+	reg, err := plugin.NewRegistry(plugin.RegistryOptions{HostVersion: pluginHostVersion()})
 	if err == nil {
 		defaultPluginReg = reg
 		for _, m := range reg.ContentManifests() {
@@ -269,9 +277,10 @@ func (a *app) initPluginRegistryForSettingsFile(file, proxyURL string) *plugin.R
 	if a.pluginReg == nil && strings.TrimSpace(file) != "" {
 		profileDir := filepath.Dir(file)
 		reg, err := plugin.NewRegistry(plugin.RegistryOptions{
-			PluginsDir: pluginsDirForProfileDir(profileDir),
-			ProfileDir: profileDir,
-			ProxyURL:   strings.TrimSpace(proxyURL),
+			PluginsDir:  pluginsDirForProfileDir(profileDir),
+			ProfileDir:  profileDir,
+			ProxyURL:    strings.TrimSpace(proxyURL),
+			HostVersion: pluginHostVersion(),
 		})
 		if err == nil {
 			a.pluginReg = reg
@@ -286,12 +295,13 @@ func (a *app) ensurePluginRegistry() *plugin.Registry {
 	}
 	if a.pluginReg == nil {
 		reg, err := plugin.NewRegistry(plugin.RegistryOptions{
-			PluginsDir: a.pluginsDir(),
-			ProfileDir: a.pluginProfileDir(),
-			ProxyURL:   strings.TrimSpace(a.proxyURL),
+			PluginsDir:  a.pluginsDir(),
+			ProfileDir:  a.pluginProfileDir(),
+			ProxyURL:    strings.TrimSpace(a.proxyURL),
+			HostVersion: pluginHostVersion(),
 		})
 		if err != nil {
-			reg, _ = plugin.NewRegistry(plugin.RegistryOptions{})
+			reg, _ = plugin.NewRegistry(plugin.RegistryOptions{HostVersion: pluginHostVersion()})
 		}
 		a.pluginReg = reg
 	}
