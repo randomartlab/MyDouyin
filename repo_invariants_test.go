@@ -51,27 +51,33 @@ func TestReleaseConfigInvariants(t *testing.T) {
 	if cfg.MacOS.MinimumSystemVersion != "13.0" {
 		t.Errorf("mygo.json macos.minimumSystemVersion = %q, want %q to match the binary's minos", cfg.MacOS.MinimumSystemVersion, "13.0")
 	}
-	if cfg.Updates.Deltas != 1 {
-		t.Errorf("mygo.json updates.deltas = %d, want 1 (avoid fetching many historical full archives)", cfg.Updates.Deltas)
-	}
-	if cfg.Updates.URL == "" || cfg.Updates.S3.Bucket == "" || cfg.Updates.S3.Prefix == "" {
-		t.Fatalf("mygo.json missing R2 update settings: %+v", cfg.Updates)
-	}
+	if cfg.Updates.URL == "" {
+		// Fork release builds intentionally omit updates so the official feed
+		// cannot replace them; the R2 invariants below apply to official builds.
+		t.Log("mygo.json omits updates (fork build): skipping official R2 update invariants")
+	} else {
+		if cfg.Updates.Deltas != 1 {
+			t.Errorf("mygo.json updates.deltas = %d, want 1 (avoid fetching many historical full archives)", cfg.Updates.Deltas)
+		}
+		if cfg.Updates.S3.Bucket == "" || cfg.Updates.S3.Prefix == "" {
+			t.Fatalf("mygo.json missing R2 update settings: %+v", cfg.Updates)
+		}
 
-	pubRaw, err := os.ReadFile(filepath.Join("scripts", "publish-release.sh"))
-	if err != nil {
-		t.Fatalf("read scripts/publish-release.sh: %v", err)
-	}
-	pub := string(pubRaw)
-	checks := map[string]string{
-		"R2_BUCKET":     cfg.Updates.S3.Bucket,
-		"R2_PREFIX":     cfg.Updates.S3.Prefix,
-		"R2_PUBLIC_URL": cfg.Updates.URL,
-	}
-	for envKey, want := range checks {
-		wantAssign := "${" + envKey + ":-" + want + "}"
-		if !strings.Contains(pub, wantAssign) {
-			t.Errorf("scripts/publish-release.sh default for %s drifted from mygo.json (want %q)", envKey, wantAssign)
+		pubRaw, err := os.ReadFile(filepath.Join("scripts", "publish-release.sh"))
+		if err != nil {
+			t.Fatalf("read scripts/publish-release.sh: %v", err)
+		}
+		pub := string(pubRaw)
+		checks := map[string]string{
+			"R2_BUCKET":     cfg.Updates.S3.Bucket,
+			"R2_PREFIX":     cfg.Updates.S3.Prefix,
+			"R2_PUBLIC_URL": cfg.Updates.URL,
+		}
+		for envKey, want := range checks {
+			wantAssign := "${" + envKey + ":-" + want + "}"
+			if !strings.Contains(pub, wantAssign) {
+				t.Errorf("scripts/publish-release.sh default for %s drifted from mygo.json (want %q)", envKey, wantAssign)
+			}
 		}
 	}
 
