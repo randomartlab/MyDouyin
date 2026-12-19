@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>MyDouyin</title>
+  <link rel="icon" href="/icon.svg">
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/player.css">
+  <link rel="stylesheet" href="/settings.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header class="top">
+    <a class="brand" href="#home"><img src="/icon.svg" alt="" width="34" height="34">MyDouyin</a>
+    <form id="search" role="search">
+      <select id="scope" aria-label="搜索平台"><option value="all">全平台</option></select>
+      <input id="query" type="search" placeholder="搜索视频、直播、小说…" aria-label="关键词" list="suggest" required autocomplete="off">
+      <datalist id="suggest"></datalist>
+      <button aria-label="搜索"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="7"/><path d="m16 16 5 5"/></svg></button>
+    </form>
+    <nav class="tools" aria-label="个人中心">
+      <a href="#history" aria-label="历史" title="观看历史"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10a9 9 0 1 1 1.6 7M3 4v6h6m3-3v5l3 2"/></svg><span>历史</span></a>
+      <a href="#accounts" aria-label="账号" title="账号管理"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 7 0 0 1 16 0"/></svg><span>账号</span></a>
+      <a href="#settings" aria-label="设置" title="设置"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h4m6 0h8M3 17h8m6 0h4"/><circle cx="10" cy="7" r="3"/><circle cx="14" cy="17" r="3"/></svg><span>设置</span></a>
+      <button id="theme" aria-label="切换深浅主题" title="切换深浅主题"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 0 0 18Z" fill="currentColor"/></svg></button>
+    </nav>
+  </header>
+  <div class="shell">
+    <nav id="platforms" aria-label="平台"></nav>
+    <main tabindex="-1"><p role="status">正在加载平台…</p></main>
+  </div>
+  <div id="toast" role="status" hidden></div>
+</body>
+</html>

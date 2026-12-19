@@ -13,6 +13,22 @@ import (
 	"douyin/internal/media"
 )
 
+func TestVideoSearchOrder(t *testing.T) {
+	const path = "/x/web-interface/wbi/search/type"
+	c, req := pgcTestServer(t, map[string]string{path: `{"code":0,"data":{"numPages":3,"result":[{"bvid":"BV1"}]}}`})
+	c.wbiKey, c.wbiAt = "test", time.Now()
+	if _, _, err := c.Search(t.Context(), "Go", 1); err != nil || req(path).Get("order") != "totalrank" {
+		t.Fatalf("default search order = %q, err = %v", req(path).Get("order"), err)
+	}
+	for order, want := range map[SearchOrder]string{SearchViews: "click", SearchNewest: "pubdate", SearchDanmaku: "dm", SearchFavorites: "stow"} {
+		videos, more, err := c.SearchWithOrder(t.Context(), "Go", 2, order)
+		q := req(path)
+		if err != nil || !more || len(videos) != 1 || q.Get("order") != want || q.Get("page") != "2" || q.Get("search_type") != "video" || q.Get("w_rid") == "" {
+			t.Fatalf("%s search: got order %q, page %q, %d videos, more=%v, err=%v", want, q.Get("order"), q.Get("page"), len(videos), more, err)
+		}
+	}
+}
+
 // Bilibili sends volume only to a playurl request that has voice_balance=1.
 func TestPlayURLLoudness(t *testing.T) {
 	volumes := map[string]string{

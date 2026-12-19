@@ -24,30 +24,49 @@ var biliLevelColors = [...]ui.Color{
 	ui.Hex("#feb87f"), ui.Hex("#ff8c3f"), ui.Hex("#f04c49"),
 }
 
-func (a *app) biliCommentItem(c *ui.Context, b *biliApp, bp *biliPlayer, f *biliCommentFeed, cm bili.Comment) {
+type biliCommentComposer struct {
+	cmDraft                    string
+	cmInputBox                 ui.Handle
+	cmReplyRoot, cmReplyParent int64
+	cmReplyToName              string
+	cmWantFocus                bool
+}
+
+type biliCommentPanel struct {
+	*biliCommentComposer
+	comments *biliCommentFeed
+	ownerMID int64
+	player   *biliPlayer // routes notifications and picture previews to the player window
+}
+
+func (bp *biliPlayer) commentPanel() biliCommentPanel {
+	return biliCommentPanel{&bp.biliCommentComposer, bp.comments, bp.video.Owner.MID, bp}
+}
+
+func (a *app) biliCommentItem(c *ui.Context, b *biliApp, bp biliCommentPanel, cm bili.Comment) {
 	ui.Column(c.Key(fmt.Sprintf("bcm:%d", cm.RPID))).Padding(14, cmPadX, 0, cmPadX).Children(func() {
 		ui.Row(c).Gap(cmGap).AlignItems(ui.Start).Children(func() {
 			a.biliCommenterAvatar(c, b, cm, cmAvatar)
 			ui.Column(c).Gap(6).Grow(1).Shrink(1).MinWidth(0).Children(func() {
 				a.biliCommenterLine(c, bp, cm, cmText-2)
-				a.biliCommentText(c, b, f, cm, cmText)
-				a.biliCommentPictures(c, b, cm)
-				a.biliCommentMeta(c, bp, f, cm, cm.RPID)
-				a.biliCommentReplies(c, b, bp, f, cm)
+				a.biliCommentText(c, b, bp.comments, cm, cmText)
+				a.biliCommentPictures(c, b, bp.player, cm)
+				a.biliCommentMeta(c, bp, cm, cm.RPID)
+				a.biliCommentReplies(c, b, bp, cm)
 			})
 		})
 		ui.Box(c).Height(1).Background(pal.hairline).Margin(14, 0, 0, cmAvatar+cmGap)
 	})
 }
 
-func (a *app) biliReplyItem(c *ui.Context, b *biliApp, bp *biliPlayer, f *biliCommentFeed, root int64, cm bili.Comment) {
+func (a *app) biliReplyItem(c *ui.Context, b *biliApp, bp biliCommentPanel, root int64, cm bili.Comment) {
 	ui.Row(c.Key(fmt.Sprintf("bcr:%d", cm.RPID))).Gap(10).AlignItems(ui.Start).Children(func() {
 		a.biliCommenterAvatar(c, b, cm, cmReplyAvatar)
 		ui.Column(c).Gap(4).Grow(1).Shrink(1).MinWidth(0).Children(func() {
 			a.biliCommenterLine(c, bp, cm, cmReplyText-2)
-			a.biliCommentText(c, b, f, cm, cmReplyText)
-			a.biliCommentPictures(c, b, cm)
-			a.biliCommentMeta(c, bp, f, cm, root)
+			a.biliCommentText(c, b, bp.comments, cm, cmReplyText)
+			a.biliCommentPictures(c, b, bp.player, cm)
+			a.biliCommentMeta(c, bp, cm, root)
 		})
 	})
 }
@@ -65,13 +84,13 @@ func (a *app) biliCommenterAvatar(c *ui.Context, b *biliApp, cm bili.Comment, si
 
 // biliCommenterLine is who wrote cm (and whom it answers), with their
 // level, and whether they uploaded the video or it is pinned.
-func (a *app) biliCommenterLine(c *ui.Context, bp *biliPlayer, cm bili.Comment, size float32) {
+func (a *app) biliCommenterLine(c *ui.Context, bp biliCommentPanel, cm bili.Comment, size float32) {
 	ui.Row(c).Gap(5).AlignItems(ui.Center).Children(func() {
 		a.biliCommenterName(c, fmt.Sprintf("bcm-name:%d", cm.RPID), cm.Author, cm.MID, cm.VIP, size)
 		if cm.Level > 0 && cm.Level < len(biliLevelColors) {
 			biliTag(c, fmt.Sprintf("LV%d", cm.Level), white, biliLevelColors[cm.Level])
 		}
-		if bp != nil && cm.MID > 0 && cm.MID == bp.video.Owner.MID {
+		if cm.MID > 0 && cm.MID == bp.ownerMID {
 			biliTag(c, "UP", white, biliAccent)
 		}
 		if cm.ReplyTo != "" {
@@ -272,8 +291,8 @@ func (a *app) biliCommentRuns(c *ui.Context, b *biliApp, cm bili.Comment, size f
 }
 
 // biliCommentPictures are cm's pictures: one in its own shape, several as
-// a row of squares. A click opens them at full size in the app's viewer.
-func (a *app) biliCommentPictures(c *ui.Context, b *biliApp, cm bili.Comment) {
+// a row of squares. A click opens them in the window showing the comment.
+func (a *app) biliCommentPictures(c *ui.Context, b *biliApp, bp *biliPlayer, cm bili.Comment) {
 	if len(cm.Pictures) == 0 {
 		return
 	}
@@ -303,7 +322,11 @@ func (a *app) biliCommentPictures(c *ui.Context, b *biliApp, cm bili.Comment) {
 				for j, q := range cm.Pictures {
 					pics[j] = dy.CommentPic{Thumb: bili.ResizeImageURL(q.URL, 300, 300), Origin: q.URL}
 				}
-				a.openPicViewer(b.img, pics, i)
+				viewer := &a.picViewer
+				if bp != nil && bp.owner != nil {
+					viewer = &bp.owner.picViewer
+				}
+				viewer.show(b.img, pics, i)
 			}
 		}
 	})
@@ -311,7 +334,7 @@ func (a *app) biliCommentPictures(c *ui.Context, b *biliApp, cm bili.Comment) {
 
 // biliCommentMeta is when and where from cm was written, beside its reply
 // and like buttons. A reply answers it within the thread of root.
-func (a *app) biliCommentMeta(c *ui.Context, bp *biliPlayer, f *biliCommentFeed, cm bili.Comment, root int64) {
+func (a *app) biliCommentMeta(c *ui.Context, bp biliCommentPanel, cm bili.Comment, root int64) {
 	ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
 		meta := ago(cm.Created, time.Now())
 		if cm.Location != "" {
@@ -339,14 +362,15 @@ func (a *app) biliCommentMeta(c *ui.Context, bp *biliPlayer, f *biliCommentFeed,
 			}
 		})
 		if lb.Clicked() {
-			a.biliToggleCommentLike(f, cm.RPID)
+			a.biliToggleCommentLike(bp.comments, cm.RPID)
 		}
 	})
 }
 
 // biliCommentReplies are the replies under cm: those Bilibili previews
 // with it, or its whole thread once opened.
-func (a *app) biliCommentReplies(c *ui.Context, b *biliApp, bp *biliPlayer, f *biliCommentFeed, cm bili.Comment) {
+func (a *app) biliCommentReplies(c *ui.Context, b *biliApp, bp biliCommentPanel, cm bili.Comment) {
+	f := bp.comments
 	th := f.threads[cm.RPID]
 	open := th != nil && th.open
 	subs := cm.PreviewReplies
@@ -363,14 +387,17 @@ func (a *app) biliCommentReplies(c *ui.Context, b *biliApp, bp *biliPlayer, f *b
 	ui.Column(c.Key(fmt.Sprintf("bcm-th:%d", cm.RPID))).Margin(4, 0, 0, 0).Padding(12, 12, 8, 12).Gap(14).Radius(8).
 		Background(pal.hover).Children(func() {
 		for _, sub := range subs {
-			a.biliReplyItem(c, b, bp, f, cm.RPID, sub)
+			a.biliReplyItem(c, b, bp, cm.RPID, sub)
 		}
-		ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+		row := ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
 			switch {
 			case open && th.loading:
 				ui.Text(c, tl("正在加载回复…")).FontSize(cmLink).TextColor(pal.faint)
 			case open && th.err != "":
 				ui.Text(c, tl(th.err)).FontSize(cmLink).TextColor(pal.accent).Shrink(1)
+				if biliTextButton(c, fmt.Sprintf("bcm-retry:%d", cm.RPID), "重试") {
+					a.biliLoadReplies(f, cm.RPID, th)
+				}
 			case open && th.hasMore:
 				if biliTextButton(c, fmt.Sprintf("bcm-more:%d", cm.RPID), "加载更多回复") {
 					a.biliLoadReplies(f, cm.RPID, th)
@@ -384,6 +411,9 @@ func (a *app) biliCommentReplies(c *ui.Context, b *biliApp, bp *biliPlayer, f *b
 				a.biliToggleReplyThread(f, cm.RPID)
 			}
 		})
+		if open {
+			th.auto.load(c, row, len(th.items), th.hasMore && !th.loading && th.err == "", func() { a.biliLoadReplies(f, cm.RPID, th) })
+		}
 	})
 }
 

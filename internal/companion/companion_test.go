@@ -61,6 +61,20 @@ func TestPairExportAndSealedBody(t *testing.T) {
 	}
 }
 
+func TestWebEvalPreservesSessionAttributes(t *testing.T) {
+	session := WebCookie{Name: "sessionid", Value: "test", Domain: ".douyin.com", Path: "/", Secure: true, HTTPOnly: true, Expires: 2000000000}
+	_, c := startPair(t, Handlers{WebEval: func(_ context.Context, req WebEvalRequest) (WebEvalResult, error) {
+		if req.Op != OpCookies || req.Platform != "douyin" {
+			return WebEvalResult{}, errors.New("wrong page")
+		}
+		return WebEvalResult{Cookies: []WebCookie{session}}, nil
+	}})
+	result, err := c.WebEval(t.Context(), WebEvalRequest{Platform: "douyin", Op: OpCookies})
+	if err != nil || len(result.Cookies) != 1 || result.Cookies[0] != session {
+		t.Fatalf("lost desktop cookie attributes: %v", err)
+	}
+}
+
 func TestSignedRequestsRejectStrangersAndReplays(t *testing.T) {
 	s, c := startPair(t, Handlers{})
 	base := "http://127.0.0.1:" + strconv.Itoa(s.Port())

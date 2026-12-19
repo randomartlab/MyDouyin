@@ -9,12 +9,14 @@ import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performKeyInput
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.unit.dp
 import dev.margbug.mydouyin.tv.core.Aspect
@@ -82,6 +84,20 @@ class BiliDynamicPostUiTest {
                     "/api/v1/modes/bili/channels" -> MockResponse().setResponseCode(200).setBody(
                         """{"channels":[{"id":"dynamic","title":"动态","kind":"grid"}]}""",
                     )
+                    "/api/v1/modes/bili/detail" -> {
+                        if (url.queryParameter("id") != "dyn:401" || url.queryParameter("extra") != """{"opusId":"1278163794697125911","cvid":"42"}""") {
+                            return MockResponse().setResponseCode(404)
+                        }
+                        MockResponse().setBody(
+                            """{"postBody":{"title":"专栏全文","images":["http://127.0.0.1/1.jpg","http://127.0.0.1/2.jpg"],"blocks":[
+                                {"kind":"heading","runs":[{"text":"第一节"}]},
+                                {"kind":"image","ratio":4},
+                                {"kind":"quote","runs":[{"text":"引用段落"}]},
+                                {"kind":"image","imageIndex":1,"ratio":4},
+                                {"kind":"paragraph","runs":[{"text":"最后一段"},{"text":"链接","url":"https://www.bilibili.com/"}]}
+                            ]}}""",
+                        )
+                    }
                     "/api/v1/modes/bili/feed" -> {
                         val filter = url.queryParameter("filter").orEmpty()
                         feedFilters += filter
@@ -278,6 +294,69 @@ class BiliDynamicPostUiTest {
         composeRule.onNodeWithText("开箱图文标题").assertDoesNotExist()
     }
 
+    private fun openArticle(tv: Boolean): AppViewModel {
+        val vm = createReadyVm()
+        val card = MediaCard(
+            source = Mode.BILI, id = "dyn:401", title = "转发标题", author = "转发者",
+            extra = buildJsonObject {
+                put("kind", "dynamic")
+                put("dynamicType", "forward")
+                put("forwardText", "推荐这篇文章")
+                put("origAuthor", "原作作者")
+                put("origText", "短摘要")
+                put("opusId", "1278163794697125911")
+                put("cvid", "42")
+            },
+        )
+        composeRule.setContent {
+            CompositionLocalProvider(LocalIsTv provides tv) {
+                Box(Modifier.size(if (tv) 960.dp else 412.dp, 540.dp)) { AppRoot(vm) }
+            }
+        }
+        composeRule.runOnIdle { vm.openDynamicPost(card) }
+        composeRule.waitUntil(timeoutMillis = 5_000) {
+            ShadowLooper.idleMainLooper()
+            vm.dynamicPost?.body != null
+        }
+        pumpFrames()
+        composeRule.onNodeWithText("推荐这篇文章").assertIsDisplayed()
+        composeRule.onNodeWithText("@原作作者").assertIsDisplayed()
+        composeRule.onNodeWithText("专栏全文").assertIsDisplayed()
+        composeRule.onNodeWithText("短摘要").assertDoesNotExist()
+        return vm
+    }
+
+    @Test
+    fun touchReadsArticleAndReturnsFromSecondInlineImage() {
+        val vm = openArticle(tv = false)
+        composeRule.onNodeWithText("保存全部 2 张图片", substring = true).assertIsDisplayed()
+        val second = hasContentDescription("正文图片 2/2")
+        composeRule.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("最后一段链接"))
+        composeRule.onNodeWithText("最后一段链接").assertIsDisplayed()
+        composeRule.onNode(second).performClick()
+        pumpFrames()
+        composeRule.onNodeWithText("2 / 2").assertIsDisplayed()
+        composeRule.onNode(hasContentDescription("保存图片")).assertIsDisplayed()
+        composeRule.onNode(hasContentDescription("分享图片")).assertIsDisplayed()
+        composeRule.runOnIdle { vm.onKey(KeyInput(RemoteKey.BACK, KeyPhase.DOWN)) }
+        pumpFrames()
+        composeRule.onNode(second).assertIsDisplayed()
+    }
+
+    @Test
+    fun remoteNavigatesArticleImagesAndStepsThroughFullGallery() {
+        val vm = openArticle(tv = true)
+        composeRule.onNodeWithText("第一节").assertIsDisplayed()
+        composeRule.onRoot().performKeyInput { pressKey(Key.DirectionDown) }
+        pumpFrames()
+        composeRule.onRoot().performKeyInput { pressKey(Key.DirectionCenter) }
+        pumpFrames()
+        composeRule.onNodeWithText("返回动态").assertIsDisplayed()
+        composeRule.runOnIdle { vm.onKey(KeyInput(RemoteKey.RIGHT, KeyPhase.DOWN)) }
+        pumpFrames()
+        composeRule.onNodeWithText("2 / 2").assertIsDisplayed()
+    }
+
     @Test
     fun forwardedDynamicPostRendersForwardCommentAndOriginalBlock() {
         val vm = createReadyVm()
@@ -294,6 +373,7 @@ class BiliDynamicPostUiTest {
                 put("kind", "dynamic")
                 put("dynamicType", "forward")
                 put("dynamicId", "300")
+                put("opusId", "301") // Detail fails, leaving the preview readable.
                 put("pubTime", "刚刚")
                 put("forwardText", "强烈推荐大家看这条动态")
                 put("origAuthor", "原作者UP")
@@ -316,7 +396,7 @@ class BiliDynamicPostUiTest {
         composeRule.onNodeWithText("@原作者UP").assertIsDisplayed()
         composeRule.onNodeWithText("这是原动态的完整正文内容").assertIsDisplayed()
 
-        composeRule.onNode(hasText("关闭")).performClick()
+        composeRule.onNode(hasContentDescription("关闭")).performClick()
         pumpFrames()
         assertNull(vm.dynamicPost)
     }

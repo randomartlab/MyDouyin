@@ -22,6 +22,19 @@ type Error struct {
 	Code    string `json:"code"`
 	Message string `json:"message"`
 	Action  string `json:"action"`
+	// Verify is set with code need_verify: a verification the app can show
+	// on this device. Clients without it fall back to Action (#761).
+	Verify *VerifyChallenge `json:"verify,omitempty"`
+}
+
+// VerifyChallenge is a read the platform held back for its verification.
+// The app shows PageURL, fetches ProbeURL from it with the page's cookies
+// until the answer is no longer held back (the platform's scripts bring up
+// the captcha meanwhile), then calls POST /api/v1/auth/{mode}/verified and
+// retries what failed.
+type VerifyChallenge struct {
+	PageURL  string `json:"pageUrl"`
+	ProbeURL string `json:"probeUrl"`
 }
 
 func (e *Error) Error() string { return e.Message }

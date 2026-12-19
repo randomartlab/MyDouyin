@@ -3,6 +3,9 @@ package live
 import (
 	"context"
 	"crypto/tls"
+	"errors"
+	"fmt"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -16,24 +19,61 @@ const (
 type Platform string
 
 const (
-	PlatformHuya   Platform = "huya"
-	PlatformDouyu  Platform = "douyu"
-	PlatformBili   Platform = "bilibili"
-	PlatformDouyin Platform = "douyin"
-	PlatformWeb    Platform = "web"
+	PlatformHuya    Platform = "huya"
+	PlatformDouyu   Platform = "douyu"
+	PlatformBili    Platform = "bilibili"
+	PlatformDouyin  Platform = "douyin"
+	PlatformYouTube Platform = "youtube"
+	PlatformTwitch  Platform = "twitch"
+	PlatformWeb     Platform = "web"
+)
+
+var (
+	ErrChatUnavailable  = errors.New("live: chat unavailable")
+	ErrExternalPlayback = errors.New("live: external playback required")
 )
 
 func IsLivePlatform(p Platform) bool {
 	switch p {
-	case PlatformHuya, PlatformDouyu, PlatformBili, PlatformDouyin:
+	case PlatformHuya, PlatformDouyu, PlatformBili, PlatformDouyin, PlatformYouTube, PlatformTwitch:
 		return true
 	default:
 		return false
 	}
 }
 
+// Overseas tells whether p is reached through the overseas proxy that TikTok
+// and YouTube use; the domestic platforms connect directly.
+func Overseas(p Platform) bool {
+	return p == PlatformTwitch
+}
+
+// OverseasImageHost tells whether host serves an overseas platform's covers
+// and avatars (Twitch's jtvnw.net), which the overseas proxy fetches too.
+func OverseasImageHost(host string) bool {
+	host = strings.ToLower(host)
+	return host == "jtvnw.net" || strings.HasSuffix(host, ".jtvnw.net")
+}
+
 func IsValidPlatform(p Platform) bool {
 	return IsLivePlatform(p) || p == PlatformWeb
+}
+
+func IsDesktopOnly(p Platform) bool {
+	return p == PlatformYouTube
+}
+
+func roomIDKey(platform Platform, roomID string) string {
+	roomID = strings.TrimSpace(roomID)
+	// YouTube channel and video IDs are case-sensitive. Handles are not.
+	if platform == PlatformYouTube && !strings.HasPrefix(roomID, "@") {
+		return roomID
+	}
+	return strings.ToLower(roomID)
+}
+
+func SameRoomID(platform Platform, a, b string) bool {
+	return roomIDKey(platform, a) == roomIDKey(platform, b)
 }
 
 func CanonicalURL(platform Platform, roomID string) string {
@@ -59,6 +99,21 @@ func CanonicalURL(platform Platform, roomID string) string {
 			return "https://live.douyin.com"
 		}
 		return "https://live.douyin.com/" + cleanID
+	case PlatformTwitch:
+		if cleanID == "" {
+			return "https://www.twitch.tv"
+		}
+		return "https://www.twitch.tv/" + strings.ToLower(cleanID)
+	case PlatformYouTube:
+		switch {
+		case IsYouTubeChannelID(cleanID):
+			return "https://www.youtube.com/channel/" + cleanID + "/live"
+		case IsYouTubeHandle(cleanID):
+			return "https://www.youtube.com/" + url.PathEscape(cleanID) + "/live"
+		case IsYouTubeVideoID(cleanID):
+			return "https://www.youtube.com/watch?v=" + cleanID
+		}
+		return "https://www.youtube.com"
 	default:
 		return cleanID
 	}
@@ -86,6 +141,26 @@ type RoomStatus struct {
 	CheckedAt  time.Time `json:"checkedAt"`
 }
 
+// FollowSync is what came of asking one platform's account for the rooms it
+// follows.
+type FollowSync int
+
+const (
+	FollowSignedOut   FollowSync = iota // no account signed in: nothing asked
+	FollowSynced                        // Rooms are the followed rooms on air now
+	FollowUnsupported                   // signed in, but the follow list can't be read
+	FollowFailed                        // the request failed: Err says why
+)
+
+// AccountFollows is one platform's answer to which followed rooms are live.
+type AccountFollows struct {
+	Platform Platform
+	Sync     FollowSync
+	Rooms    []RoomStatus
+	Partial  bool `json:",omitempty"`
+	Err      error
+}
+
 type Quality struct {
 	ID      string `json:"id"`
 	Label   string `json:"label"`
@@ -106,6 +181,9 @@ type Line struct {
 }
 
 type StreamPlan struct {
+	// DesktopSource carries provider-specific playback state (e.g. a YouTube
+	// adaptive stream session). Never export it to the TV API or persist it.
+	DesktopSource  any               `json:"-"`
 	Platform       Platform          `json:"platform"`
 	RoomID         string            `json:"roomId"`
 	RealRoomID     string            `json:"realRoomId,omitempty"`
@@ -125,27 +203,60 @@ type StreamPlan struct {
 type StreamRequest struct {
 	Platform     Platform `json:"platform"`
 	RoomID       string   `json:"roomId"`
+	VideoID      string   `json:"videoId,omitempty"`
 	QualityID    string   `json:"qualityId,omitempty"`
 	LineID       string   `json:"lineId,omitempty"`
 	AutoHighest  bool     `json:"autoHighest"`
 	SupportsHEVC bool     `json:"supportsHevc"`
 }
 
+// Why a live chat send failed, as the platform answered. The app words them.
+var (
+	// ErrChatSignedOut: no saved login carries what the platform's chat needs.
+	ErrChatSignedOut = errors.New("live: chat needs a signed-in account")
+	// ErrChatLoginExpired: the platform refused the saved login.
+	ErrChatLoginExpired = errors.New("live: chat login expired")
+	// ErrChatNoReceipt: the message went out but the platform never confirmed it.
+	ErrChatNoReceipt = errors.New("live: chat send not confirmed")
+)
+
+// ChatRejected is the platform refusing one message (muted, too fast, a
+// banned word…): Code is its own code, Msg its own words when it gave any.
+type ChatRejected struct {
+	Code int
+	Msg  string
+}
+
+func (e *ChatRejected) Error() string {
+	if e.Msg != "" {
+		return e.Msg
+	}
+	return fmt.Sprintf("live: chat rejected (code %d)", e.Code)
+}
+
 type DanmakuMsg struct {
-	ID        string    `json:"id,omitempty"`
-	Platform  Platform  `json:"platform"`
-	User      string    `json:"user"`
-	Text      string    `json:"text"`
-	Color     uint32    `json:"color,omitempty"`
-	Mode      uint8     `json:"mode,omitempty"`
-	SuperChat bool      `json:"superChat,omitempty"`
-	Price     int       `json:"price,omitempty"`
-	At        time.Time `json:"at"`
+	ID                string    `json:"id,omitempty"`
+	Platform          Platform  `json:"platform"`
+	User              string    `json:"user"`
+	Text              string    `json:"text"`
+	Color             uint32    `json:"color,omitempty"`
+	Mode              uint8     `json:"mode,omitempty"`
+	SuperChat         bool      `json:"superChat,omitempty"`
+	SuperChatDelete   bool      `json:"superChatDelete,omitempty"`
+	SuperChatBackfill bool      `json:"superChatBackfill,omitempty"`
+	Price             int       `json:"price,omitempty"`
+	PriceCNY          float64   `json:"priceCny,omitempty"`
+	DurationSec       int       `json:"durationSec,omitempty"`
+	ExpiresAt         time.Time `json:"expiresAt,omitempty"`
+	HeaderColor       uint32    `json:"headerColor,omitempty"`
+	BgColor           uint32    `json:"bgColor,omitempty"`
+	At                time.Time `json:"at"`
 }
 
 type SearchRoom struct {
 	Platform   Platform  `json:"platform"`
 	RoomID     string    `json:"roomId"`
+	VideoID    string    `json:"videoId,omitempty"`
 	Title      string    `json:"title"`
 	Anchor     string    `json:"anchor"`
 	Category   string    `json:"category,omitempty"`

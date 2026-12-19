@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -385,8 +386,13 @@ func TestYTModeSwitchLazyInitAndPersistence(t *testing.T) {
 			return svc
 		},
 	})
+	stubOfflineServices(a)
 	tt := newTester(a)
-	t.Cleanup(func() { a.ytClose() })
+	t.Cleanup(func() {
+		a.ytClose()
+		a.biliClose()
+		a.settingsSave.cancel()
+	})
 
 	tt.Frame()
 	if a.yt != nil || initCalls != 0 {
@@ -772,32 +778,6 @@ func TestYTProxyPropagationAndDeviceOAuthLogin(t *testing.T) {
 	}
 }
 
-func TestYTPlayerSignerAndIIFEHelpers(t *testing.T) {
-	t.Parallel()
-	sample := `var _yt_player={};(function(g){var window=this;function helper(x){return x}
-Kza=function(a,b="",c=""){a=new g.Kz(a,!0);a.set("alr","yes");return a};function other(){return 1}})(_yt_player);`
-	if got, err := findYTPlayerSigner(sample); err != nil || got != (ytPlayerSigner{name: "Kza"}) {
-		t.Fatalf("findYTPlayerSigner = %+v, %v; want Kza without setup", got, err)
-	}
-	obfuscated := `g.B=[];
-z6a=function(a,b="",c=""){a.B?1:0};
-Vr=function(a,b=g.d[12],c=g.d[12]){var e=g.B[55]%18215;g.B[e^3330]=e^11157728;a=new g.nk(a,!0);a[g.d[e^3484]](g.d[e^3752],g.d[e^1301]);return a};
-foo(){g.B[54]=1;g.B[55]=513383;b=Vr("");g.B[54]=6790049}`
-	if got, err := findYTPlayerSigner(obfuscated); err != nil || got != (ytPlayerSigner{name: "Vr", setup: "g.B[55]=513383;"}) {
-		t.Fatalf("findYTPlayerSigner(obfuscated) = %+v, %v; want Vr seeded by g.B[55]=513383;", got, err)
-	}
-	body, err := unwrapYTPlayerIIFE(sample)
-	if err != nil {
-		t.Fatalf("unwrapYTPlayerIIFE error: %v", err)
-	}
-	if strings.HasPrefix(body, "var window=this;") {
-		t.Fatalf("expected var window=this; stripped, got %q", body)
-	}
-	if !strings.Contains(body, `a.set("alr","yes")`) {
-		t.Fatalf("unwrapped body missing signer: %q", body)
-	}
-}
-
 // TestYTLiveIntegration runs live end-to-end checks against real YouTube over
 // the configured/system overseas proxy when YT_LIVE=1 is set.
 func TestYTLiveIntegration(t *testing.T) {
@@ -847,12 +827,12 @@ func TestYTLiveIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FetchText(PlayerJSURL): %v", err)
 	}
-	signer, err := findYTPlayerSigner(jsCode)
+	signer, err := yt.FindPlayerSigner(jsCode)
 	if err != nil {
-		t.Fatalf("findYTPlayerSigner on live base.js (%d bytes): %v", len(jsCode), err)
+		t.Fatalf("yt.FindPlayerSigner on live base.js (%d bytes): %v", len(jsCode), err)
 	}
-	if _, err := unwrapYTPlayerIIFE(jsCode); err != nil {
-		t.Fatalf("unwrapYTPlayerIIFE failed on live base.js: %v", err)
+	if _, err := yt.UnwrapPlayerIIFE(jsCode); err != nil {
+		t.Fatalf("yt.UnwrapPlayerIIFE failed on live base.js: %v", err)
 	}
 	t.Logf("Live base.js (%d bytes): signer=%+v IIFE unwrapped OK", len(jsCode), signer)
 
@@ -1100,20 +1080,21 @@ func TestYTHomeCardsTakeAvatarsAfterShowing(t *testing.T) {
 	}
 }
 
-// YouTube's bot check of a flagged proxy exit offers the web sign-in that
-// passes it; other refusals do not.
 func TestYTSignInRefusalOffersVerify(t *testing.T) {
 	t.Parallel()
+	botCheck := yt.WatchSession{PlayabilityErr: "请登录，以便我们确认你不是聊天机器人", NeedSignIn: true}
 	for _, tc := range []struct {
-		name   string
-		ws     yt.WatchSession
-		verify bool
+		name     string
+		ws       yt.WatchSession
+		signedIn bool
+		verify   bool
 	}{
-		{"bot check", yt.WatchSession{PlayabilityErr: "请登录，以便我们确认你不是聊天机器人", NeedSignIn: true}, true},
-		{"unavailable", yt.WatchSession{PlayabilityErr: "此视频无法播放"}, false},
+		{"bot check", botCheck, false, true},
+		{"signed in bot check", botCheck, true, true},
+		{"unavailable", yt.WatchSession{PlayabilityErr: "此视频无法播放"}, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			svc := &stubYTService{watchFn: func(_ context.Context, videoID string) (*yt.WatchSession, error) {
+			svc := &stubYTService{hasSession: tc.signedIn, watchFn: func(_ context.Context, videoID string) (*yt.WatchSession, error) {
 				ws := tc.ws
 				ws.VideoID = videoID
 				return &ws, nil
@@ -1131,6 +1112,13 @@ func TestYTSignInRefusalOffersVerify(t *testing.T) {
 			a.ytOpenVideo(yt.Video{ID: "M7lc1UVf-VE"})
 			waitYTPost(t, a, tt, func() bool { return a.yt.player.errMsg != "" })
 			tt.Frame()
+			wantHint := ""
+			if tc.signedIn && tc.verify {
+				wantHint = ytProxyHint
+			}
+			if a.yt.player.errHint != wantHint || tt.HasText(ytProxyHint) != (wantHint != "") {
+				t.Fatalf("proxy hint = %q, rendered %q", a.yt.player.errHint, tt.Texts())
+			}
 			if got := tt.HasText("登录验证"); got != tc.verify {
 				t.Fatalf("登录验证 shown = %v, want %v; texts %q", got, tc.verify, tt.Texts())
 			}
@@ -1574,6 +1562,69 @@ func TestYTDownloadOptionsAndResumeFromList(t *testing.T) {
 	}
 	if body, err := os.ReadFile(filepath.Join(dir, "YouTube-频道-"+videoID+"-720p.srt")); err != nil || !strings.Contains(string(body), "00:00:01,234 --> 00:00:03,000\n字幕内容") {
 		t.Fatalf("subtitle: %s, %v", body, err)
+	}
+}
+
+// 下载列表 deletes one finished record or clears them all, keeping the
+// running download and every file on disk, and the list saved says so (#887).
+func TestYTDownloadListForgetsRecordsKeepsFiles(t *testing.T) {
+	dir := t.TempDir()
+	a, tt, _ := ytPlayerHarness(t, filepath.Join(dir, "settings.json"), nil, nil)
+	y := a.yt
+	y.cfg.ProfileDir = dir
+	done := filepath.Join(dir, "done.mp4")
+	if err := os.WriteFile(done, []byte("video"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	running := &ytDownloadJob{VideoID: "runningVid1", Title: "下载中", Dst: filepath.Join(dir, "running.mp4"), cancel: func() {}, status: "下载中 10%"}
+	y.downloads = []*ytDownloadJob{
+		{VideoID: "doneVideo01", Title: "已下完", Dst: done, Completed: true},
+		{VideoID: "failedVid01", Title: "失败了", Dst: filepath.Join(dir, "failed.mp4"), Error: "网络错误"},
+		running,
+	}
+	y.downloadsOpen = true
+	tt.Frame()
+	saved := func() []string {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(dir, "youtube-downloads.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var jobs []ytDownloadJob
+		if err := json.Unmarshal(raw, &jobs); err != nil {
+			t.Fatal(err)
+		}
+		var ids []string
+		for _, j := range jobs {
+			ids = append(ids, j.VideoID)
+		}
+		return ids
+	}
+
+	// Newest first: the running row has no 删除记录, so the first is the failed one.
+	if err := tt.Click("删除记录"); err != nil {
+		t.Fatalf("click 删除记录: %v (texts %q)", err, tt.Texts())
+	}
+	tt.Frame()
+	if got := saved(); !slices.Equal(got, []string{"doneVideo01", "runningVid1"}) {
+		t.Fatalf("after 删除记录 saved %q", got)
+	}
+	if tt.HasText("失败了") || !tt.HasText("已下完") {
+		t.Fatalf("删除记录 should drop only the failed row: %q", tt.Texts())
+	}
+
+	if err := tt.Click("清除记录"); err != nil {
+		t.Fatalf("click 清除记录: %v (texts %q)", err, tt.Texts())
+	}
+	tt.Frame()
+	if got := saved(); !slices.Equal(got, []string{"runningVid1"}) || len(y.downloads) != 1 || y.downloads[0] != running {
+		t.Fatalf("清除记录 should keep only the running download, saved %q", got)
+	}
+	if tt.HasText("已下完") || !tt.HasText("下载中 10%") || tt.HasText("清除记录") {
+		t.Fatalf("list after 清除记录: %q", tt.Texts())
+	}
+	if _, err := os.Stat(done); err != nil {
+		t.Fatalf("the downloaded file must stay: %v", err)
 	}
 }
 

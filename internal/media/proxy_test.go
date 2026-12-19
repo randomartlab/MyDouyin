@@ -21,6 +21,56 @@ import (
 	"time"
 )
 
+func TestStreamProxyNetdiskChunkedZeroRange(t *testing.T) {
+	payload := bytes.Repeat([]byte("abcdefghijklm"), 48<<10)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "video/mp4")
+		span := r.Header.Get("Range")
+		if span == "" || strings.HasPrefix(span, "bytes=0-") {
+			w.(http.Flusher).Flush() // 200 without Content-Length
+			w.Write(payload)
+			return
+		}
+		var start, end int
+		if _, err := fmt.Sscanf(span, "bytes=%d-%d", &start, &end); err != nil || start >= len(payload) {
+			w.WriteHeader(416)
+			return
+		}
+		end = min(end, start+(32<<10)-1, len(payload)-1)
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(payload)))
+		w.WriteHeader(206)
+		w.Write(payload[start : end+1])
+	}))
+	defer srv.Close()
+	url, release, err := localProxy.register(t.Context(), srv.URL+"/proxy/play", nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	head, err := http.Head(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	head.Body.Close()
+	if head.ContentLength != int64(len(payload)) || head.Header.Get("Accept-Ranges") != "bytes" {
+		t.Errorf("HEAD length=%d ranges=%q", head.ContentLength, head.Header.Get("Accept-Ranges"))
+	}
+	for _, start := range []int{0, 303333} {
+		end := start + 120000
+		req, _ := http.NewRequest(http.MethodGet, url, nil)
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil || resp.StatusCode != 206 || resp.Header.Get("Content-Range") != fmt.Sprintf("bytes %d-%d/%d", start, end, len(payload)) || !bytes.Equal(got, payload[start:end+1]) {
+			t.Errorf("offset %d: HTTP %d, bytes=%d, err=%v", start, resp.StatusCode, len(got), err)
+		}
+	}
+}
+
 func TestStreamProxyNetdiskIgnoresZeroRange(t *testing.T) {
 	payload := bytes.Repeat([]byte("0123456789abcdef"), 64<<10)
 	for _, mode := range []string{"seekable", "ignored", "changed", "changed-after-probe"} {
@@ -228,6 +278,10 @@ func TestStreamProxyHLSRewriteAndHTTPProxy(t *testing.T) {
 	if !strings.Contains(text, "/seg.ts?u=") || !strings.Contains(text, "/seg.key?u=") {
 		t.Fatalf("playlist was not rewritten: %s", text)
 	}
+	route := localProxy.routeOf(pu)
+	if route.requests.Load() != 1 || !route.mediaUnreached() {
+		t.Fatalf("HLS playlist: requests=%d media=%d", route.requests.Load(), route.mediaRequests.Load())
+	}
 	// Fetch the rewritten segment URL and verify Referer is injected.
 	var segURL string
 	for _, line := range strings.Split(text, "\n") {
@@ -246,6 +300,12 @@ func TestStreamProxyHLSRewriteAndHTTPProxy(t *testing.T) {
 	sresp.Body.Close()
 	if string(sdata) != "TSDATA" || segReqs.Load() != 1 {
 		t.Fatalf("segment fetch: data=%q reqs=%d", string(sdata), segReqs.Load())
+	}
+
+	line, hint := route.stallDiagnostic("no picture")
+	want := fmt.Sprintf(`reason="no picture" url=%s listen=%s requests=2 media_requests=1 upstream_bytes=6 self_probe=(ok)`, pu, localProxy.listenAddr())
+	if route.mediaUnreached() || !strings.HasPrefix(line, want) || hint != "" {
+		t.Fatalf("after HLS segment: %q hint=%q", line, hint)
 	}
 
 	// Verify HTTP_PROXY routing through environment variables.
@@ -945,6 +1005,50 @@ func TestExposeCoreProxyRemuxesLiveFLVAndPassthroughsVOD(t *testing.T) {
 	}
 }
 
+func TestLoopbackLiveFLVMediaRequests(t *testing.T) {
+	flv := rewriteFLV(readFLVFixture(t, "hevc_aac.flv"), huyaAnnexBHEVC)
+	srv := fastLiveFLV(t, flv)
+	u, release, err := localProxy.register(t.Context(), srv.URL+"/room.flv", nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	route := localProxy.routeOf(u)
+	playlist := getText(t, u)
+	if !strings.Contains(playlist, `URI="flv/init0.mp4"`) || !route.mediaUnreached() {
+		t.Fatalf("expected only a playlist request, got %d media requests", route.mediaRequests.Load())
+	}
+	line, _ := route.stallDiagnostic("waiting")
+	if !strings.Contains(line, " requests=1 media_requests=0 upstream_bytes=0 self_probe=(ok)") {
+		t.Fatalf("before FLV init: %s", line)
+	}
+	get(t, strings.TrimSuffix(u, "stream.m3u8")+"flv/init0.mp4")
+	if route.mediaUnreached() || route.requests.Load() != 2 || route.mediaRequests.Load() != 1 {
+		t.Fatalf("after FLV init: requests=%d media=%d", route.requests.Load(), route.mediaRequests.Load())
+	}
+}
+
+func TestWinSystemProxyBlocksLoopback(t *testing.T) {
+	for _, tc := range []struct {
+		enabled               uint64
+		server, override, pac string
+		want                  bool
+	}{
+		{1, "127.0.0.1:7890", "", "", true},
+		{1, "proxy:8080", "<local>", "", true}, // <local> covers dotless names only.
+		{1, "proxy:8080", "127.0.0.1;<local>", "", false},
+		{1, "http=proxy:8080;https=proxy:8080", "localhost;127.*", "", false},
+		{1, "proxy:8080", "127.0.0.1", "http://proxy/auto.pac", true},
+		{0, "", "", "http://proxy/auto.pac", true},
+		{0, "proxy:8080", "", "", false},
+		{1, "  ", "", "  ", false},
+	} {
+		if got := winSystemProxyBlocksLoopback(tc.enabled, tc.server, tc.override, tc.pac); got != tc.want {
+			t.Errorf("%+v: got %v", tc, got)
+		}
+	}
+}
+
 func TestMFServerNotFoundLogIncludesURLAndListenAddr(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
@@ -976,7 +1080,7 @@ func TestMFServerNotFoundLogIncludesURLAndListenAddr(t *testing.T) {
 		"MF server not found:",
 		"url=" + pu,
 		"listen=" + localProxy.listenAddr(),
-		"requests=0",
+		"requests=0 media_requests=0",
 		"system_proxy=(",
 		"locator_calls=",
 		"self_probe=(ok)",

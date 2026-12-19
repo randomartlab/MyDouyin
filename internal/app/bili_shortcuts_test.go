@@ -147,10 +147,10 @@ func TestBiliPlayerShortcutsTriggerActions(t *testing.T) {
 	})
 
 	// B toggles danmaku; Shift+M toggles mute; L adds watch later; G follows uploader.
-	dmBefore := a.dmOff
+	dmBefore := a.dmHidden(modeBili)
 	tt.Key(0, ui.KeyB)
 	tt.Frame()
-	if a.dmOff == dmBefore {
+	if a.dmHidden(modeBili) == dmBefore {
 		t.Fatal("B did not toggle danmaku")
 	}
 
@@ -210,7 +210,7 @@ func TestBiliShortcutsBlockedInTextInputs(t *testing.T) {
 	a, tt := newBiliPlayingApp(t, svc)
 	bp := a.bili.player
 	stackBefore := len(a.bili.stack)
-	dmBefore := a.dmOff
+	dmBefore := a.dmHidden(modeBili)
 
 	// Focus the top search box and press shortcut keys.
 	if err := tt.Click("搜索"); err != nil {
@@ -220,9 +220,9 @@ func TestBiliShortcutsBlockedInTextInputs(t *testing.T) {
 	tt.Key(0, ui.KeyBackspace)
 	tt.Key(ui.Alt, ui.KeyLeft)
 	tt.Frame()
-	if likeCalls.Load() != 0 || a.dmOff != dmBefore || bp.favOpen || len(a.bili.stack) != stackBefore {
+	if likeCalls.Load() != 0 || a.dmHidden(modeBili) != dmBefore || bp.favOpen || len(a.bili.stack) != stackBefore {
 		t.Fatalf("search box leaked shortcuts: likes=%d dmOff=%v favOpen=%v stack=%d",
-			likeCalls.Load(), a.dmOff, bp.favOpen, len(a.bili.stack))
+			likeCalls.Load(), a.dmHidden(modeBili), bp.favOpen, len(a.bili.stack))
 	}
 	if a.query != "qce" {
 		t.Fatalf("search box query = %q, want %q", a.query, "qce")
@@ -235,9 +235,9 @@ func TestBiliShortcutsBlockedInTextInputs(t *testing.T) {
 	tt.Type("qceb")
 	tt.Key(0, ui.KeyBackspace)
 	tt.Frame()
-	if likeCalls.Load() != 0 || a.dmOff != dmBefore || bp.favOpen || len(a.bili.stack) != stackBefore {
+	if likeCalls.Load() != 0 || a.dmHidden(modeBili) != dmBefore || bp.favOpen || len(a.bili.stack) != stackBefore {
 		t.Fatalf("danmaku box leaked shortcuts: likes=%d dmOff=%v favOpen=%v stack=%d",
-			likeCalls.Load(), a.dmOff, bp.favOpen, len(a.bili.stack))
+			likeCalls.Load(), a.dmHidden(modeBili), bp.favOpen, len(a.bili.stack))
 	}
 	if bp.dmDraft != "qce" {
 		t.Fatalf("danmaku draft = %q, want %q", bp.dmDraft, "qce")
@@ -253,9 +253,9 @@ func TestBiliShortcutsBlockedInTextInputs(t *testing.T) {
 	tt.Type("qceb")
 	tt.Key(0, ui.KeyBackspace)
 	tt.Frame()
-	if likeCalls.Load() != 0 || a.dmOff != dmBefore || bp.favOpen || len(a.bili.stack) != stackBefore {
+	if likeCalls.Load() != 0 || a.dmHidden(modeBili) != dmBefore || bp.favOpen || len(a.bili.stack) != stackBefore {
 		t.Fatalf("comment box leaked shortcuts: likes=%d dmOff=%v favOpen=%v stack=%d",
-			likeCalls.Load(), a.dmOff, bp.favOpen, len(a.bili.stack))
+			likeCalls.Load(), a.dmHidden(modeBili), bp.favOpen, len(a.bili.stack))
 	}
 	if bp.cmDraft != "qce" {
 		t.Fatalf("comment draft = %q, want %q", bp.cmDraft, "qce")

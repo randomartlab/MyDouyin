@@ -100,6 +100,15 @@ type CloudReservation struct {
 
 var numericID = regexp.MustCompile(`^[0-9]{1,24}$`)
 
+func (sess *accountSession) apply(req *http.Request) {
+	if sess.Cookie != "" {
+		req.Header.Set("Cookie", sess.Cookie)
+	}
+	if sess.Token != "" {
+		req.Header.Set("x-tt-token", sess.Token)
+	}
+}
+
 // call signs and sends one account request under the current session. A
 // payload is sent as gzipped JSON. Writes are never retried.
 func (s *AccountService) call(ctx context.Context, method, path string, params [][2]string, payload any) (map[string]any, error) {
@@ -150,12 +159,7 @@ func (s *AccountService) callWith(ctx context.Context, sess *accountSession, met
 	req.Header.Set("x-ss-dp", appAID)
 	req.Header.Set("lc", "101")
 	req.Header.Set("x-reading-request", strconv.FormatInt(now, 10)+"-"+strconv.FormatInt(int64(mrand.Int32()), 10))
-	if sess.Cookie != "" {
-		req.Header.Set("Cookie", sess.Cookie)
-	}
-	if sess.Token != "" {
-		req.Header.Set("x-tt-token", sess.Token)
-	}
+	sess.apply(req)
 	for k, v := range extra {
 		req.Header.Set(k, v)
 	}
@@ -501,7 +505,9 @@ func (s *AccountService) ReportCooldownRemaining() time.Duration {
 // /reading/bookapi/bookshelf/video/info/v1/.
 const cloudFavoritePages = 20
 
-// CloudFavorites reads the account's video shelf.
+// CloudFavorites keeps the phone's shelf order across pages. CollectedAt is
+// the entry's collect_time, zero without one: modify_time changes as the
+// series is watched, and is no collection time (#841).
 func (s *AccountService) CloudFavorites(ctx context.Context) ([]CloudFavorite, error) {
 	obj, err := s.call(ctx, http.MethodGet, "/reading/bookapi/bookshelf/video/info/v1/", nil, nil)
 	var favs []CloudFavorite
@@ -560,7 +566,6 @@ func (s *AccountService) CloudFavorites(ctx context.Context) ([]CloudFavorite, e
 				}
 			}
 		}
-		slices.SortStableFunc(favs, func(a, b CloudFavorite) int { return b.CollectedAt.Compare(a.CollectedAt) })
 	}
 	var missing []string
 	for _, f := range favs {
@@ -615,13 +620,12 @@ func parseCloudFavorites(obj map[string]any) ([]CloudFavorite, error) {
 				EpisodeCount: count,
 				ContentType:  int(firstPositive(jsonInt(row, "content_type"), jsonInt(video, "content_type"))),
 			},
-			CollectedAt: parseTimestamp(firstPositive(jsonInt(row, "collect_time"), jsonInt(row, "modify_time"))),
+			CollectedAt: parseTimestamp(jsonInt(row, "collect_time")),
 		})
 	}
 	if len(rows) > 0 && len(out) == 0 {
 		return nil, errors.New("账户收藏条目格式已变化")
 	}
-	slices.SortStableFunc(out, func(a, b CloudFavorite) int { return b.CollectedAt.Compare(a.CollectedAt) })
 	return out, nil
 }
 

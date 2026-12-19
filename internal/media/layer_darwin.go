@@ -1,3 +1,5 @@
+//go:build darwin && !ios
+
 package media
 
 import (
@@ -21,6 +23,7 @@ type Layer struct {
 	hidden, masked             bool
 	radius                     float32
 	turns                      int
+	mirrored                   bool
 	gravities                  [3]objc.ID
 }
 
@@ -106,12 +109,13 @@ func (v *Layer) PlaceIn(window uintptr, picture, clip ui.Rect, cover bool, radiu
 	if cover {
 		fit = ui.Cover
 	}
-	return v.PlaceInFit(window, picture, clip, fit, radius, turns)
+	return v.PlaceInFit(window, picture, clip, fit, radius, turns, false)
 }
 
 // PlaceInFit places and clips the layer using the requested video fit mode
-// (Contain, Cover, or FillBox for stretch).
-func (v *Layer) PlaceInFit(window uintptr, picture, clip ui.Rect, fit ui.Fit, radius float32, turns int) error {
+// (Contain, Cover, or FillBox for stretch), the picture mirrored side to
+// side if mirrored, then turned turns quarters clockwise.
+func (v *Layer) PlaceInFit(window uintptr, picture, clip ui.Rect, fit ui.Fit, radius float32, turns int, mirrored bool) error {
 	defer autorelease()()
 	x, y, w, h := float64(picture.X), float64(picture.Y), float64(picture.W), float64(picture.H)
 	mx, my, mw, mh := float64(clip.X-picture.X), float64(clip.Y-picture.Y), float64(clip.W), float64(clip.H)
@@ -125,6 +129,9 @@ func (v *Layer) PlaceInFit(window uintptr, picture, clip ui.Rect, fit ui.Fit, ra
 	case 3:
 		bw, bh = h, w
 		mx, my, mw, mh = h-my-mh, mx, mh, mw
+	}
+	if mirrored { // the mask is in the layer's own space, before the mirror
+		mx = bw - mx - mw
 	}
 	my = bh - my - mh
 	if v.layer == 0 {
@@ -172,7 +179,7 @@ func (v *Layer) PlaceInFit(window uintptr, picture, clip ui.Rect, fit ui.Fit, ra
 		y = bounds.H - y - h
 	}
 	frame := [8]float64{x, y, w, h, mx, my, mw, mh}
-	geometryChanged := moved || v.frame != frame || v.fit != fit || v.radius != radius || v.turns != turns
+	geometryChanged := moved || v.frame != frame || v.fit != fit || v.radius != radius || v.turns != turns || v.mirrored != mirrored
 	if !geometryChanged && !wasHidden {
 		return nil
 	}
@@ -197,13 +204,17 @@ func (v *Layer) PlaceInFit(window uintptr, picture, clip ui.Rect, fit ui.Fit, ra
 	if geometryChanged {
 		v.layer.Send(sel("setBounds:"), layerRect{W: bw, H: bh})
 		v.layer.Send(sel("setPosition:"), layerPoint{X: x + w/2, Y: y + h/2})
-		if moved || v.turns != turns {
+		if moved || v.turns != turns || v.mirrored != mirrored {
 			cos := [4]float64{1, 0, -1, 0}[turns]
 			sin := [4]float64{0, -1, 0, 1}[turns]
 			if flipped {
 				sin = -sin
 			}
-			v.layer.Send(sel("setAffineTransform:"), layerAffine{A: cos, B: sin, C: -sin, D: cos})
+			m := layerAffine{A: cos, B: sin, C: -sin, D: cos}
+			if mirrored { // x mirrored first: the rotation's first row negated
+				m.A, m.B = -m.A, -m.B
+			}
+			v.layer.Send(sel("setAffineTransform:"), m)
 		}
 		if cropped := clip != picture; cropped {
 			v.mask.Send(sel("setFrame:"), layerRect{X: mx, Y: my, W: mw, H: mh})
@@ -224,7 +235,7 @@ func (v *Layer) PlaceInFit(window uintptr, picture, clip ui.Rect, fit ui.Fit, ra
 			gravity = v.gravities[2]
 		}
 		v.layer.Send(sel("setVideoGravity:"), gravity)
-		v.frame, v.fit, v.radius, v.turns = frame, fit, radius, turns
+		v.frame, v.fit, v.radius, v.turns, v.mirrored = frame, fit, radius, turns, mirrored
 	}
 	if v.hidden {
 		v.layer.Send(sel("setHidden:"), false)

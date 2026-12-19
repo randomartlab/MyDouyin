@@ -11,6 +11,123 @@ import (
 	"douyin/internal/hg"
 )
 
+func TestHGFeedEpisodeCount(t *testing.T) {
+	a := &app{hg: &hgApp{}}
+	hp := &hgPlayer{feed: true, series: hg.Series{ID: "s", Title: "被裁99次后，我反手把公司买了", FollowCount: 987654}}
+	const width = 540
+	tt := ui.NewTester(func(c *ui.Context) {
+		ui.Column(c).Fill().Background(ui.RGB(0, 0, 0)).Children(func() {
+			a.hgStageTopOverlay(c, a.hg, hp, 1, true)
+		})
+	}, width, 80)
+	tt.Frame()
+	if tt.HasText("共 0 集") || tt.HasText("第 1/0 集") {
+		t.Fatal(tt.Texts())
+	}
+	hp.series.EpisodeCount = 998
+	tt.Frame()
+	if !tt.HasText("共 998 集") {
+		t.Fatal(tt.Texts())
+	}
+	hp.episodes = make([]hg.Episode, 1000)
+	for _, i := range []int{0, 999} {
+		hp.epIdx = i
+		tt.Frame()
+		var right float32
+		for _, label := range []string{fmt.Sprintf("第 %d/1000 集", i+1), "刷剧下滑：换一部", "刷剧下滑：换一集", "刷剧范围：全部", "刷剧范围：真人剧", "刷剧范围：漫剧", "看完整", "追剧"} {
+			r, ok := tt.Find(label)
+			if !ok || r.X < right || r.X+r.W > width || r.W == 0 {
+				t.Fatalf("%s at %+v after %v: %q", label, r, right, tt.Texts())
+			}
+			right = r.X + r.W
+		}
+	}
+	shot(t, tt, "hg-feed-total.png")
+	defer uiEnglish.Store(uiEnglish.Swap(true))
+	tt.Frame()
+	if r, ok := tt.Find("Watch in full"); !ok || r.X+r.W > width || !tt.HasText("Ep 1000/1000") {
+		t.Fatalf("English episode count or controls missing: %+v %q", r, tt.Texts())
+	}
+	if r, ok := tt.Find(tl("追剧")); !ok || r.X+r.W > width {
+		t.Fatalf("favorite clipped: %+v", r)
+	}
+	shot(t, tt, "hg-feed-total-en.png")
+}
+
+func TestHGFeedSeasonLayout(t *testing.T) {
+	a := &app{hg: &hgApp{}}
+	hp := &hgPlayer{
+		feed: true, series: hg.Series{ID: "b", Title: "被裁99次后，我反手把公司买了", CoverURL: "cover", FollowCount: 987654},
+		episodes: make([]hg.Episode, 1000), epIdx: 999,
+		seasons: []hg.Season{{SeriesID: "a"}, {SeriesID: "b"}, {SeriesID: "c", ReleaseStatus: hg.ReleaseUpcoming}},
+	}
+	defer uiEnglish.Store(uiEnglish.Load())
+	for _, en := range []bool{false, true} {
+		uiEnglish.Store(en)
+		for _, width := range []int{1200, 972, 800, 652, 540} {
+			hp.feed = true
+			tt := ui.NewTester(func(c *ui.Context) {
+				ui.Column(c).Fill().Background(ui.RGB(0, 0, 0)).Children(func() { a.hgStageTopOverlay(c, a.hg, hp, 1, true) })
+			}, width, 100)
+			tt.Frame()
+			tt.Frame()
+			season := onOff(en, "Season 2/3", "第 2/3 季")
+			var prev ui.Rect
+			for _, label := range []string{
+				onOff(en, "Ep 1000/1000", "第 1000/1000 集"), season,
+				tl("刷剧下滑：换一部"), tl("刷剧下滑：换一集"),
+				tl("刷剧范围：全部"), tl("刷剧范围：真人剧"), tl("刷剧范围：漫剧"),
+				tl("看完整"), tl("追剧"),
+			} {
+				r, ok := tt.Find(label)
+				overlap := r.Y < prev.Y+prev.H && r.X+0.01 < prev.X+prev.W
+				if !ok || overlap || r.W <= 0 || r.X < 0 || r.X+r.W > float32(width)-16 || r.Y+r.H > 100 {
+					t.Fatalf("width %d: %s at %+v after %+v: %q", width, label, r, prev, tt.Texts())
+				}
+				prev = r
+			}
+			shot(t, tt, fmt.Sprintf("hg-feed-season-%d-en-%t.png", width, en))
+			hp.feed = false
+			tt.Frame()
+			if tt.HasText(season) {
+				t.Fatalf("season shown outside 刷剧: %q", tt.Texts())
+			}
+		}
+	}
+}
+
+func TestHGFeedSeasonChanges(t *testing.T) {
+	a, tt := newHGTestApp(t, &stubHGService{
+		seasonsFn: func(_ context.Context, id string) ([]hg.Season, error) {
+			if id == "solo" {
+				return []hg.Season{{SeriesID: id, Current: true}}, nil
+			}
+			return []hg.Season{{SeriesID: "a"}, {SeriesID: "b", Current: true}, {SeriesID: "c", ReleaseStatus: hg.ReleaseUpcoming}}, nil
+		},
+	})
+	a.switchMode(modeHongguo)
+	a.hg.feed = []hg.Series{{ID: "b", Title: "多季剧"}, {ID: "solo", Title: "单季剧"}}
+	a.hg.feedIdx = 0
+	a.hgSelectRoot(hgRootFeed)
+	tt.Frame()
+	waitUntil(t, a, tt, "second season", func() bool { return tt.HasText("第 2/3 季") })
+	tt.Key(0, ui.KeyDown)
+	tt.Frame()
+	waitUntil(t, a, tt, "single season loaded", func() bool { return tt.HasText("单季剧") && len(a.hg.player.seasons) == 1 })
+	if tt.HasText("第 2/3 季") || tt.HasText("第 1/1 季") {
+		t.Fatal(tt.Texts())
+	}
+	a.hg.feedNav = time.Time{}
+	tt.Key(0, ui.KeyUp)
+	tt.Frame()
+	waitUntil(t, a, tt, "second season again", func() bool { return tt.HasText("第 2/3 季") })
+	tt.Key(ui.Shift, ui.KeyE)
+	tt.Frame()
+	if !tt.HasText("第 1/3 季") || tt.HasText("第 2/3 季") {
+		t.Fatal(tt.Texts())
+	}
+}
+
 // 刷剧 (#47) plays a random drama from 发现 at once; ↓ and the wheel play
 // another one, ↑ the one before, and Back leaves for the root it came from.
 func TestHGFeedSwipesDramas(t *testing.T) {

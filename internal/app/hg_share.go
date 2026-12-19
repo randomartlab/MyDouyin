@@ -156,11 +156,10 @@ func (a *app) hgShareDialog(c *ui.Context, h *hgApp) {
 			ui.TextInputBase(c.Key("hg-share-search"), &p.query).Grow(1).Placeholder(tl("搜索朋友")).Label(tl("搜索朋友")).TextColor(pal.text).PlaceholderColor(pal.faint).FontSize(13)
 		})
 		ui.Scroll(c.Key("hg-share-chats")).Height(min(280, max(60, height-330), float32(len(p.chats))*52)).Children(func() {
-			q := strings.ToLower(strings.TrimSpace(p.query))
 			found := false
 			for _, ch := range p.chats {
 				name := hgFirstNonEmpty(ch.Peer.Name, ch.ID)
-				if !strings.Contains(strings.ToLower(name), q) {
+				if !nameMatches(p.query, name, ch.Peer.Nickname) {
 					continue
 				}
 				found = true

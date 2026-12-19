@@ -5,3 +5,17 @@ build.noindex/
 .wrangler/
 .DS_Store
 /douyin
+.gocache/
+dist/
+testdata/weread/dex/
+testdata/weread/jadx-out/
+testdata/weread/emu/
+testdata/weread/lib/
+testdata/weread/__pycache__/
+testdata/weread/*.apk
+testdata/weread/*.bin
+testdata/weread/nuxt_*
+testdata/weread/webindex.html
+testdata/weread/all_strings.txt
+testdata/weread/emu_gensig*.py
+testdata/weread/jni_sig.py

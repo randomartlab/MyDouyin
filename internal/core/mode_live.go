@@ -29,8 +29,10 @@ import (
 
 func init() { constructors[ModeLive] = newLiveMode }
 
-// newLiveHTTPClient builds ModeLive's HTTP client for Huya, Douyu and link
-// resolution; tests swap in a mock transport.
+// newLiveHTTPClient builds ModeLive's HTTP client: through resolver's
+// overseas proxy for the overseas platforms (live.Overseas), and with a nil
+// resolver, which takes only the system proxy, for the domestic ones and link
+// resolution. Tests swap in a mock transport.
 var newLiveHTTPClient = func(resolver *netproxy.Resolver) *http.Client {
 	tr := netproxy.NewTransport(resolver.Proxy)
 	tr.TLSClientConfig = &tls.Config{CipherSuites: live.LegacyCipherSuites()}
@@ -45,6 +47,9 @@ var newLiveHTTPClient = func(resolver *netproxy.Resolver) *http.Client {
 var newLiveStreamClient = func(m *liveMode, p live.Platform) *http.Client {
 	if p == live.PlatformBili && m.bili != nil {
 		return m.bili.MediaClient()
+	}
+	if live.Overseas(p) {
+		return m.overseasMedia
 	}
 	return nil
 }
@@ -67,12 +72,14 @@ const (
 
 type liveMode struct {
 	base
-	e       *env
-	proxy   netproxy.Resolver
-	hub     *livehub.Hub
-	bili    bili.Service
-	dy      *dy.Client
-	dyPages *cursorPages[dy.Video]
+	e     *env
+	proxy netproxy.Resolver // the overseas proxy (SetProxy)
+	// overseasMedia streams the overseas platforms' media through proxy.
+	overseasMedia *http.Client
+	hub           *livehub.Hub
+	bili          bili.Service
+	dy            *dy.Client
+	dyPages       *cursorPages[dy.Video]
 }
 
 func newLiveMode(e *env) (adapter, error) {
@@ -83,6 +90,7 @@ func newLiveMode(e *env) (adapter, error) {
 	if e.settings != nil {
 		_ = m.proxy.Set(e.settings.Get().ProxyURL)
 	}
+	m.overseasMedia = &http.Client{Transport: netproxy.NewTransport(m.proxy.Proxy)}
 
 	var biliSvc bili.Service
 	if a, err := e.peerMode(ModeBili); err == nil {
@@ -115,13 +123,14 @@ func newLiveMode(e *env) (adapter, error) {
 		followsPath = filepath.Join(e.profileDir, "live-follows.json")
 	}
 	lh, err := livehub.New(livehub.Config{
-		HTTPClient:   newLiveHTTPClient(&m.proxy),
-		FollowsPath:  followsPath,
-		HuyaCookies:  func() string { return readLiveCookieHeader(filepath.Join(e.profileDir, "huya-cookies.json")) },
-		DouyuCookies: func() string { return readLiveCookieHeader(filepath.Join(e.profileDir, "douyu-cookies.json")) },
-		Bili:         biliSvc,
-		Douyin:       dyCli,
-		DouyinWSSign: m.signDouyinWS,
+		HTTPClient:         newLiveHTTPClient(nil),
+		OverseasHTTPClient: newLiveHTTPClient(&m.proxy),
+		FollowsPath:        followsPath,
+		HuyaCookies:        func() string { return readLiveCookieHeader(filepath.Join(e.profileDir, "huya-cookies.json")) },
+		DouyuCookies:       func() string { return readLiveCookieHeader(filepath.Join(e.profileDir, "douyu-cookies.json")) },
+		Bili:               biliSvc,
+		Douyin:             dyCli,
+		DouyinWSSign:       m.signDouyinWS,
 	})
 	if err != nil {
 		return nil, err
@@ -230,6 +239,21 @@ func encodeLiveRoomID(p live.Platform, roomID string) string {
 	return string(p) + ":" + strings.TrimSpace(roomID)
 }
 
+// The shared follow store can also contain channels playable only on desktop.
+func isTVLivePlatform(p live.Platform) bool {
+	return live.IsLivePlatform(p) && !live.IsDesktopOnly(p)
+}
+
+func isDesktopLiveInput(raw string) bool {
+	if prefix, _, ok := strings.Cut(raw, ":"); ok {
+		p := live.Platform(strings.ToLower(strings.TrimSpace(prefix)))
+		if live.IsLivePlatform(p) {
+			return live.IsDesktopOnly(p)
+		}
+	}
+	return live.IsDesktopOnly(live.ParseInput(raw, "").Platform)
+}
+
 func parseLiveRoomID(id string) (live.Platform, string, error) {
 	pRaw, rid, ok := strings.Cut(strings.TrimSpace(id), ":")
 	if !ok {
@@ -237,7 +261,7 @@ func parseLiveRoomID(id string) (live.Platform, string, error) {
 	}
 	p := live.Platform(strings.ToLower(strings.TrimSpace(pRaw)))
 	rid = strings.TrimSpace(rid)
-	if !live.IsLivePlatform(p) || rid == "" {
+	if !isTVLivePlatform(p) || rid == "" {
 		return "", "", errBadRequest("不支持的直播平台或房间号：" + id)
 	}
 	return p, rid, nil
@@ -264,7 +288,7 @@ func (m *liveMode) resolveRoomTarget(ctx context.Context, id string, extra map[s
 }
 
 func isPlayableParsedLive(p live.ParsedInput) bool {
-	if !p.OK || !live.IsLivePlatform(p.Platform) || strings.TrimSpace(p.RoomID) == "" {
+	if !p.OK || !isTVLivePlatform(p.Platform) || strings.TrimSpace(p.RoomID) == "" {
 		return false
 	}
 	if p.Platform == live.PlatformDouyin && strings.EqualFold(strings.TrimSpace(p.RoomID), "home") {
@@ -283,6 +307,8 @@ func livePlatformLabel(p live.Platform) string {
 		return "B站"
 	case live.PlatformDouyin:
 		return "抖音"
+	case live.PlatformTwitch:
+		return "Twitch"
 	default:
 		return string(p)
 	}
@@ -339,7 +365,7 @@ func (m *liveMode) Channels(context.Context) ([]ChannelTab, error) {
 		channels := fs.List()
 		populated := make(map[string]bool)
 		for _, ch := range channels {
-			if live.IsLivePlatform(ch.Platform) && strings.TrimSpace(ch.Group) != "" && ch.Group != "全部" {
+			if isTVLivePlatform(ch.Platform) && strings.TrimSpace(ch.Group) != "" && ch.Group != "全部" {
 				populated[ch.Group] = true
 			}
 		}
@@ -427,7 +453,7 @@ func (m *liveMode) feedFollowed(ctx context.Context, tab, group string) (FeedPag
 	all := fs.List()
 	filtered := make([]live.Channel, 0, len(all))
 	for _, ch := range all {
-		if !live.IsLivePlatform(ch.Platform) {
+		if !isTVLivePlatform(ch.Platform) {
 			continue
 		}
 		if group != "" && ch.Group != group {
@@ -616,7 +642,7 @@ func (m *liveMode) douyinVideoLiveCard(v dy.Video) (MediaCard, bool) {
 
 func (m *liveMode) Search(ctx context.Context, q, cursor string) (SearchSection, error) {
 	q = strings.TrimSpace(q)
-	if q == "" {
+	if q == "" || isDesktopLiveInput(q) {
 		return SearchSection{Source: ModeLive, Label: modeMeta[ModeLive].Label, Items: []MediaCard{}}, nil
 	}
 
@@ -665,7 +691,7 @@ func (m *liveMode) Search(ctx context.Context, q, cursor string) (SearchSection,
 			qLower := strings.ToLower(q)
 			var matched []live.Channel
 			for _, ch := range fs.List() {
-				if !live.IsLivePlatform(ch.Platform) {
+				if !isTVLivePlatform(ch.Platform) {
 					continue
 				}
 				if strings.Contains(strings.ToLower(ch.Name), qLower) ||
@@ -991,10 +1017,22 @@ func (m *liveMode) Play(ctx context.Context, scope *PlayScope, req PlayRequest) 
 		headers["Referer"] = plan.Referer
 	}
 
-	proxiedURL, err := scope.Stream(ctx, streamURL, media.StreamOptions{
-		Headers: headers,
-		Client:  newLiveStreamClient(m, p),
-	}, false)
+	opts := media.StreamOptions{Headers: headers, Client: newLiveStreamClient(m, p)}
+	var proxiedURL string
+	if p == live.PlatformBili && lineID == "" && len(plan.Lines) > 1 {
+		urls := make([]string, len(plan.Lines))
+		for i, line := range plan.Lines {
+			urls[i] = line.URL
+		}
+		var picked int
+		proxiedURL, picked, err = openBiliLiveStream(ctx, scope, urls, opts)
+		if err == nil && picked != 0 {
+			plan.Lines[0].Active = false
+			plan.Lines[picked].Active = true
+		}
+	} else {
+		proxiedURL, err = scope.Stream(ctx, streamURL, opts, false)
+	}
 	if err != nil {
 		return PlaySession{}, ErrUpstream(err)
 	}
@@ -1092,6 +1130,9 @@ func (m *liveMode) LiveDanmaku(ctx context.Context, roomID string, connected fun
 	}
 	connected()
 	err = m.hub.ConnectDanmaku(ctx, p, rid, func(msg live.DanmakuMsg) {
+		if msg.SuperChatBackfill || msg.SuperChatDelete {
+			return
+		}
 		text := strings.TrimSpace(msg.Text)
 		if text == "" {
 			return
@@ -1120,7 +1161,10 @@ func (m *liveMode) Image(ctx context.Context, rawURL string) ([]byte, string, bo
 	}
 	host := strings.ToLower(u.Hostname())
 	var ref string
+	var proxy *netproxy.Resolver // direct but for the overseas platforms
 	switch {
+	case live.OverseasImageHost(host):
+		ref, proxy = "https://www.twitch.tv/", &m.proxy
 	case strings.Contains(host, "hdslb.com") || strings.Contains(host, "bilibili.com"):
 		ref = "https://www.bilibili.com/"
 	case strings.Contains(host, "huyaimg.com") || strings.Contains(host, "msstatic.com") || strings.Contains(host, "huya.com"):
@@ -1138,7 +1182,7 @@ func (m *liveMode) Image(ctx context.Context, rawURL string) ([]byte, string, bo
 	}
 	req.Header.Set("User-Agent", live.DesktopUA)
 	req.Header.Set("Referer", ref)
-	resp, err := newLiveHTTPClient(&m.proxy).Do(req)
+	resp, err := newLiveHTTPClient(proxy).Do(req)
 	if err != nil {
 		return nil, "", true, ErrUpstream(err)
 	}

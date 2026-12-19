@@ -7,31 +7,27 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
+	"douyin/internal/hub"
 	"douyin/internal/rr"
 )
 
 const (
-	rrMaxContentW  = 1500
 	rrPosterMinW   = 168
 	rrPosterGap    = 18
 	rrWideCardMinW = 480
 )
 
 func rrPageInset(winW float32) float32 {
-	avail := winW - contentLeft
-	if avail > rrMaxContentW+40 {
-		return (avail - rrMaxContentW) / 2
-	}
-	return 16
+	return biliPageInset(winW)
 }
 
-func rrPosterCols(winW, inset float32) int {
-	inner := max(360, winW-contentLeft-inset*2-barGutter)
+func (a *app) rrPosterCols(winW, inset float32) int {
+	inner := max(360, winW-a.pageLeft()-inset*2-barGutter)
 	return max(3, min(7, int((inner+rrPosterGap)/(rrPosterMinW+rrPosterGap))))
 }
 
-func rrWideCols(winW, inset float32) int {
-	if winW-contentLeft-inset*2-barGutter >= 2*rrWideCardMinW+rrPosterGap {
+func (a *app) rrWideCols(winW, inset float32) int {
+	if winW-a.pageLeft()-inset*2-barGutter >= 2*rrWideCardMinW+rrPosterGap {
 		return 2
 	}
 	return 1
@@ -45,12 +41,17 @@ func (a *app) rrView(c *ui.Context) {
 	a.rrEnsureActiveLoaded()
 
 	_, winH := a.roomSize(c)
-	ui.Box(c.Key("rr-root")).Fill().Children(func() {
+	root := ui.Box(c.Key("rr-root")).Fill()
+	if rp := r.player; rp != nil && a.rrPlaying() {
+		a.coverMenu(root, r.img, rp.drama.CoverURL, "人人视频", rp.drama.Title, rp.drama.ID)
+	}
+	root.Children(func() {
 		a.mainVideo.background(c, pal.bg)
 		if a.theater && a.rrPlaying() {
 			ui.Row(c.Key("rr-theater-row")).Fill().AlignItems(ui.Stretch).Children(func() {
 				a.rrPlayerView(c, r, r.top())
 			})
+			a.rrDock(c, r, winH) // at the left edge (#890)
 			return
 		}
 		a.rrDock(c, r, winH)
@@ -147,11 +148,7 @@ func (a *app) rrTopBar(c *ui.Context, r *rrApp) {
 				if iconButton(c.Key("rr-search-clear"), iconClose, 12, pal.muted, "清空搜索").Clicked() {
 					a.query = ""
 					r.suggests, r.sugFor = nil, ""
-					r.sugSeq++
-					if r.sugTimer != nil {
-						r.sugTimer.Stop()
-						r.sugTimer = nil
-					}
+					a.cancelSuggestions()
 				}
 			}
 			ui.Box(c).Width(1).Height(16).Background(pal.hairline)
@@ -221,13 +218,14 @@ func (a *app) rrSearchList(c *ui.Context) {
 		return
 	}
 
-	hasRecent := a.hub != nil && len(a.hub.Searches(1)) > 0
+	history := a.searchHistory(hub.Renren)
+	hasRecent := len(history.Searches(1)) > 0
 	if len(r.hotSearch) == 0 && !hasRecent {
 		return
 	}
 	ui.Column(c.Key("rr-hot-list")).Absolute().Top(top).Left(left).Width(width).Padding(10, 8).Gap(4).Radius(10).
 		Background(pal.popover).Border(1, pal.popoverBd).Shadow(0, 10, 30, -6, pal.cardShadow).ZIndex(60).Children(func() {
-		a.hubRecentRows(c, func(w string) {
+		a.hubRecentRows(c, history, func(w string) {
 			a.query = w
 			a.rrSearch(w)
 		})
@@ -396,7 +394,7 @@ func (a *app) rrAvatar(c *ui.Context, r *rrApp, url, name string, size float32) 
 
 func (a *app) rrHomeView(c *ui.Context, r *rrApp) {
 	winW, _ := a.roomSize(c)
-	inset := rrPageInset(winW)
+	inset := pageMargin(winW - a.pageLeft())
 
 	// Channel navigation bar
 	ui.Column(c.Key("rr-home-head-wrap")).FillWidth().Children(func() {
@@ -455,7 +453,7 @@ func (a *app) rrHomeView(c *ui.Context, r *rrApp) {
 	feedKey := rrChannelFeedKey(ch)
 	feed := r.homeFeed(feedKey)
 	shelves := feed.shelves()
-	cols := rrPosterCols(winW, inset)
+	cols := a.rrPosterCols(winW, inset)
 
 	type shelfRow struct{ section, start int } // start < 0 is the heading
 	rows := make([]shelfRow, 0, len(shelves)*2)
@@ -521,7 +519,7 @@ func (a *app) rrHomeView(c *ui.Context, r *rrApp) {
 			return
 		}
 		// Feed footer: error / loading / load more / empty
-		ui.Column(c.Key("rr-home-foot:"+feedKey)).FillWidth().Padding(8, 0, 16, 0).AlignItems(ui.Center).Gap(10).Children(func() {
+		foot := ui.Column(c.Key("rr-home-foot:"+feedKey)).FillWidth().Padding(8, 0, 16, 0).AlignItems(ui.Center).Gap(10).Children(func() {
 			if feed.err != "" {
 				a.rrErrorBanner(c, "home:"+feedKey, feed.err, func() {
 					a.rrLoadHome(ch, len(shelves) == 0 && len(feed.banners) == 0)
@@ -541,6 +539,7 @@ func (a *app) rrHomeView(c *ui.Context, r *rrApp) {
 				ui.Text(c, tl("已展示全部推荐内容")).FontSize(12.5).TextColor(pal.faint)
 			}
 		})
+		feed.auto.load(c, foot, len(rows), len(shelves) > 0 && feed.hasMore && !feed.loading && feed.err == "", func() { a.rrLoadHome(ch, false) })
 	}).Grow(1)
 }
 
@@ -550,6 +549,7 @@ func (a *app) rrBannerStrip(c *ui.Context, r *rrApp, feedKey string, banners []r
 		for i, bn := range banners {
 			card := ui.ButtonBase(c.Key(fmt.Sprintf("rr-bn:%d:%s:%s", i, bn.ID, bn.DramaID))).
 				Width(348).Height(192).Radius(12).Clip().FocusRing(false).Label(tl(rrFirstNonEmpty(bn.Title, "精选推荐")))
+			a.coverMenu(card, r.img, bn.CoverURL, "人人视频", bn.Title, bn.DramaID)
 			hovered := card.Hovered()
 			card.Background(pal.well).
 				Border(1, onOff(hovered, pal.cardHoverBd, pal.cardBorder)).
@@ -603,7 +603,7 @@ func (a *app) rrBannerStrip(c *ui.Context, r *rrApp, feedKey string, banners []r
 
 func (a *app) rrFilterView(c *ui.Context, r *rrApp) {
 	winW, _ := a.roomSize(c)
-	inset := rrPageInset(winW)
+	inset := pageMargin(winW - a.pageLeft())
 
 	if r.filterErr != "" && len(r.filterRows) == 0 {
 		ui.Column(c.Key("rr-filter-panel-err")).Padding(16, inset+barGutter, 12, inset).Children(func() {
@@ -668,7 +668,7 @@ func (a *app) rrFilterView(c *ui.Context, r *rrApp) {
 
 func (a *app) rrRankView(c *ui.Context, r *rrApp) {
 	winW, _ := a.roomSize(c)
-	inset := rrPageInset(winW)
+	inset := pageMargin(winW - a.pageLeft())
 
 	if r.rankErr != "" && len(r.rankContainers) == 0 {
 		ui.Column(c.Key("rr-rank-err-wrap")).Grow(1).Padding(24, inset+barGutter, 24, inset).Children(func() {
@@ -737,7 +737,7 @@ func (a *app) rrRankView(c *ui.Context, r *rrApp) {
 
 	l := r.rankList(bd.ID)
 	nItems := len(l.items)
-	cols := rrWideCols(winW, inset)
+	cols := a.rrWideCols(winW, inset)
 	nRows := (nItems + cols - 1) / cols
 	l.list.KeepOffset = true
 	l.list.Key = func(row int) any {
@@ -803,6 +803,7 @@ func (a *app) rrRankCard(c *ui.Context, r *rrApp, idx int, d rr.Drama) {
 	btn := ui.ButtonBase(c.Key(fmt.Sprintf("rr-rank-card:%d:%s", idx, d.ID))).Row().
 		Grow(1).Basis(0).MinWidth(0).Padding(12).Gap(14).Radius(14).
 		AlignItems(ui.Stretch).Justify(ui.Start).FocusRing(false).Label(tl(d.Title))
+	a.coverMenu(btn, r.img, d.CoverURL, "人人视频", d.Title, d.ID)
 	hovered := btn.Hovered()
 	btn.Background(onOff(hovered, pal.hover, pal.raised)).
 		Border(1, onOff(hovered, pal.cardHoverBd, pal.cardBorder))
@@ -874,7 +875,7 @@ func (a *app) rrRankCard(c *ui.Context, r *rrApp, idx int, d rr.Drama) {
 
 func (a *app) rrSearchView(c *ui.Context, r *rrApp, p *rrPage) {
 	winW, _ := a.roomSize(c)
-	inset := rrPageInset(winW)
+	inset := pageMargin(winW - a.pageLeft())
 	ui.Column(c.Key("rr-search-head-wrap")).FillWidth().Children(func() {
 		ui.Row(c.Key("rr-search-head")).Height(44).Padding(0, inset+barGutter, 0, inset).Gap(12).AlignItems(ui.Center).Children(func() {
 			ui.Text(c, tl(fmt.Sprintf("「%s」的搜索结果", p.query))).FontSize(15).FontWeight(700).TextColor(pal.strong).SingleLine()
@@ -905,7 +906,7 @@ func (a *app) rrMineView(c *ui.Context, r *rrApp) {
 	}
 
 	winW, _ := a.roomSize(c)
-	inset := rrPageInset(winW)
+	inset := pageMargin(winW - a.pageLeft())
 	tabs := []string{"观看历史", "我的收藏"}
 
 	ui.Column(c.Key("rr-mine-head-wrap")).FillWidth().Children(func() {
@@ -963,7 +964,7 @@ func (a *app) rrMineView(c *ui.Context, r *rrApp) {
 
 func (a *app) rrHistoryListView(c *ui.Context, r *rrApp, winW, inset float32) {
 	nItems := len(r.historyItems)
-	cols := rrWideCols(winW, inset)
+	cols := a.rrWideCols(winW, inset)
 	nRows := (nItems + cols - 1) / cols
 	r.historyList.KeepOffset = true
 	r.historyList.Key = func(row int) any {
@@ -1031,6 +1032,7 @@ func (a *app) rrHistoryCard(c *ui.Context, r *rrApp, idx int, it rr.HistoryItem)
 	btn := ui.ButtonBase(c.Key(fmt.Sprintf("rr-hist:%d:%s:%s", idx, it.DramaID, it.EpisodeSID))).Row().
 		Grow(1).Basis(0).MinWidth(0).Padding(12, 14).Gap(14).Radius(14).
 		AlignItems(ui.Center).Justify(ui.Start).FocusRing(false).Label(tl(it.Title))
+	a.coverMenu(btn, r.img, it.CoverURL, "人人视频", it.Title, it.DramaID)
 	hovered := btn.Hovered()
 	btn.Background(onOff(hovered, pal.hover, pal.raised)).
 		Border(1, onOff(hovered, pal.cardHoverBd, pal.cardBorder))
@@ -1130,8 +1132,8 @@ func (a *app) rrDramaGrid(c *ui.Context, r *rrApp, key string, l *rrDramaList, e
 		return
 	}
 	winW, _ := a.roomSize(c)
-	inset := rrPageInset(winW)
-	cols := rrPosterCols(winW, inset)
+	inset := pageMargin(winW - a.pageLeft())
+	cols := a.rrPosterCols(winW, inset)
 
 	nCardRows := 0
 	if len(l.items) > 0 {
@@ -1192,6 +1194,7 @@ func (a *app) rrDramaCard(c *ui.Context, r *rrApp, d rr.Drama, onRemove func(rr.
 	wrap.Children(func() {
 		btn := ui.ButtonBase(c.Key("open")).Column().AlignItems(ui.Stretch).Justify(ui.Start).
 			Gap(8).FocusRing(false).Label(tl(d.Title))
+		a.coverMenu(btn, r.img, d.CoverURL, "人人视频", d.Title, d.ID)
 		hovered := btn.Hovered()
 		btn.Children(func() {
 			// 2:3 vertical movie/drama poster with hover elevation & border highlight

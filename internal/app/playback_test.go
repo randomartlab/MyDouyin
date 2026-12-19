@@ -235,7 +235,7 @@ func TestReleaseCancelsLoadingAndAllowsRetry(t *testing.T) {
 	if ctx.Err() == nil || s.loading || s.err != nil || s.loadGen != 5 || s.dmLoading {
 		t.Fatal("release left stale loading/error state")
 	}
-	if _, err := a.build(ctx, s.v, "", 0, 0, nil); !errors.Is(err, context.Canceled) {
+	if _, err := a.build(ctx, s.v, a.vodOptionsFunc(), "", 0, 0, nil); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled build: %v", err)
 	}
 }
@@ -376,6 +376,7 @@ func TestReverseAutoNextInAuthorWorks(t *testing.T) {
 
 	tt := newTester(a)
 	tt.Frame()
+	openBarMore(t, tt)
 	if err := tt.Click("倒序"); err != nil {
 		t.Fatalf("no 倒序 chip in the author's works: %v; %q", err, tt.Texts())
 	}

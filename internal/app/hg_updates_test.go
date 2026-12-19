@@ -74,11 +74,38 @@ func TestHGTrackEpisodeUpdates(t *testing.T) {
 	if dots != 2 || tt.HasText("共40集") {
 		t.Fatal(tt.Texts())
 	}
+	newer, okNew := tt.Find("老剧")
+	updated, okUpdated := tt.Find(s.Title)
+	if !okNew || !okUpdated || newer.Y >= updated.Y {
+		t.Errorf("update displaced the newer favorite: newer=%v updated=%v", newer, updated)
+	}
+	if err := tt.Click("有更新 (1)"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText(s.Title) || tt.HasText("老剧") {
+		t.Fatal(tt.Texts())
+	}
+	if err := tt.Click("最近观看 (1)"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if tt.HasText("有更新 (1)") || !tt.HasText(s.Title) {
+		t.Fatal(tt.Texts())
+	}
+	if err := tt.Click("我的追剧 (2)"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if err := tt.Click("有更新 (1)"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
 	if err := tt.Click("瀑布流视图"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Frame()
-	if !tt.HasText("更新至45集") {
+	if !tt.HasText("更新至45集") || tt.HasText("老剧") {
 		t.Fatal(tt.Texts())
 	}
 	if err := tt.Click("继续观看"); err != nil {
@@ -94,7 +121,7 @@ func TestHGTrackEpisodeUpdates(t *testing.T) {
 	restarted.switchMode(modeHongguo)
 	restarted.hgSelectRoot(hgRootTrack)
 	view.Frame()
-	if !view.HasText("共45集") || view.HasText("更新至45集") || view.HasText("1 部追剧有更新") {
+	if !view.HasText("有更新 (0)") || !view.HasText("共45集") || view.HasText("更新至45集") || view.HasText("1 部追剧有更新") {
 		t.Fatal(view.Texts())
 	}
 }
@@ -128,6 +155,10 @@ func TestHGTrackSeasonUpdates(t *testing.T) {
 	}
 	tt.Frame()
 	waitUntil(t, a, tt, "season badge", func() bool { return tt.HasText("有新季") })
+	if err := tt.Click("有更新 (1)"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
 	if err := tt.Click(s.Title); err != nil {
 		t.Fatal(err)
 	}

@@ -35,9 +35,8 @@ func openTestMP4Live(t *testing.T) (l *Live, route *proxyRoute, proxyURL string,
 		cdn.Close()
 		t.Fatal("missing proxy route")
 	}
-	// Open a real Media Foundation player before attaching a synthetic active
-	// mp4Split so the initial player is a genuine MF engine.
-	oldVP, err := openVideoURL(proxyURL)
+	// The initial engine must not read the proxy while we install route.mp4.
+	oldVP, err := openVideoFile(path)
 	if err != nil {
 		rel()
 		cdn.Close()
@@ -176,6 +175,7 @@ func TestRestoreNativeDoesNotBlockSyncOnSlowUpstream(t *testing.T) {
 // Closing Live while restoreNative is still opening in the background must
 // neither block Close nor leak/crash when the background open finishes (#393).
 func TestRestoreNativeCloseWhileOpeningInFlight(t *testing.T) {
+	isolatePlayback(t)
 	l, _, _, cleanup := openTestMP4Live(t)
 	defer cleanup()
 
@@ -215,6 +215,9 @@ func TestRestoreNativeCloseWhileOpeningInFlight(t *testing.T) {
 		t.Fatalf("Close() blocked for %v while restore was in flight", took)
 	}
 
+	if ShutdownPlayback(20 * time.Millisecond) {
+		t.Error("shutdown did not wait for the native open")
+	}
 	close(release)
 	select {
 	case <-finished:

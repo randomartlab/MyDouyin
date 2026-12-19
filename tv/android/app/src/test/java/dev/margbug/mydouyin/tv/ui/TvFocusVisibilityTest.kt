@@ -163,7 +163,7 @@ class TvFocusVisibilityTest {
         val controller = Robolectric.buildActivity(MainActivity::class.java).create()
         val activity = controller.get()
         try {
-            val isTvField = MainActivity::class.java.getDeclaredField("isTv\$delegate").apply {
+            val isTvField = MainActivity::class.java.getDeclaredField("detectedTv\$delegate").apply {
                 isAccessible = true
             }
             @Suppress("UNCHECKED_CAST")

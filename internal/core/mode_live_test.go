@@ -342,6 +342,48 @@ func TestLiveSearchDirectInputKeywordDetailAndFollowToggle(t *testing.T) {
 	}
 }
 
+type liveBiliCDN struct {
+	fakeLiveBili
+	client *http.Client
+}
+
+func (f *liveBiliCDN) MediaClient() *http.Client { return f.client }
+
+func (f *liveBiliCDN) LivePlayURL(_ context.Context, room int64, _ int) (bili.LivePlayback, error) {
+	return bili.LivePlayback{
+		RoomID: room, LiveStatus: 1, Quality: 400,
+		URLs: []string{"https://slow.example/live.m3u8", "https://backup.example/live.m3u8"},
+	}, nil
+}
+
+func TestBiliLivePlayFallsBackOnCDNTimeout(t *testing.T) {
+	fb := &liveBiliCDN{client: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "slow.example" {
+			return nil, context.DeadlineExceeded
+		}
+		return &http.Response{
+			Request: r, StatusCode: http.StatusOK,
+			Header: http.Header{"Content-Type": {"application/vnd.apple.mpegurl"}},
+			Body:   io.NopCloser(strings.NewReader("#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nsegment.ts\n")),
+		}, nil
+	})}}
+	swap(t, &newBiliService, func(bili.Config) tvBiliService { return fb })
+	c := startCore(t, Config{})
+	for _, req := range []PlayRequest{{Source: ModeBili, ID: "live:123"}, {Source: ModeLive, ID: "bilibili:123"}} {
+		var sess PlaySession
+		if code := call(t, c, "POST", "/api/v1/play", req, &sess); code != http.StatusOK {
+			t.Errorf("%s play HTTP %d", req.Source, code)
+			continue
+		}
+		if !sess.IsLive || sess.StreamType != "hls" || !bytes.HasPrefix(mustGet200(t, sess.StreamURL), []byte("#EXTM3U")) {
+			t.Fatalf("%s did not serve the backup playlist", req.Source)
+		}
+		if req.Source == ModeLive && (len(sess.Routes) != 2 || sess.Routes[0].Active || !sess.Routes[1].Active) {
+			t.Errorf("expected backup route active, got %+v", sess.Routes)
+		}
+	}
+}
+
 func TestLivePlayRemuxesHTTPFLVToFMP4HLSAndSwitchesH264FallbackRoute(t *testing.T) {
 	avcFLV, err := os.ReadFile(filepath.Join("..", "..", "testdata", "flv", "avc_aac.flv"))
 	if err != nil {

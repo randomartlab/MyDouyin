@@ -58,6 +58,14 @@ type updateManifest struct {
 	Previous []manifestFile `json:"previous"`
 }
 
+type mobileManifest struct {
+	Version string `json:"version"`
+	Notes   string `json:"notes"`
+	Assets  map[string]struct {
+		SHA256 string `json:"sha256"`
+	} `json:"assets"`
+}
+
 type packageManifest struct {
 	Version  string `json:"version"`
 	Packages map[string]struct {
@@ -119,7 +127,7 @@ func defaultKeepPrevious(cfg appConfig) int {
 }
 
 func hasArtifactExt(name string) (stem, ext string, ok bool) {
-	for _, candidate := range []string{".tar.gz", ".delta", ".exe", ".dmg", ".deb", ".rpm", ".apk", ".zip", ".msi", ".pkg"} {
+	for _, candidate := range []string{".tar.gz", ".delta", ".exe", ".dmg", ".deb", ".rpm", ".apk", ".ipa", ".zip", ".msi", ".pkg"} {
 		if strings.HasSuffix(name, candidate) {
 			s := strings.TrimSuffix(name, candidate)
 			if s != "" {
@@ -130,15 +138,19 @@ func hasArtifactExt(name string) (stem, ext string, ok bool) {
 	return "", "", false
 }
 
-func parseReleaseArtifact(relKey, slug string) (ver string, ok bool) {
+func parseDesktopReleaseArtifact(relKey, slug string) (ver string, ok bool) {
 	if strings.Contains(relKey, "/") || slug == "" {
 		return "", false
 	}
-	if strings.HasPrefix(relKey, slug+"-companion-") || strings.HasPrefix(relKey, "tvbox-engine-") {
+	if strings.HasPrefix(relKey, slug+"-tv-") ||
+		strings.HasPrefix(relKey, slug+"-tv-api22-") ||
+		strings.HasPrefix(relKey, slug+"-ios-") ||
+		strings.HasPrefix(relKey, slug+"-companion-") ||
+		strings.HasPrefix(relKey, "tvbox-engine-") {
 		return "", false
 	}
 	stem, ext, hasExt := hasArtifactExt(relKey)
-	if !hasExt {
+	if !hasExt || ext == ".apk" || ext == ".ipa" {
 		return "", false
 	}
 	if ext == ".delta" {
@@ -156,7 +168,7 @@ func parseReleaseArtifact(relKey, slug string) (ver string, ok bool) {
 		}
 		return m[1], true
 	}
-	for _, pfx := range []string{slug + "-setup-", slug + "-tv-api22-", slug + "-tv-", slug + "-"} {
+	for _, pfx := range []string{slug + "-setup-", slug + "-"} {
 		if rest, hasPrefix := strings.CutPrefix(stem, pfx); hasPrefix {
 			if m := semverTailRe.FindStringSubmatch(rest); m != nil {
 				return m[1], true
@@ -166,6 +178,33 @@ func parseReleaseArtifact(relKey, slug string) (ver string, ok bool) {
 	if rest, hasPrefix := strings.CutPrefix(stem, slug+"_"); hasPrefix {
 		if v, arch, hasSep := strings.Cut(rest, "_"); hasSep && arch != "" && semverOnlyRe.MatchString(v) {
 			return v, true
+		}
+	}
+	return "", false
+}
+
+func parseMobileArtifact(relKey, slug string) (ver string, ok bool) {
+	if strings.Contains(relKey, "/") || slug == "" {
+		return "", false
+	}
+	stem, ext, hasExt := hasArtifactExt(relKey)
+	if !hasExt {
+		return "", false
+	}
+	switch ext {
+	case ".apk":
+		for _, pfx := range []string{slug + "-tv-api22-", slug + "-tv-"} {
+			if rest, hasPrefix := strings.CutPrefix(stem, pfx); hasPrefix {
+				if m := semverTailRe.FindStringSubmatch(rest); m != nil {
+					return m[1], true
+				}
+			}
+		}
+	case ".ipa":
+		if rest, hasPrefix := strings.CutPrefix(stem, slug+"-ios-"); hasPrefix {
+			if m := semverTailRe.FindStringSubmatch(rest); m != nil {
+				return m[1], true
+			}
 		}
 	}
 	return "", false
@@ -213,9 +252,42 @@ func isReleaseManifest(relKey string) bool {
 	return !strings.Contains(relKey, "/") && strings.HasPrefix(relKey, "update-") && strings.HasSuffix(relKey, ".json")
 }
 
-func planReleasePrune(objects map[string]int64, manifests map[string][]byte, sumsData []byte, slug, expectedVersion string, keepPrevious int) (prunePlan, error) {
+func pruneChecksumLines(sumsData []byte, objects map[string]int64, keep map[string]bool, deleteSet map[string]bool, keepVersion string, parseFn func(string) (string, bool)) ([]byte, int) {
+	if len(sumsData) == 0 {
+		return nil, 0
+	}
+	var out bytes.Buffer
+	removed := 0
+	for _, rawLine := range strings.Split(strings.ReplaceAll(string(sumsData), "\r\n", "\n"), "\n") {
+		if rawLine == "" {
+			continue
+		}
+		m := checksumLine.FindStringSubmatch(rawLine)
+		if m == nil {
+			out.WriteString(rawLine)
+			out.WriteByte('\n')
+			continue
+		}
+		fileName := m[3]
+		if ver, managed := parseFn(fileName); managed {
+			_, exists := objects[fileName]
+			if (!keep[fileName] && ver != keepVersion) || !exists || deleteSet[fileName] {
+				removed++
+				continue
+			}
+		}
+		out.WriteString(rawLine)
+		out.WriteByte('\n')
+	}
+	if removed > 0 && !bytes.Equal(out.Bytes(), sumsData) {
+		return out.Bytes(), removed
+	}
+	return nil, 0
+}
+
+func planDesktopPrune(objects map[string]int64, manifests map[string][]byte, sumsData []byte, slug, expectedVersion string, keepPrevious int) (prunePlan, error) {
 	if len(manifests) == 0 {
-		return prunePlan{}, fmt.Errorf("no update-*.json manifests found; refusing to prune release artifacts")
+		return prunePlan{}, fmt.Errorf("no update-*.json manifests found; refusing to prune desktop release artifacts")
 	}
 	keep := map[string]bool{}
 	for _, mName := range slices.Sorted(maps.Keys(manifests)) {
@@ -261,7 +333,7 @@ func planReleasePrune(objects map[string]int64, manifests map[string][]byte, sum
 	var plan prunePlan
 	deleteSet := map[string]bool{}
 	for _, name := range slices.Sorted(maps.Keys(objects)) {
-		ver, managed := parseReleaseArtifact(name, slug)
+		ver, managed := parseDesktopReleaseArtifact(name, slug)
 		if !managed {
 			continue
 		}
@@ -275,35 +347,58 @@ func planReleasePrune(objects map[string]int64, manifests map[string][]byte, sum
 		deleteSet[name] = true
 	}
 
-	if len(sumsData) > 0 {
-		var out bytes.Buffer
-		removed := 0
-		for _, rawLine := range strings.Split(strings.ReplaceAll(string(sumsData), "\r\n", "\n"), "\n") {
-			if rawLine == "" {
-				continue
-			}
-			m := checksumLine.FindStringSubmatch(rawLine)
-			if m == nil {
-				out.WriteString(rawLine)
-				out.WriteByte('\n')
-				continue
-			}
-			fileName := m[3]
-			if ver, managed := parseReleaseArtifact(fileName, slug); managed {
-				_, exists := objects[fileName]
-				if ver != expectedVersion || !exists || deleteSet[fileName] {
-					removed++
-					continue
-				}
-			}
-			out.WriteString(rawLine)
-			out.WriteByte('\n')
-		}
-		if removed > 0 && !bytes.Equal(out.Bytes(), sumsData) {
-			plan.updatedSums = out.Bytes()
-			plan.removedSumLines = removed
-		}
+	plan.updatedSums, plan.removedSumLines = pruneChecksumLines(sumsData, objects, keep, deleteSet, expectedVersion, func(name string) (string, bool) {
+		return parseDesktopReleaseArtifact(name, slug)
+	})
+	return plan, nil
+}
+
+func planMobilePrune(objects map[string]int64, manifestData []byte, sumsData []byte, slug, expectedVersion string) (prunePlan, error) {
+	if len(manifestData) == 0 {
+		return prunePlan{}, fmt.Errorf("mobile-latest.json not found; refusing to prune mobile artifacts")
 	}
+	var m mobileManifest
+	if err := json.Unmarshal(manifestData, &m); err != nil {
+		return prunePlan{}, fmt.Errorf("parsing mobile-latest.json: %w", err)
+	}
+	if m.Version == "" || len(m.Assets) == 0 {
+		return prunePlan{}, fmt.Errorf("mobile-latest.json has empty version or assets; refusing to prune")
+	}
+	if expectedVersion != "" && m.Version != expectedVersion {
+		return prunePlan{}, fmt.Errorf("mobile-latest.json is at version %s, want %s; refusing to prune", m.Version, expectedVersion)
+	}
+	targetVer := m.Version
+	keep := map[string]bool{}
+	for _, asset := range slices.Sorted(maps.Keys(m.Assets)) {
+		if asset == "" || strings.Contains(asset, "/") {
+			return prunePlan{}, fmt.Errorf("mobile-latest.json has invalid asset %q; refusing to prune", asset)
+		}
+		if _, exists := objects[asset]; !exists {
+			return prunePlan{}, fmt.Errorf("mobile-latest.json references %s, which is missing from storage; refusing to prune", asset)
+		}
+		keep[asset] = true
+	}
+
+	var plan prunePlan
+	deleteSet := map[string]bool{}
+	for _, name := range slices.Sorted(maps.Keys(objects)) {
+		ver, managed := parseMobileArtifact(name, slug)
+		if !managed {
+			continue
+		}
+		if ver == targetVer || keep[name] {
+			keep[name] = true
+			plan.keptKeys = append(plan.keptKeys, name)
+			continue
+		}
+		plan.deleteKeys = append(plan.deleteKeys, name)
+		plan.deleteBytes += objects[name]
+		deleteSet[name] = true
+	}
+
+	plan.updatedSums, plan.removedSumLines = pruneChecksumLines(sumsData, objects, keep, deleteSet, targetVer, func(name string) (string, bool) {
+		return parseMobileArtifact(name, slug)
+	})
 	return plan, nil
 }
 
@@ -784,6 +879,7 @@ func applyPlan(client *s3Client, scope string, objects map[string]int64, plan pr
 			die("[%s] %v", scope, err)
 		}
 		fmt.Printf("[%s] deleted %s (%.2f MiB)\n", scope, full, float64(objects[k])/(1024*1024))
+		delete(objects, k)
 	}
 	if plan.updatedSums != nil {
 		full := client.fullKey("SHA256SUMS")
@@ -802,7 +898,7 @@ func applyPlan(client *s3Client, scope string, objects map[string]int64, plan pr
 
 func main() {
 	configPath := flag.String("config", "mygo.json", "path to mygo.json")
-	scopeFlag := flag.String("scope", "release", "prune scope: release, companion, tvbox, plugins, or all")
+	scopeFlag := flag.String("scope", "desktop", "prune scope: desktop (alias: release), mobile, companion, tvbox, plugins, or all")
 	versionFlag := flag.String("version", "", "expected live version for the selected scope")
 	keepPrevFlag := flag.Int("keep-previous", -1, "number of previous delta-base archives to retain per platform")
 	bucketFlag := flag.String("bucket", "", "override R2 bucket name")
@@ -826,16 +922,20 @@ func main() {
 	}
 
 	var scopes []string
+	allMode := false
 	switch *scopeFlag {
-	case "release", "companion", "tvbox", "plugins":
+	case "desktop", "release":
+		scopes = []string{"desktop"}
+	case "mobile", "companion", "tvbox", "plugins":
 		scopes = []string{*scopeFlag}
 	case "all":
 		if strings.TrimSpace(*versionFlag) != "" {
 			die("-version cannot be combined with -scope all (versions differ across scopes)")
 		}
-		scopes = []string{"release", "companion", "tvbox", "plugins"}
+		allMode = true
+		scopes = []string{"desktop", "mobile", "companion", "tvbox", "plugins"}
 	default:
-		die("unknown -scope %q (want release, companion, tvbox, plugins, or all)", *scopeFlag)
+		die("unknown -scope %q (want desktop, release, mobile, companion, tvbox, plugins, or all)", *scopeFlag)
 	}
 
 	client, err := newS3(cfg.Updates.S3, *bucketFlag, *prefixFlag, *endpointFlag)
@@ -843,7 +943,7 @@ func main() {
 		die("%v", err)
 	}
 
-	needRoot := slices.Contains(scopes, "release") || slices.Contains(scopes, "companion") || slices.Contains(scopes, "tvbox")
+	needRoot := slices.Contains(scopes, "desktop") || slices.Contains(scopes, "mobile") || slices.Contains(scopes, "companion") || slices.Contains(scopes, "tvbox")
 	var rootObjects map[string]int64
 	if needRoot {
 		rootObjects, err = client.listObjects("", true)
@@ -855,7 +955,7 @@ func main() {
 	ver := strings.TrimSpace(*versionFlag)
 	for _, sc := range scopes {
 		switch sc {
-		case "release":
+		case "desktop":
 			manifests := map[string][]byte{}
 			for name := range rootObjects {
 				if !isReleaseManifest(name) {
@@ -876,11 +976,36 @@ func main() {
 					die("%v", err)
 				}
 			}
-			plan, pErr := planReleasePrune(rootObjects, manifests, sums, slug, ver, keepPrev)
+			plan, pErr := planDesktopPrune(rootObjects, manifests, sums, slug, ver, keepPrev)
 			if pErr != nil {
-				die("[release] %v", pErr)
+				die("[desktop] %v", pErr)
 			}
-			applyPlan(client, "release", rootObjects, plan, *dryRun)
+			applyPlan(client, "desktop", rootObjects, plan, *dryRun)
+
+		case "mobile":
+			b, found, gErr := client.getObject("mobile-latest.json")
+			if gErr != nil {
+				die("%v", gErr)
+			}
+			if !found {
+				if allMode {
+					fmt.Printf("prune-r2 [mobile]: skipped (mobile-latest.json not found in s3://%s/%s)\n", client.bucket, client.prefix)
+					continue
+				}
+				die("[mobile] mobile-latest.json not found in s3://%s/%s", client.bucket, client.prefix)
+			}
+			var sums []byte
+			if _, ok := rootObjects["SHA256SUMS"]; ok {
+				sums, _, err = client.getObject("SHA256SUMS")
+				if err != nil {
+					die("%v", err)
+				}
+			}
+			plan, pErr := planMobilePrune(rootObjects, b, sums, slug, ver)
+			if pErr != nil {
+				die("[mobile] %v", pErr)
+			}
+			applyPlan(client, "mobile", rootObjects, plan, *dryRun)
 
 		case "companion":
 			b, found, gErr := client.getObject("companion-latest.json")

@@ -31,6 +31,7 @@ type ParsedInput struct {
 	OK                bool     `json:"ok"`
 	Platform          Platform `json:"platform,omitempty"`
 	RoomID            string   `json:"roomId,omitempty"`
+	VideoID           string   `json:"videoId,omitempty"`
 	URL               string   `json:"url,omitempty"`
 	SuggestedName     string   `json:"suggestedName,omitempty"`
 	SuggestedCategory string   `json:"suggestedCategory,omitempty"`
@@ -42,14 +43,21 @@ type ParsedInput struct {
 }
 
 var (
-	bareDomainRe = regexp.MustCompile(`(?i)^(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|cn|net|org|tv|io|me|cc|co|app|dev|xyz|top|vip|gov|edu|hk|tw|jp|uk|de|fr|ai|gg|fm|ly|im|live|video|news|wiki|info|biz|pro|site|online|club|fun)(?::\d{2,5})?(?:[/?#][^\s"'<>]*)?$`)
+	bareDomainRe = regexp.MustCompile(`(?i)^(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|cn|net|org|tv|io|me|cc|co|app|dev|xyz|top|vip|gov|edu|hk|tw|jp|uk|de|fr|be|ai|gg|fm|ly|im|live|video|news|wiki|info|biz|pro|site|online|club|fun)(?::\d{2,5})?(?:[/?#][^\s"'<>]*)?$`)
 	localhostRe  = regexp.MustCompile(`(?i)^(?:localhost|127\.0\.0\.1)(?::\d{2,5})?(?:[/?#][^\s"'<>]*)?$`)
 	httpURLRe    = regexp.MustCompile(`(?i)https?://[^\s"'<>，。；！]+`)
 	embeddedRe   = regexp.MustCompile(`(?i)(?:[a-z0-9-]+\.)?(?:huya\.com|douyu\.com|douyucdn\.cn|live\.bilibili\.com|bilibili\.com|b23\.tv|live\.douyin\.com|v\.douyin\.com|douyin\.com|iesdouyin\.com|webcast\.amemv\.com)[^\s"'<>，。；！]*`)
 	shareTitleRe = regexp.MustCompile(`【([^【】]{1,28})】`)
 	shareCleanRe = regexp.MustCompile(`(?i)的(?:斗鱼|虎牙|抖音|B站)?直播间?$`)
-	prefixCmdRe  = regexp.MustCompile(`(?i)^(huya|hy|虎牙|douyu|dy|斗鱼|bilibili|bl|b站|bili|douyin|dyin|抖音)(?:直播间?|房间号?|房号)?(?:[\s:：/#]+([a-zA-Z0-9_.-]+)|([0-9][a-zA-Z0-9_.-]*))$`)
+	prefixCmdRe  = regexp.MustCompile(`(?i)^(huya|hy|虎牙|douyu|dy|斗鱼|bilibili|bl|b站|bili|douyin|dyin|抖音|twitch|ttv|tw)(?:直播间?|房间号?|房号)?(?:[\s:：/#]+([a-zA-Z0-9_.-]+)|([0-9][a-zA-Z0-9_.-]*))$`)
 	bareRoomIDRe = regexp.MustCompile(`^[0-9]{1,20}$`)
+
+	// Match a complete host at the start of a token, never a suffix of a lookalike domain.
+	channelURLRe       = regexp.MustCompile(`(?i)(?:^|[\s"'<>，。；！【】（(：])((?:(?:www\.|m\.)?youtube\.com|(?:www\.)?youtu\.be)/[^\s"'<>，。；！]*)`)
+	channelCmdRe       = regexp.MustCompile(`(?i)^(yt|youtube)[:：]\s*(\S*)$`)
+	youTubeChannelIDRe = regexp.MustCompile(`^UC[A-Za-z0-9_-]{22}$`)
+	youTubeVideoIDRe   = regexp.MustCompile(`^[A-Za-z0-9_-]{11}$`)
+	youTubeHandleRe    = regexp.MustCompile(`^@[\p{L}\p{N}](?:[\p{L}\p{N}\p{M}._·-]{0,28}[\p{L}\p{N}\p{M}])?$`)
 
 	douyuURLRidRe   = regexp.MustCompile(`[?&](?:rid|roomId|room_id)=(\d+)`)
 	douyuHTMLRid1Re = regexp.MustCompile(`"rid"\s*:\s*(\d+)`)
@@ -65,6 +73,10 @@ var (
 	douyinHTMLWebRid2Re = regexp.MustCompile(`web_rid=(\d+)`)
 	douyinPlazaRootRe   = regexp.MustCompile(`(?i)live\.douyin\.com/?(?:\?|$)`)
 )
+
+func IsYouTubeChannelID(s string) bool { return youTubeChannelIDRe.MatchString(s) }
+func IsYouTubeVideoID(s string) bool   { return youTubeVideoIDRe.MatchString(s) }
+func IsYouTubeHandle(s string) bool    { return youTubeHandleRe.MatchString(s) }
 
 func trimTrailingURLPunct(s string) string {
 	return strings.TrimRight(s, "),.;!?，。；！？")
@@ -179,7 +191,7 @@ func SuggestWebSiteName(rawURL string) string {
 		return "微博"
 	case strings.Contains(host, "zhihu.com"):
 		return "知乎"
-	case strings.Contains(host, "youtube.com") || host == "youtu.be":
+	case host == "youtube.com" || strings.HasSuffix(host, ".youtube.com") || host == "youtu.be":
 		return "YouTube"
 	case strings.Contains(host, "twitch.tv"):
 		return "Twitch"
@@ -218,6 +230,9 @@ func FormatWebURLLabel(rawURL string) string {
 func extractEmbeddedURL(input string) string {
 	if m := httpURLRe.FindString(input); m != "" {
 		return trimTrailingURLPunct(m)
+	}
+	if m := channelURLRe.FindStringSubmatch(input); m != nil {
+		return "https://" + trimTrailingURLPunct(m[1])
 	}
 	if m := embeddedRe.FindString(input); m != "" {
 		return "https://" + trimTrailingURLPunct(m)
@@ -262,9 +277,57 @@ func mapPrefixPlatform(rawPrefix string) Platform {
 		return PlatformBili
 	case "douyin", "dyin", "抖音":
 		return PlatformDouyin
+	case "twitch", "ttv", "tw":
+		return PlatformTwitch
 	default:
 		return PlatformHuya
 	}
+}
+
+func parseChannelInput(platform Platform, id, name string) ParsedInput {
+	var videoID string
+	switch platform {
+	case PlatformYouTube:
+		if IsYouTubeVideoID(id) {
+			videoID = id
+		} else if !IsYouTubeChannelID(id) && !IsYouTubeHandle(id) {
+			return ParsedInput{Reason: "请输入有效的 YouTube 频道 ID、@用户名或视频 ID"}
+		}
+	default:
+		return ParsedInput{}
+	}
+	return ParsedInput{OK: true, Platform: platform, RoomID: id, VideoID: videoID, URL: CanonicalURL(platform, id), SuggestedName: name}
+}
+
+func parseChannelURL(u *url.URL, host, name string) ParsedInput {
+	if u.User != nil || strings.Contains(strings.ToLower(u.RawPath), "%2f") {
+		return ParsedInput{}
+	}
+	path := strings.TrimSuffix(strings.TrimPrefix(u.Path, "/"), "/")
+	var videoID string
+	switch host {
+	case "youtu.be", "www.youtu.be":
+		videoID = path
+	case "youtube.com", "www.youtube.com", "m.youtube.com":
+		switch {
+		case path == "watch":
+			videoID = u.Query().Get("v")
+		case strings.HasPrefix(path, "live/"):
+			videoID = strings.TrimPrefix(path, "live/")
+		default:
+			channel := strings.TrimSuffix(path, "/live")
+			if IsYouTubeHandle(channel) {
+				return parseChannelInput(PlatformYouTube, channel, name)
+			}
+			if id, ok := strings.CutPrefix(channel, "channel/"); ok && IsYouTubeChannelID(id) {
+				return parseChannelInput(PlatformYouTube, id, name)
+			}
+		}
+	}
+	if IsYouTubeVideoID(videoID) {
+		return parseChannelInput(PlatformYouTube, videoID, name)
+	}
+	return ParsedInput{}
 }
 
 func ParseInput(raw string, fallback Platform) ParsedInput {
@@ -308,11 +371,17 @@ func ParseInput(raw string, fallback Platform) ParsedInput {
 			cmdCandidate = stripped
 		}
 	}
+	if m := channelCmdRe.FindStringSubmatch(cmdCandidate); m != nil {
+		return parseChannelInput(PlatformYouTube, m[2], suggestedName)
+	}
 	if m := prefixCmdRe.FindStringSubmatch(cmdCandidate); len(m) == 4 {
 		platform := mapPrefixPlatform(m[1])
 		roomID := m[2]
 		if roomID == "" {
 			roomID = m[3]
+		}
+		if platform == PlatformTwitch {
+			roomID = strings.ToLower(roomID)
 		}
 		return ParsedInput{
 			OK:            true,
@@ -333,6 +402,9 @@ func ParseInput(raw string, fallback Platform) ParsedInput {
 			return ParsedInput{OK: false, Reason: "链接格式无效"}
 		}
 		host := strings.ToLower(u.Hostname())
+		if parsed := parseChannelURL(u, host, suggestedName); parsed.OK {
+			return parsed
+		}
 		segments := splitPathSegments(u.Path)
 
 		if strings.Contains(host, "huya.com") {
@@ -406,6 +478,25 @@ func ParseInput(raw string, fallback Platform) ParsedInput {
 				RoomID:        roomID,
 				URL:           CanonicalURL(PlatformDouyu, roomID),
 				SuggestedName: suggestedName,
+			}
+		}
+
+		if host == "twitch.tv" || strings.HasSuffix(host, ".twitch.tv") {
+			if login := twitchLogin(host, segments, u.Query()); login != "" {
+				return ParsedInput{
+					OK:            true,
+					Platform:      PlatformTwitch,
+					RoomID:        login,
+					URL:           CanonicalURL(PlatformTwitch, login),
+					SuggestedName: suggestedName,
+				}
+			}
+			return ParsedInput{
+				OK:            true,
+				Platform:      PlatformWeb,
+				RoomID:        BuildWebRoomID(extractedURL),
+				URL:           extractedURL,
+				SuggestedName: orFallback(suggestedName, "Twitch"),
 			}
 		}
 
@@ -546,7 +637,14 @@ func ParseInput(raw string, fallback Platform) ParsedInput {
 		}
 	}
 
+	// A plain login or eleven-letter search term is ambiguous even with a platform filter.
+	if fallback == PlatformYouTube && (IsYouTubeHandle(cmdCandidate) || IsYouTubeChannelID(cmdCandidate)) {
+		return parseChannelInput(fallback, cmdCandidate, suggestedName)
+	}
 	if bareRoomIDRe.MatchString(cmdCandidate) {
+		if IsDesktopOnly(fallback) {
+			return parseChannelInput(fallback, cmdCandidate, suggestedName)
+		}
 		if IsLivePlatform(fallback) {
 			return ParsedInput{
 				OK:            true,
@@ -569,6 +667,41 @@ func ParseInput(raw string, fallback Platform) ParsedInput {
 		OK:     false,
 		Reason: "无法识别的链接或房间号",
 	}
+}
+
+var twitchLoginRe = regexp.MustCompile(`^[a-z0-9_]{1,25}$`)
+
+// twitchLogin is the channel a twitch.tv link plays live: twitch.tv/<login>
+// (and its /videos, /about… pages), m.twitch.tv/<login>,
+// twitch.tv/popout/<login>/chat and player.twitch.tv/?channel=<login>. A
+// site page (directory, videos/<id>, settings…) or a clip has none.
+func twitchLogin(host string, segments []string, q url.Values) string {
+	var login string
+	switch {
+	case strings.HasPrefix(host, "clips."):
+		return ""
+	case strings.HasPrefix(host, "player."):
+		login = q.Get("channel")
+	case len(segments) >= 2 && strings.EqualFold(segments[0], "popout"):
+		login = segments[1]
+	case len(segments) >= 1 && !isTwitchSitePath(strings.ToLower(segments[0])):
+		login = segments[0]
+	}
+	login = strings.ToLower(strings.TrimSpace(login))
+	if !twitchLoginRe.MatchString(login) {
+		return ""
+	}
+	return login
+}
+
+func isTwitchSitePath(seg string) bool {
+	switch seg {
+	case "directory", "videos", "settings", "search", "downloads", "jobs", "turbo", "subscriptions",
+		"inventory", "wallet", "friends", "messages", "p", "store", "prime", "drops", "login",
+		"signup", "privacy", "legal", "team", "moderator", "u", "following", "broadcast":
+		return true
+	}
+	return false
 }
 
 func isDouyuNonRoomPath(seg string) bool {
@@ -864,12 +997,12 @@ func IsDirectLinkOrCommand(raw string) bool {
 	if trimmed == "" {
 		return false
 	}
-	if prefixCmdRe.MatchString(trimmed) || extractEmbeddedURL(trimmed) != "" || NormalizeWebURL(trimmed) != "" {
+	if channelCmdRe.MatchString(trimmed) || prefixCmdRe.MatchString(trimmed) || extractEmbeddedURL(trimmed) != "" || NormalizeWebURL(trimmed) != "" {
 		return true
 	}
 	low := strings.ToLower(trimmed)
 	for _, pfx := range []string{
-		"hy:", "huya:", "dy:", "douyu:", "bili:", "bilibili:", "douyin:",
+		"hy:", "huya:", "dy:", "douyu:", "bili:", "bilibili:", "douyin:", "twitch:", "ttv:", "tw:",
 		"虎牙:", "虎牙：", "斗鱼:", "斗鱼：", "b站:", "b站：", "抖音:", "抖音：",
 	} {
 		if strings.HasPrefix(low, pfx) {

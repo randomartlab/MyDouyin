@@ -26,6 +26,30 @@ if [[ $old != "$version" ]]; then
 fi
 grep -q "\"softwareVersion\": \"$version\"" "$stage/index.html" || die "stamping $version failed"
 
+# Stamp mobile version (Android APK + iOS IPA static R2 links) from mobile-version.txt when present.
+if [[ -f "$repo/mobile-version.txt" ]]; then
+  mobile_ver=$(tr -d '[:space:]' < "$repo/mobile-version.txt")
+  mobile_ver=${mobile_ver#v}
+  old_mobile=$(sed -n 's/.*data-mobile-version="\([0-9.]*\)".*/\1/p' "$stage/index.html" | head -n 1 || true)
+  if [[ -n $mobile_ver && -n $old_mobile && $old_mobile != "$mobile_ver" ]]; then
+    python3 - "$stage/index.html" "$old_mobile" "$mobile_ver" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+old_m, new_m = sys.argv[2], sys.argv[3]
+s = p.read_text(encoding="utf-8")
+for pat in (
+    f'data-mobile-version="{old_m}"',
+    f'mobile-v{old_m}',
+    f'mydouyin-tv-{old_m}-',
+    f'mydouyin-tv-api22-{old_m}-',
+    f'mydouyin-ios-{old_m}-',
+):
+    s = s.replace(pat, pat.replace(old_m, new_m))
+p.write_text(s, encoding="utf-8")
+PY
+  fi
+fi
+
 printf 'Deploying site %s (v%s, was v%s) to Pages project %s\n' "$site_url" "$version" "$old" "$project"
 wrangler pages deploy "$stage" --project-name "$project" --branch main --commit-dirty=true
 

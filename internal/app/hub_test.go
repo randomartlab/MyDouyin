@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -25,6 +26,35 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
+// stubOfflineServices fills nil mode-service factories with offline test fakes
+// so tests switching modes or running Hub search do not hit live servers.
+func stubOfflineServices(a *app) {
+	if a.newHGService == nil {
+		a.newHGService = func(hg.Config) (hg.Service, error) { return &fakeHGService{}, nil }
+	}
+	if a.newBiliService == nil {
+		a.newBiliService = func(bili.Config) bili.Service { return &stubBiliService{} }
+	}
+	if a.newYTService == nil {
+		a.newYTService = func(yt.Config) yt.Service { return &stubYTService{} }
+	}
+	if a.newRRService == nil {
+		a.newRRService = func(rr.Config) rr.Service { return &stubRRService{} }
+	}
+	if a.newTVService == nil {
+		a.newTVService = func(tvbox.Config) tvbox.Service { return &fakeTVService{} }
+	}
+	if a.newFQService == nil {
+		a.newFQService = newOfflineFQService
+	}
+	if a.newXMService == nil {
+		a.newXMService = func(xm.Config) xm.Service { return newFakeXMService() }
+	}
+	if a.newLiveService == nil {
+		a.newLiveService = func(livehub.Config, *livehub.Hub) liveService { return newStubLiveBackend() }
+	}
+}
+
 func newHubApp(t *testing.T) *app {
 	t.Helper()
 	t.Setenv("HOME", t.TempDir())
@@ -35,14 +65,7 @@ func newHubApp(t *testing.T) *app {
 	a.loadSettings(file)
 	a.openHubLog()
 	a.posted = make(chan func(), 64)
-	a.newHGService = func(hg.Config) (hg.Service, error) { return &fakeHGService{}, nil }
-	a.newBiliService = func(bili.Config) bili.Service { return &stubBiliService{} }
-	a.newYTService = func(yt.Config) yt.Service { return &stubYTService{} }
-	a.newRRService = func(rr.Config) rr.Service { return &stubRRService{} }
-	a.newTVService = func(tvbox.Config) tvbox.Service { return &fakeTVService{} }
-	a.newFQService = newOfflineFQService
-	a.newXMService = func(xm.Config) xm.Service { return newFakeXMService() }
-	a.newLiveService = func(livehub.Config, *livehub.Hub) liveService { return newStubLiveBackend() }
+	stubOfflineServices(a)
 	registerFakeDPPlugin(a)
 	tt, err := tiktok.New()
 	if err != nil {
@@ -52,6 +75,12 @@ func newHubApp(t *testing.T) *app {
 		t.Fatal(err)
 	}
 	a.tt = tt
+	t.Cleanup(func() {
+		a.settingsSave.cancel()
+		if a.hub != nil {
+			_ = a.hub.Flush()
+		}
+	})
 	return a
 }
 
@@ -99,6 +128,159 @@ func TestHubHistoryPanel(t *testing.T) {
 	}
 	if tt.HasText("抖音看过的视频") || !tt.HasText("红果看过的短剧") {
 		t.Fatalf("filtered texts = %q", tt.Texts())
+	}
+}
+
+func TestHubHongguoMobileHistoryResumesFromAnotherMode(t *testing.T) {
+	p := hg.CloudProgress{
+		Series:    hg.Series{ID: "7201", Title: "手机追剧", CoverURL: "https://img.example/7201"},
+		EpisodeID: "ep-2", EpisodeIndex: 2, Position: 27 * time.Second,
+		Duration: 90 * time.Second, UpdatedAt: time.Now().Add(-time.Hour),
+	}
+	acct := &desktopRetryAccount{fakeHGAccount: fakeHGAccount{loggedIn: true, account: hg.Account{BizUserID: "1"}, hist: []hg.CloudProgress{p}}}
+	svc := &playerStubHGService{resolveFn: func(_ context.Context, id string) (hg.Playback, error) {
+		return hg.Playback{EpisodeID: id, Duration: p.Duration, ExpiresAt: time.Now().Add(time.Hour),
+			Streams: []hg.Stream{{Definition: "720p", Codec: "h264", URL: "https://cdn.example/" + id + ".mp4", Height: 720}}}, nil
+	}}
+	svc.episodesFn = func(context.Context, string) ([]hg.Episode, error) {
+		return []hg.Episode{{ID: "ep-1", Index: 1}, {ID: "ep-2", Index: 2}}, nil
+	}
+	a, tt, _, _ := newHGPlayerTestEnv(t, svc, p.Duration)
+	a.openHubLog()
+	a.newHGAccount = func(hg.Service) hgAccountAPI { return acct }
+	if err := os.WriteFile(filepath.Join(a.hgDir(), "hongguo-session.json"), []byte(`{}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if err := tt.Click("历史"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, a, tt, "global history", func() bool { return !a.hubUI.loading })
+	rows := a.hubUI.items
+	if len(rows) != 1 || rows[0].Source != hub.Hongguo || rows[0].ID != p.Series.ID || rows[0].Title != p.Series.Title || rows[0].Cover != p.Series.CoverURL || rows[0].Episode != 2 || rows[0].Progress != p.Position || rows[0].Duration != p.Duration || !rows[0].WatchedAt.Equal(p.UpdatedAt) {
+		t.Fatalf("mobile history = %+v", rows)
+	}
+	if !tt.HasText("手机追剧") || !tt.HasText("红果 · 第 2 集") || !tt.HasText("看到 00:27 / 01:30") {
+		t.Fatalf("rendered timeline = %q", tt.Texts())
+	}
+	if acct.histReads.Load() != 1 || len(a.hub.Recent(0)) != 0 || len(a.hg.hist.Recent()) != 0 {
+		t.Fatal("expected one account read and no local watch records")
+	}
+	if err := tt.Click("手机追剧"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, a, tt, "Hongguo playback", func() bool { return a.hgPlaying() && a.hg.player.pl.vp != nil })
+	hp := a.hg.player
+	pos := hp.pl.vp.(*fakeHGVideoPlayer).Position()
+	if hp.series.ID != p.Series.ID || hp.epIdx != 1 || pos != p.Position {
+		t.Fatalf("resumed %s episode %d at %v", hp.series.ID, hp.epIdx+1, pos)
+	}
+}
+
+func TestHubHongguoCachedHistoryAndRefresh(t *testing.T) {
+	a := newHubApp(t)
+	acct := &desktopRetryAccount{fakeHGAccount: fakeHGAccount{loggedIn: true, account: hg.Account{BizUserID: "1"}}}
+	a.newHGAccount = func(hg.Service) hgAccountAPI { return acct }
+	p := hg.CloudProgress{Series: hg.Series{ID: "7202", Title: "离线缓存"}, EpisodeIndex: 3, UpdatedAt: time.Now().Add(-time.Hour)}
+	a.hgSaveCloudHistoryCache("1", []hg.CloudProgress{p})
+	acct.histErr.Store(true)
+	a.openHubHistory()
+	drain(t, a, func() bool { return !a.hubUI.loading })
+	if got := a.hubUI.items; len(got) != 1 || got[0].ID != p.Series.ID {
+		t.Fatalf("offline history = %+v", got)
+	}
+	acct.histErr.Store(false)
+	p.Position, p.UpdatedAt = 10*time.Second, time.Now().Add(-time.Minute)
+	acct.hist = []hg.CloudProgress{p}
+	a.refreshHubHistory()
+	drain(t, a, func() bool { return !a.hubUI.loading })
+	if got := a.hubUI.items; len(got) != 1 || got[0].Progress != p.Position || a.hg.auth.histBy[p.Series.ID].Position != p.Position {
+		t.Fatalf("refreshed history = %+v", got)
+	}
+	a.forgetHubItem(a.hubUI.items[0])
+	a.refreshHubHistory()
+	drain(t, a, func() bool { return !a.hubUI.loading })
+	if len(a.hubUI.items) != 0 {
+		t.Fatalf("deleted item returned: %+v", a.hubUI.items)
+	}
+}
+
+func TestHubHongguoNewerPhoneProgressAndRemoval(t *testing.T) {
+	a := newHubApp(t)
+	local := hg.CloudProgress{Series: hg.Series{ID: "7203", Title: "跨端续看"}, EpisodeID: "e4", EpisodeIndex: 4,
+		Position: 55 * time.Second, Duration: 90 * time.Second, UpdatedAt: time.Now().Add(-time.Hour)}
+	phone := local
+	phone.Series.CoverURL = "https://img.example/7203"
+	// Watched there last but not as far: it does not take the series back (#1026).
+	phone.Position, phone.UpdatedAt = 15*time.Second, time.Now().Add(-time.Minute)
+	acct := &fakeHGAccount{loggedIn: true, account: hg.Account{BizUserID: "1"}, hist: []hg.CloudProgress{phone}}
+	a.newHGAccount = func(hg.Service) hgAccountAPI { return acct }
+	h := a.ensureHG()
+	h.hist.MergeCloudHistory([]hg.CloudProgress{local})
+	t.Cleanup(func() { _ = h.hist.Flush() })
+	a.hub.Record(hgHubItem(h.hist.Recent()[0]))
+	a.openHubHistory()
+	drain(t, a, func() bool { return !a.hubUI.loading })
+	if got := a.hubUI.items; len(got) != 1 || got[0].Progress != local.Position || !got[0].WatchedAt.Equal(phone.UpdatedAt) || got[0].Cover != phone.Series.CoverURL {
+		t.Fatalf("phone's newer, earlier record took the desktop back: %+v", got)
+	}
+	a.hgRemoveHistory(local.Series.ID, true)
+	if len(a.hubUI.items) != 0 {
+		t.Fatal("removed series still visible in the open panel")
+	}
+	a.refreshHubHistory()
+	drain(t, a, func() bool { return !a.hubUI.loading })
+	if len(a.hubUI.items) != 0 {
+		t.Fatalf("hidden phone record resurfaced: %+v", a.hubUI.items)
+	}
+	acct.hist[0].UpdatedAt = time.Now().Add(time.Minute)
+	acct.hist[0].EpisodeIndex = 5
+	a.refreshHubHistory()
+	drain(t, a, func() bool { return !a.hubUI.loading })
+	if got := a.hubUI.items; len(got) != 1 || got[0].Episode != 5 {
+		t.Fatalf("new phone watch stayed hidden: %+v", got)
+	}
+}
+
+func TestHubHongguoAccountChangeDiscardsLateHistory(t *testing.T) {
+	a := newHubApp(t)
+	acct := &fakeHGAccount{loggedIn: true, account: hg.Account{BizUserID: "1"}, hist: []hg.CloudProgress{
+		{Series: hg.Series{ID: "old"}, EpisodeIndex: 1, UpdatedAt: time.Now()},
+	}}
+	a.newHGAccount = func(hg.Service) hgAccountAPI { return acct }
+	a.ensureHG()
+	a.openHubHistory()
+	drain(t, a, func() bool { return !a.hubUI.loading })
+	if got := a.hubUI.items; len(got) != 1 || got[0].ID != "old" {
+		t.Fatalf("initial history = %+v", got)
+	}
+	// Hold the old panel's completed result until after the account changes.
+	a.refreshHubHistory()
+	drainPost(t, a)
+	var late func()
+	select {
+	case late = <-a.posted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no history result")
+	}
+	rev := a.hubRev
+	acct.account = hg.Account{BizUserID: "2"}
+	acct.hist[0].Series.ID = "new"
+	a.hgOnLoginSuccess(acct.account)
+	late()
+	if a.hubRev == rev || len(a.hubUI.items) != 0 {
+		t.Fatalf("old account leaked on switch: %+v", a.hubUI.items)
+	}
+	drain(t, a, func() bool { return !a.hubUI.loading })
+	if got := a.hubUI.items; len(got) != 1 || got[0].ID != "new" {
+		t.Fatalf("switched history = %+v", got)
+	}
+	rev = a.hubRev
+	a.refreshHubHistory()
+	a.hgLogout()
+	drain(t, a, func() bool { return !a.hubUI.loading })
+	if a.hubRev == rev || len(a.hubUI.items) != 0 || len(a.hg.auth.hist) != 0 {
+		t.Fatalf("history leaked after logout: %+v", a.hubUI.items)
 	}
 }
 
@@ -155,11 +337,11 @@ func TestHubDouyinHistoryAutoNext(t *testing.T) {
 		fmt.Fprintf(w, `{"status_code":0,"aweme_detail":{"aweme_id":%q,"desc":%q,"video":{"play_addr":{"url_list":["https://127.0.0.1:1/aweme/v1/play/?id=%s"]}}}}`, id, "视频"+id, id)
 	})
 	a.hubUI = hubUIState{open: true, items: []hub.Item{
-		{Source: hub.Douyin, ID: "1", Title: "上一条"},
-		{Source: hub.Douyin, ID: "2", Title: "从这里开始"},
+		{Source: hub.Douyin, ID: "3", Title: "第三集"},
 		{Source: hub.Bili, ID: "bv"},
 		{Source: hub.Douyin, ID: "live:3", Live: true},
-		{Source: hub.Douyin, ID: "4", Title: "下一条"},
+		{Source: hub.Douyin, ID: "2", Title: "从这里开始"},
+		{Source: hub.Douyin, ID: "1", Title: "第一集"},
 	}}
 	tt := newTester(a)
 	tt.Frame()
@@ -180,9 +362,13 @@ func TestHubDouyinHistoryAutoNext(t *testing.T) {
 	defer a.back()
 	s.lastAt = 30 * time.Second
 	tt.Frame()
-	drain(t, a, func() bool { return p.list[p.idx].v.Desc == "视频4" })
-	if got := p.list[p.idx].v.ID; got != "4" {
-		t.Fatalf("after first loop playing %q, want next Douyin video 4", got)
+	drain(t, a, func() bool { return p.list[p.idx] != s && p.list[p.idx].resolve == nil })
+	if got := p.list[p.idx].v.ID; got != "3" || a.hasAutoNext(p) {
+		t.Fatalf("after first loop playing %q, want newest Douyin video 3 and no further autoplay", got)
+	}
+	a.stepVideo(p, 1, time.Now())
+	if got := p.list[p.idx].v.ID; got != "2" {
+		t.Fatalf("manual down moved to %q, want 2", got)
 	}
 }
 

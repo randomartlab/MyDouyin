@@ -1,10 +1,156 @@
 package hg
 
 import (
+	"fmt"
+	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 )
+
+func TestHistoryStorePlaybackKeepsFavoriteOrder(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "history.json")
+	s, err := NewHistoryStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Unix(1700000000, 0)
+	s.now = func() time.Time { return at }
+	for _, id := range []string{"old", "new"} {
+		if _, err := s.ToggleFavorite(Series{ID: id}); err != nil {
+			t.Fatal(err)
+		}
+		at = at.Add(time.Hour)
+	}
+	if err := s.RecordProgress(Series{ID: "old"}, Episode{ID: "one", Index: 1}, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	s, err = NewHistoryStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if favs := s.Favorites(); len(favs) != 2 || favs[0].SeriesID != "new" || favs[1].SeriesID != "old" {
+		t.Fatalf("favorites after replay: %+v", favs)
+	}
+}
+
+// An episode counts as watched once it played through, to its end or
+// within EpisodeTail of it; one opened and left midway keeps its resume
+// position and stays unwatched, as Bilibili's and Renren's do (#745).
+func TestHistoryStoreWatchedEpisodes(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "history.json")
+	s, err := NewHistoryStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Flush() })
+	series := Series{ID: "series", EpisodeCount: 8}
+	ep := func(i int) Episode { return Episode{ID: fmt.Sprintf("e%d", i), Index: i, Duration: 90 * time.Second} }
+	record := func(e Episode, pos time.Duration) {
+		t.Helper()
+		if err := s.RecordProgress(series, e, pos); err != nil {
+			t.Fatal(err)
+		}
+	}
+	record(ep(1), 40*time.Second) // played on to its end
+	s.FinishEpisodeAsync(series.ID, ep(1))
+	record(ep(2), 86*time.Second) // left 4 s before the end
+	record(ep(3), 84*time.Second) // left 6 s before it
+	record(ep(6), 3*time.Second)  // a peek, past the 4th and 5th
+	s.MergeCloudHistory([]CloudProgress{{Series: series, EpisodeID: "e7", EpisodeIndex: 7, Position: 20 * time.Second, Duration: 90 * time.Second, UpdatedAt: time.Now().Add(time.Hour)}})
+	s.MergeCloudHistory([]CloudProgress{{Series: Series{ID: "phone"}, EpisodeID: "p5", EpisodeIndex: 5, Position: 20 * time.Second, Duration: 90 * time.Second}})
+	if err := s.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if s, err = NewHistoryStore(path); err != nil {
+		t.Fatal(err)
+	}
+	watched := func(id string) (out []int) {
+		e, _ := s.Get(id)
+		for i := 1; i <= 8; i++ {
+			if e.HasWatched(fmt.Sprintf("%c%d", id[0], i), i) {
+				out = append(out, i)
+			}
+		}
+		return out
+	}
+	if got := watched(series.ID); !slices.Equal(got, []int{1, 2}) {
+		t.Fatalf("watched %v, want [1 2]", got)
+	}
+	if e, _ := s.Get(series.ID); e.Positions["e6"] != 3*time.Second || e.Positions["e3"] != 84*time.Second {
+		t.Fatalf("resume positions of those left midway: %v", e.Positions)
+	}
+	// The account's record is all a series watched elsewhere has: the
+	// episodes before its latest, and that one once played through.
+	if got := watched("phone"); !slices.Equal(got, []int{1, 2, 3, 4}) {
+		t.Fatalf("phone watched %v, want [1 2 3 4]", got)
+	}
+	s.MergeCloudHistory([]CloudProgress{{Series: series, EpisodeID: "e7", EpisodeIndex: 7, Position: 88 * time.Second, Duration: 90 * time.Second, UpdatedAt: time.Now().Add(2 * time.Hour)}})
+	if got := watched(series.ID); !slices.Equal(got, []int{1, 2, 7}) {
+		t.Fatalf("after the account played 7 through: %v, want [1 2 7]", got)
+	}
+
+	if err := s.RemoveHistory(series.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := watched(series.ID); len(got) != 0 {
+		t.Fatalf("removed history still watched %v", got)
+	}
+}
+
+// A history file written before Done loads as it was: a record from before
+// episodes were kept one by one counts those before its episode, and of the
+// episodes opened one by one those whose end cleared their resume position
+// (#745).
+func TestHistoryStoreLegacyWatched(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "history.json")
+	legacy := `{"entries":[
+		{"series_id":"old","episode_id":"o5","episode_index":5,"position":10000000000,"duration":90000000000},
+		{"series_id":"visits","episode_id":"v3","episode_index":3,"position":30000000000,
+		 "positions":{"v2":12000000000,"v3":30000000000},"watched":{"1":true,"2":true,"3":true}}
+	]}`
+	if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := NewHistoryStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	watched := func(id string) (out []int) {
+		e, _ := s.Get(id)
+		for i := 1; i <= 6; i++ {
+			if e.HasWatched(fmt.Sprintf("%c%d", id[0], i), i) {
+				out = append(out, i)
+			}
+		}
+		return out
+	}
+	if got := watched("old"); !slices.Equal(got, []int{1, 2, 3, 4}) {
+		t.Fatalf("old record watched %v, want [1 2 3 4]", got)
+	}
+	if got := watched("visits"); !slices.Equal(got, []int{1}) {
+		t.Fatalf("visits watched %v, want [1]", got)
+	}
+	// Opened again and left midway, the episodes keep what they were.
+	for _, r := range []struct {
+		id string
+		ep Episode
+	}{{"old", Episode{ID: "o6", Index: 6}}, {"visits", Episode{ID: "v1", Index: 1}}} {
+		if err := s.RecordProgress(Series{ID: r.id}, r.ep, 2*time.Second); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := watched("old"); !slices.Equal(got, []int{1, 2, 3, 4}) {
+		t.Fatalf("old record after opening 6: %v, want [1 2 3 4]", got)
+	}
+	if got := watched("visits"); !slices.Equal(got, []int{1}) {
+		t.Fatalf("visits after opening 1 again: %v, want [1]", got)
+	}
+	if e, _ := s.Get("old"); e.Positions["o5"] != 10*time.Second {
+		t.Fatalf("legacy position after opening 6: %v", e.Positions)
+	}
+}
 
 func TestHistoryStoreMergeCloudHistoryProgressAwareAndPersisted(t *testing.T) {
 	t.Parallel()
@@ -90,22 +236,27 @@ func TestHistoryStoreMergeCloudHistoryProgressAwareAndPersisted(t *testing.T) {
 		t.Fatal("removed series reappeared from older cloud record")
 	}
 
-	// Genuine newer user rewatch on another device (>= 2m newer) DOES apply.
+	// A lower record from another device stays behind however much newer it
+	// is (#1026): only a rewind chosen on this device goes back.
 	if n := reopened.MergeCloudHistory([]CloudProgress{{
 		Series:       Series{ID: "ahead", Title: "本地领先剧", EpisodeCount: 80},
 		EpisodeID:    "ep-1",
 		EpisodeIndex: 1,
 		Position:     12 * time.Second,
 		UpdatedAt:    base.Add(5 * time.Minute),
-	}}); n != 1 {
-		t.Fatalf("genuine newer rewatch changed = %d, want 1", n)
+	}}); n != 0 {
+		t.Fatalf("other device's newer ep 1 changed = %d, want 0", n)
+	}
+	reopened.now = func() time.Time { return base.Add(6 * time.Minute) }
+	if err := reopened.Rewind(Series{ID: "ahead"}, Episode{ID: "ep-1", Index: 1}, 12*time.Second); err != nil {
+		t.Fatal(err)
 	}
 	if err := reopened.Flush(); err != nil {
 		t.Fatal(err)
 	}
 	gotAhead, _ = reopened.Get("ahead")
 	if gotAhead.EpisodeIndex != 1 || gotAhead.Position != 12*time.Second {
-		t.Fatalf("genuine newer rewatch not applied: %+v", gotAhead)
+		t.Fatalf("rewind chosen here not applied: %+v", gotAhead)
 	}
 }
 

@@ -319,8 +319,11 @@ func TestResolveInputEightHopCap(t *testing.T) {
 }
 
 func TestParseInputStreamerKeywordsAreNotBareRoomIDs(t *testing.T) {
-	for _, kw := range []string{"ishowspeed", "IShowSpeed", "faker", "uzi", "LOL"} {
-		for _, fb := range []Platform{"", PlatformDouyin, PlatformHuya} {
+	for _, kw := range []string{"ishowspeed", "IShowSpeed", "faker", "uzi", "LOL", "abcdefghijk", "youtube live"} {
+		if IsDirectLinkOrCommand(kw) {
+			t.Errorf("unexpected direct link or command %q", kw)
+		}
+		for _, fb := range []Platform{"", PlatformDouyin, PlatformHuya, PlatformYouTube, PlatformTwitch} {
 			got := ParseInput(kw, fb)
 			if got.OK || got.NeedsPlatform {
 				t.Fatalf("ParseInput(%q, %q) = %+v, want plain search keyword (OK=false, NeedsPlatform=false)", kw, fb, got)
@@ -334,5 +337,114 @@ func TestParseInputStreamerKeywordsAreNotBareRoomIDs(t *testing.T) {
 	cmd := ParseInput("hy:dank1ng", "")
 	if !cmd.OK || cmd.Platform != PlatformHuya || cmd.RoomID != "dank1ng" {
 		t.Fatalf("ParseInput(hy:dank1ng) = %+v, want Huya dank1ng", cmd)
+	}
+}
+
+func TestParseInputTwitch(t *testing.T) {
+	cases := []struct {
+		raw      string
+		wantPlat Platform
+		wantRoom string
+	}{
+		{"https://www.twitch.tv/Shroud", PlatformTwitch, "shroud"},
+		{"twitch.tv/xqc/videos", PlatformTwitch, "xqc"},
+		{"https://m.twitch.tv/pokimane", PlatformTwitch, "pokimane"},
+		{"https://www.twitch.tv/popout/kai_cenat/chat?popout=", PlatformTwitch, "kai_cenat"},
+		{"https://player.twitch.tv/?channel=Esl_CSGO&parent=x", PlatformTwitch, "esl_csgo"},
+		{"快来看 https://www.twitch.tv/lirik 直播", PlatformTwitch, "lirik"},
+		{"twitch:Shroud", PlatformTwitch, "shroud"},
+		{"tw summit1g", PlatformTwitch, "summit1g"},
+		// Site pages and clips are no channel: they stay web pages.
+		{"https://www.twitch.tv/directory/category/just-chatting", PlatformWeb, ""},
+		{"https://www.twitch.tv/videos/2345678901", PlatformWeb, ""},
+		{"https://clips.twitch.tv/FunnyClipSlug", PlatformWeb, ""},
+		{"https://www.twitch.tv/", PlatformWeb, ""},
+	}
+	for _, tc := range cases {
+		p := ParseInput(tc.raw, "")
+		if !p.OK || p.Platform != tc.wantPlat {
+			t.Errorf("ParseInput(%q) = %+v, want %s", tc.raw, p, tc.wantPlat)
+			continue
+		}
+		if tc.wantPlat == PlatformTwitch && (p.RoomID != tc.wantRoom || p.URL != "https://www.twitch.tv/"+tc.wantRoom) {
+			t.Errorf("ParseInput(%q) room %q url %q, want %q", tc.raw, p.RoomID, p.URL, tc.wantRoom)
+		}
+	}
+	if !IsDirectLinkOrCommand("twitch:shroud") || !IsLivePlatform(PlatformTwitch) {
+		t.Error("twitch: commands and the platform are live")
+	}
+	// A plain name stays a keyword: search finds the channel (its exact login first).
+	if p := ParseInput("shroud", ""); p.OK {
+		t.Errorf("plain keyword parsed as %+v", p)
+	}
+}
+
+func TestParseYouTubeLinks(t *testing.T) {
+	const video = "XyZ_12-aBcD"
+	const channel = "UCabcdefghijklmnopqrstuv"
+	for _, tc := range []struct {
+		raw      string
+		platform Platform
+		room     string
+		video    string
+		url      string
+	}{
+		{"https://www.youtube.com/watch?si=abc&v=" + video + "&t=30", PlatformYouTube, video, video, "https://www.youtube.com/watch?v=" + video},
+		{"https://m.youtube.com/live/" + video + "?feature=share", PlatformYouTube, video, video, "https://www.youtube.com/watch?v=" + video},
+		{"快来看 youtu.be/" + video + "，开播啦", PlatformYouTube, video, video, "https://www.youtube.com/watch?v=" + video},
+		{"yt:" + video, PlatformYouTube, video, video, "https://www.youtube.com/watch?v=" + video},
+		{"youtube.com/channel/" + channel + "/live/", PlatformYouTube, channel, "", "https://www.youtube.com/channel/" + channel + "/live"},
+		{"https://youtube.com/channel/" + channel, PlatformYouTube, channel, "", "https://www.youtube.com/channel/" + channel + "/live"},
+		{"YouTube：" + channel, PlatformYouTube, channel, "", "https://www.youtube.com/channel/" + channel + "/live"},
+		{"https://www.youtube.com/@Test.Name/live?x=123", PlatformYouTube, "@Test.Name", "", "https://www.youtube.com/@Test.Name/live"},
+		{"youtube.com/@Test.Name", PlatformYouTube, "@Test.Name", "", "https://www.youtube.com/@Test.Name/live"},
+		{"yt:@中文", PlatformYouTube, "@中文", "", "https://www.youtube.com/@%E4%B8%AD%E6%96%87/live"},
+	} {
+		t.Run(tc.raw, func(t *testing.T) {
+			if !IsDirectLinkOrCommand(tc.raw) {
+				t.Fatal("not recognized as a direct link or command")
+			}
+			got := ParseInput(tc.raw, PlatformDouyin)
+			if !got.OK || got.Platform != tc.platform || got.RoomID != tc.room || got.VideoID != tc.video || got.URL != tc.url {
+				t.Fatalf("unexpected input %+v", got)
+			}
+			if again := ParseInput(got.URL, ""); again != got {
+				t.Errorf("canonical URL changed parsed input to %+v", again)
+			}
+		})
+	}
+	if got := ParseInput("【主播】 https://youtube.com/@SomeBody/live", ""); got.SuggestedName != "主播" || got.RoomID != "@SomeBody" {
+		t.Fatalf("share title lost: %+v", got)
+	}
+	for _, raw := range []string{"https://youtube.com/watch?v=" + video, "youtu.be/" + video} {
+		if got := ParseInput(raw, PlatformWeb); !got.OK || got.Platform != PlatformWeb || got.VideoID != "" {
+			t.Fatalf("explicit web override lost: %+v", got)
+		}
+	}
+	for _, raw := range []string{channel, "@Test.Name"} {
+		if got := ParseInput(raw, PlatformYouTube); !got.OK || got.Platform != PlatformYouTube || got.RoomID != raw {
+			t.Errorf("explicit YouTube channel %q = %+v", raw, got)
+		}
+	}
+}
+
+func TestYouTubeNonRoomLinksAndLookalikesStayWeb(t *testing.T) {
+	for _, raw := range []string{
+		"https://youtube.com/", "https://youtube.com/shorts/abcdefghijk", "youtube.com/embed/abcdefghijk",
+		"youtube.com/watch?v=abcdefghij", "youtube.com/watch?v=abcdefghijkl", "youtube.com/watch?v=@handle",
+		"youtube.com/live/abcdefghijk/more", "youtube.com/channel/abcdefghijk", "youtube.com/channel/UCshort/live",
+		"youtube.com/@name/videos", "youtube.com/@name/streams", "youtube.com/@bad%2Flive", "youtu.be/abcdefghijk/extra",
+		"https://tv.youtube.com/watch?v=abcdefghijk", "https://music.youtube.com/watch?v=abcdefghijk",
+		"https://notyoutube.com/watch?v=abcdefghijk", "notyoutube.com/@name", "youtube.com.example.com/@name",
+		"https://youtu.be.example.com/abcdefghijk", "https://youtube.com@example.org/@name",
+	} {
+		if got := ParseInput(raw, ""); !got.OK || got.Platform != PlatformWeb || got.VideoID != "" {
+			t.Errorf("ParseInput(%q) = %+v, want web", raw, got)
+		}
+	}
+	for _, raw := range []string{"yt:short", "youtube:@"} {
+		if got := ParseInput(raw, ""); got.OK || got.NeedsShortResolve {
+			t.Errorf("invalid command %q parsed as %+v", raw, got)
+		}
 	}
 }

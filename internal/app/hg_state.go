@@ -108,6 +108,20 @@ type hgSeriesList struct {
 	err     hg.ErrorInfo
 	list    ui.ListState
 	gen     int
+	// footRows is how many card rows were above the grid's foot when it was
+	// last built; until a frame lays it out below new rows, where it showed
+	// before says nothing about where it is now.
+	footRows int
+	// full is whether the grid's cards last reached past the window, and
+	// screenful how many cards that first took.
+	full      bool
+	screenful int
+	// ahead holds 发现 cards fetched past the screen, not shown yet: the feed
+	// serves ~6 cards per ~1.6 s, strictly one page after another, so a
+	// refresh that started a new feed took 10 s and more to fill the screen
+	// again (#904). A refresh or the end of the grid shows them at once.
+	ahead       []hg.Series
+	aheadFailed bool
 }
 
 func newHGSeriesList() *hgSeriesList {
@@ -125,6 +139,9 @@ func (l *hgSeriesList) reset() {
 	l.stale = false
 	l.err = hg.ErrorInfo{}
 	l.list = ui.ListState{}
+	l.footRows = 0
+	l.full, l.screenful = false, 0
+	l.ahead, l.aheadFailed = nil, false
 }
 
 func (l *hgSeriesList) appendUnique(items []hg.Series) int {
@@ -178,6 +195,7 @@ type hgPage struct {
 	recFallback    bool
 	recGen         int
 	reviews        *hgCommentFeed
+	detailScroll   commentScroll
 	epGroup        int
 	loading        bool
 	epLoading      bool
@@ -188,9 +206,9 @@ type hgPage struct {
 	epErr          hg.ErrorInfo
 	prefetchEpID   string
 	prefetchPB     *hg.Playback
+	prefetchCh     <-chan *hg.Playback
 	prefetchURL    string
 	prefetchWarm   *media.WarmVideo
-	prefetchBusy   bool
 	prefetchGen    int
 
 	// hgPagePerson
@@ -214,11 +232,12 @@ type hgApp struct {
 	err  string
 	img  *images
 
-	root       hgRootKind
-	stack      []*hgPage
-	orbit      hgOrbitState
-	share      *hgShare
-	shareChats func() ([]dy.Chat, error)
+	root               hgRootKind
+	stack              []*hgPage
+	categoriesRestored bool
+	orbit              hgOrbitState
+	share              *hgShare
+	shareChats         func() ([]dy.Chat, error)
 
 	// Discover
 	discChannel string
@@ -263,20 +282,21 @@ type hgApp struct {
 	newFilter hgNewFilterState
 
 	// Track (favorites, watch history & reservations)
-	trackTab           int  // 0 = 我的追剧, 1 = 最近观看, 2 = 我的预约
-	trackPicked        bool // the user tapped a tab; until then an empty 我的追剧 yields to 最近观看
-	trackFilter        int  // the pill of hgWatchPills picked over 我的追剧 and 最近观看
-	trackSourceFilter  int  // the pill of hgFavSourcePills picked over 我的追剧
-	resFilter          int  // the pill of hgResPills picked over 我的预约
-	trackList          ui.ListState
-	trackWaterfallList ui.ListState
-	trackRev           uint64
-	trackExpandedRev   uint64
-	resRev             uint64
-	trackCache         hgTrackCache
-	updates            hgTrackUpdates
-	trackWaterfall     bool            // cached copy of settingsSave.hgTrackWaterfall for showsGrid()
-	trackExpanded      map[string]bool // keyed by "<tab>:<groupKey>", whether multi-season group is expanded
+	trackTab            int  // 0 = 我的追剧, 1 = 最近观看, 2 = 我的预约
+	trackPicked         bool // the user tapped a tab; until then an empty 我的追剧 yields to 最近观看
+	trackFilter         int  // the pill of hgWatchPills picked over 我的追剧 and 最近观看
+	trackSourceFilter   int  // the pill of hgFavSourcePills picked over 我的追剧
+	resFilter           int  // the pill of hgResPills picked over 我的预约
+	trackList           ui.ListState
+	trackWaterfallList  ui.ListState
+	trackRev            uint64
+	trackWaterfallCols  int
+	trackWaterfallDense bool
+	resRev              uint64
+	trackCache          hgTrackCache
+	updates             hgTrackUpdates
+	trackWaterfall      bool            // cached copy of settingsSave.hgTrackWaterfall for showsGrid()
+	trackExpanded       map[string]bool // keyed by "<tab>:<groupKey>", whether multi-season group is expanded
 
 	// Reservations of series to come, and the check whether they are out.
 	res              *hg.ReservationStore
@@ -294,7 +314,6 @@ type hgApp struct {
 	hotFailed    bool // waits for hgRetryIfErrored, not the next frame
 	sugs         []string
 	sugFor       string
-	sugSeq       int
 	suggestDelay time.Duration
 
 	// Cached actor name -> userID mappings discovered from rankings.
@@ -388,8 +407,8 @@ func (p *hgPage) closePrefetch() {
 	}
 	p.prefetchEpID = ""
 	p.prefetchPB = nil
+	p.prefetchCh = nil
 	p.prefetchURL = ""
-	p.prefetchBusy = false
 	p.prefetchGen++
 }
 
@@ -483,6 +502,12 @@ func (a *app) hgPop() {
 	}
 }
 
+func (a *app) hgSaveCategories() {
+	if err := a.flushSettings(); err != nil {
+		a.toast = "设置没存上：" + err.Error()
+	}
+}
+
 func (a *app) hgSelectRoot(r hgRootKind) {
 	h := a.ensureHG()
 	h.trackWaterfall = a.hgTrackWaterfallValue()
@@ -500,6 +525,12 @@ func (a *app) hgSelectRoot(r hgRootKind) {
 	if h.root != r {
 		h.discardStack()
 		h.root = r
+		if r == hgRootNew && h.newDate != "" {
+			// An empty date asks the service for today's releases.
+			h.newDate = ""
+			a.hgLoadNewReleases(true)
+			return
+		}
 		a.hgEnsureRootLoaded()
 		if r == hgRootTrack {
 			a.hgRefreshCloud()
@@ -538,6 +569,12 @@ func (a *app) hgEnsureRootLoaded() {
 	h := a.hg
 	if h == nil || h.svc == nil {
 		return
+	}
+	if !h.categoriesRestored {
+		h.newFilter.kind = a.settingsSave.hgNewKind
+		h.rankContent = a.settingsSave.hgRankContent
+		h.orbit.source = a.settingsSave.hgOrbitSource
+		h.categoriesRestored = true
 	}
 	switch h.root {
 	case hgRootOrbit:
@@ -687,12 +724,77 @@ func (a *app) hgPrefetchDiscoverCovers(h *hgApp, channel string) {
 	}
 }
 
+func (a *app) hgResetDiscover() {
+	h := a.hg
+	for _, l := range h.discPages {
+		l.reset()
+	}
+	h.orbit.offset, h.orbit.pendingAdvance = 0, false
+	h.feed, h.feedIdx = nil, 0
+	clear(h.feedSeen)
+	if hp := h.player; hp != nil && hp.feed {
+		// The active player still occupies the first slot when swiping down.
+		h.feed = []hg.Series{hp.series}
+		h.feedSeen[hp.series.ID] = true
+	}
+	if a.mode != modeHongguo {
+		return
+	}
+	switch h.root {
+	case hgRootDiscover:
+		a.hgLoadDiscover(h.discChannel, true)
+	case hgRootOrbit:
+		a.hgEnsureOrbitLoaded()
+	case hgRootFeed:
+		a.hgFeedLoadMore()
+	}
+}
+
 func (a *app) hgLoadDiscover(channel string, reset bool) {
 	h := a.hg
 	if h == nil || h.svc == nil {
 		return
 	}
 	l := h.discoverList(channel)
+	if len(l.ahead) > 0 && !l.stale {
+		a.hgShowDiscoverAhead(h, channel, l, reset)
+		return
+	}
+	a.hgFetchDiscover(h, channel, l, reset, false)
+}
+
+// hgShowDiscoverAhead shows the cards fetched ahead: in place of the grid's
+// on a refresh, else after them. The feed goes on from where they end.
+func (a *app) hgShowDiscoverAhead(h *hgApp, channel string, l *hgSeriesList, refresh bool) {
+	shown := l.ahead
+	l.ahead, l.aheadFailed = nil, false
+	if refresh {
+		// A page still on its way is the one after these: it stays ahead.
+		l.items = shown
+		l.list = ui.ListState{}
+		l.footRows, l.full = 0, false
+	} else {
+		l.items = append(l.items, shown...)
+	}
+	l.err = hg.ErrorInfo{}
+	a.hgPrefetchDiscoverCovers(h, channel)
+	a.saveHGDiscoverCache(channel, l.items)
+	a.onHGOrbitChannelLoaded(h, channel)
+	a.hgHydrateDiscover(h, channel, l, l.gen, hgMissingScoreIDs(shown))
+}
+
+// hgPrefetchDiscover fetches the next 发现 page into the cards held ahead
+// once the grid is full, until they make a screenful.
+func (a *app) hgPrefetchDiscover(h *hgApp, channel string) {
+	l := h.discoverList(channel)
+	if !l.full || l.screenful == 0 || len(l.ahead) >= l.screenful || !l.hasMore || l.loading || l.stale ||
+		l.aheadFailed || l.err.Kind != hg.ErrKindNone {
+		return
+	}
+	a.hgFetchDiscover(h, channel, l, false, true)
+}
+
+func (a *app) hgFetchDiscover(h *hgApp, channel string, l *hgSeriesList, reset, intoAhead bool) {
 	bgRefresh := reset && l.stale && len(l.items) > 0
 	if bgRefresh {
 		if l.loading {
@@ -715,10 +817,28 @@ func (a *app) hgLoadDiscover(channel string, reset bool) {
 		page, err := svc.Discover(ctx, channel, cursor)
 		cancel()
 		a.post(func() {
-			if l.gen != gen {
+			if a.hg != h || l.gen != gen {
 				return
 			}
 			l.loading = false
+			if intoAhead {
+				if err != nil {
+					l.aheadFailed = true
+					return
+				}
+				for _, s := range page.Items {
+					if s.ID == "" || !l.seen[s.ID] {
+						l.seen[s.ID] = true
+						l.ahead = append(l.ahead, s)
+						if h.img != nil && a.mode == modeHongguo {
+							h.img.getSized(s.CoverURL, coverEdge)
+						}
+					}
+				}
+				l.hasMore = page.HasMore && page.Cursor != "" && page.Cursor != cursor
+				l.cursor = page.Cursor
+				return
+			}
 			if err != nil {
 				l.err = hg.ClassifyError(err)
 				if bgRefresh {
@@ -879,42 +999,15 @@ func (a *app) hgSuggest() {
 	if h == nil || h.svc == nil {
 		return
 	}
-	h.sugSeq++
-	seq, q := h.sugSeq, strings.TrimSpace(a.query)
-	if q == "" {
-		h.sugs, h.sugFor = nil, ""
+	if strings.TrimSpace(a.query) == h.sugFor {
+		a.cancelSuggestions()
 		return
 	}
-	if q == h.sugFor {
-		return
-	}
-	delay := h.suggestDelay
-	if delay <= 0 {
-		delay = hgSuggestDelay
-	}
-	svc := h.svc
-	go func() {
-		time.Sleep(delay)
-		a.post(func() {
-			if a.hg != h || seq != h.sugSeq {
-				return
-			}
-			go func() {
-				ctx, cancel := context.WithTimeout(context.Background(), hgRequestTimeout)
-				ws, err := svc.Suggest(ctx, q)
-				cancel()
-				if err != nil {
-					return
-				}
-				a.post(func() {
-					if a.hg != h || seq != h.sugSeq {
-						return
-					}
-					h.sugs, h.sugFor = ws, q
-				})
-			}()
-		})
-	}()
+	a.scheduleSuggestions(h.suggestDelay, hgRequestTimeout, h.svc.Suggest, func(q string, words []string) {
+		if a.hg == h {
+			h.sugs, h.sugFor = words, q
+		}
+	})
 }
 
 func (a *app) hgSearch(query string) {
@@ -935,8 +1028,14 @@ func (a *app) hgSearchWithFilter(query string, filter hg.SearchFilter, forceFilt
 	if a.hub != nil {
 		a.hub.RecordSearch(q, hub.Hongguo)
 	}
+	a.cancelSuggestions()
 	h := a.ensureHG()
 	a.query = q
+	if top := h.top(); top != nil && top.kind == hgPagePlayer {
+		// The results open in the drama's place, as in the other modes,
+		// not over it still playing (#899).
+		a.hgLeavePlayerPage()
+	}
 	p := h.top()
 	if p == nil || p.search == nil {
 		p = &hgPage{kind: hgPageSearch}
@@ -1026,6 +1125,8 @@ func (a *app) hgSelectRankContent(rc hg.RankContent) {
 		return
 	}
 	h.rankContent = rc.ID
+	a.settingsSave.hgRankContent = rc.ID
+	a.hgSaveCategories()
 	board := ""
 	for _, rb := range rc.Boards {
 		if rb.Selected {
@@ -1455,38 +1556,27 @@ func (a *app) hgPrefetchDetailTargetEpisode(p *hgPage) {
 	if ep.ID == "" {
 		return
 	}
-	if p.prefetchEpID == ep.ID && (p.prefetchBusy || (p.prefetchPB != nil && !hg.IsExpired(*p.prefetchPB, time.Now()))) {
+	if p.prefetchEpID == ep.ID && (p.prefetchCh != nil || (p.prefetchPB != nil && !hg.IsExpired(*p.prefetchPB, time.Now()))) {
 		return
 	}
 	p.closePrefetch()
 	p.prefetchEpID = ep.ID
-	p.prefetchBusy = true
+	pending := make(chan *hg.Playback, 1)
+	p.prefetchCh = pending
 	gen, epID, svc, quality := p.prefetchGen, ep.ID, h.svc, a.quality
 	prewarm := a.win != nil && a.openHGStream == nil && !a.hgSourceReader
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), hgRequestTimeout)
-		pb, err := svc.ResolvePlayback(ctx, epID)
-		cancel()
-		var (
-			warmURL string
-			warm    *media.WarmVideo
-		)
-		if err == nil && prewarm {
-			warmURL, warm = hgStartPrewarm(pb, quality, svc.MediaClient())
-		}
+		pb, err := hgResolvePrefetch(svc, epID, pending)
 		a.post(func() {
 			if a.hg != h || p.prefetchGen != gen || p.prefetchEpID != epID {
-				warm.Close()
 				return
 			}
-			p.prefetchBusy = false
+			p.prefetchCh = nil
 			if err == nil {
-				cp := pb
-				p.prefetchPB = &cp
-				p.prefetchURL = warmURL
-				p.prefetchWarm = warm
-			} else {
-				warm.Close()
+				p.prefetchPB = &pb
+				if prewarm {
+					p.prefetchURL, p.prefetchWarm = hgStartPrewarm(pb, quality, svc.MediaClient())
+				}
 			}
 		})
 	}()
@@ -1522,6 +1612,9 @@ func (a *app) hgFetchDetailEpisodes(p *hgPage, gen int, id string) {
 			p.epLoaded = true
 			p.epErr = hg.ErrorInfo{}
 			p.episodes = eps
+			if len(eps) == 0 && hgWatched(h, id) {
+				p.epErr = hgEpisodesMissing
+			}
 			if len(eps) > 0 {
 				if p.series.EpisodeCount == 0 {
 					p.series.EpisodeCount = len(eps)
@@ -1529,7 +1622,7 @@ func (a *app) hgFetchDetailEpisodes(p *hgPage, gen int, id string) {
 				if p.series.IsUpcoming() || p.series.ReleaseStatus == hg.ReleaseUnknown {
 					p.series.ReleaseStatus = hg.ReleaseReleased
 				}
-			} else if p.series.ReleaseStatus == hg.ReleaseUnknown {
+			} else if p.series.ReleaseStatus == hg.ReleaseUnknown && !hgWatched(h, id) {
 				p.series.ReleaseStatus = hg.ReleaseUpcoming
 			}
 			if h.hist != nil {
@@ -1559,6 +1652,7 @@ func (a *app) hgLoadDetail(p *hgPage) {
 	p.err = hg.ErrorInfo{}
 	p.epErr = hg.ErrorInfo{}
 	gen, id, svc := p.gen, p.seriesID, h.svc
+	hgSettleRelease(h, &p.series)
 
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), hgRequestTimeout)
@@ -1576,6 +1670,7 @@ func (a *app) hgLoadDetail(p *hgPage) {
 			}
 			p.err = hg.ErrorInfo{}
 			p.series = mergeHGSeries(p.series, detail)
+			hgSettleRelease(h, &p.series)
 			if h.top() == p {
 				h.seenTrackUpdate(id, detail.EpisodeCount)
 			}
@@ -1779,6 +1874,7 @@ func (a *app) hgRemoveHistory(seriesID string, inCloud bool) {
 		a.toast = "删除观看记录失败：" + err.Error()
 		return
 	}
+	a.forgetHubItem(hub.Item{Source: hub.Hongguo, ID: seriesID})
 	a.toast = onOff(inCloud, "已从本机的最近观看移除，红果账号里的记录不变", "已删除观看记录")
 }
 

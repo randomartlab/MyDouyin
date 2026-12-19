@@ -1,4 +1,4 @@
-//go:build linux && !android
+//go:build linux && !android && !mydouyin_web
 
 // Linux decodes and renders video natively via GStreamer through mygo/ui/video
 // paired with the in-memory loopback HTTP/HLS header proxy (proxy.go).
@@ -242,6 +242,7 @@ type Live struct {
 	vod           bool
 	paused        bool
 	closed        bool
+	readySynced   bool
 	speed         float64
 	muted         bool
 	pendingSeek   time.Duration
@@ -351,13 +352,24 @@ func openStreamOptions(ctx context.Context, source string, opts StreamOptions, v
 // BytesProgress returns total upstream bytes received on this stream's
 // loopback proxy route and the timestamp of the last received chunk (#408).
 func (l *Live) BytesProgress() (int64, time.Time) {
+	return l.loopbackRoute().progress()
+}
+
+func (l *Live) loopbackRoute() *proxyRoute {
 	if l == nil {
-		return 0, time.Time{}
+		return nil
 	}
 	l.mu.Lock()
-	r := l.route
-	l.mu.Unlock()
-	return r.progress()
+	defer l.mu.Unlock()
+	return l.route
+}
+
+func (l *Live) LoopbackMediaUnreached() bool {
+	return l.loopbackRoute().mediaUnreached()
+}
+
+func (l *Live) LoopbackStallDiagnostic(reason string) (diagLine, userHint string) {
+	return l.loopbackRoute().stallDiagnostic(reason)
 }
 
 func openVideoURL(pu string) (*ui.VideoPlayer, error) {
@@ -365,7 +377,9 @@ func openVideoURL(pu string) (*ui.VideoPlayer, error) {
 	if err != nil {
 		return nil, err
 	}
-	vp.SetMuted(true)
+	// Keep the pipeline paused until Live.Play instead of muting it during
+	// preroll: GStreamer playbin + pulsesink/pipewire-pulse can latch the
+	// initial muted state across rapid episode switches until pause/resume.
 	vp.Pause()
 	return vp, nil
 }
@@ -375,10 +389,13 @@ func openVideoFile(path string) (*ui.VideoPlayer, error) {
 	if err != nil {
 		return nil, err
 	}
-	vp.SetMuted(true)
 	vp.Pause()
 	return vp, nil
 }
+
+func (l *Live) SourcePlayer() *SourcePlayer { return nil }
+func (l *Live) UsedSourceReader() bool      { return false }
+func (l *Live) IsLiveStream() bool          { return !l.vod }
 
 func (l *Live) Player() *ui.VideoPlayer {
 	l.mu.Lock()
@@ -391,6 +408,11 @@ func (l *Live) Sync() {
 	defer l.mu.Unlock()
 	if l.closed || l.vp == nil {
 		return
+	}
+	if !l.readySynced && l.vp.Ready() {
+		l.readySynced = true
+		l.vp.SetMuted(l.muted)
+		l.applyVolumeLocked()
 	}
 	if l.hasPending && (l.vp.Ready() || l.vp.Duration() > 0) {
 		at := l.pendingSeek
@@ -543,7 +565,10 @@ func (l *Live) Frame() (ui.VideoFrame, error) {
 	if err := l.vp.Err(); err != nil {
 		return ui.VideoFrame{}, err
 	}
-	if l.vod && l.vp.Ended() {
+	if l.vp.Ended() {
+		if !l.vod {
+			return ui.VideoFrame{}, io.ErrUnexpectedEOF
+		}
 		return ui.VideoFrame{}, io.EOF
 	}
 	return ui.VideoFrame{Duration: time.Second / 30}, nil

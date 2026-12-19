@@ -1,0 +1,46 @@
+ARG GO_IMAGE=golang:1.27-bookworm
+ARG RUNTIME_IMAGE=debian:bookworm-slim
+
+FROM --platform=$BUILDPLATFORM ${GO_IMAGE} AS builder
+ARG TARGETOS
+ARG TARGETARCH
+ARG GOPROXY=https://proxy.golang.org,direct
+ENV GOPROXY=${GOPROXY}
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY internal/ ./internal/
+COPY cmd/mydouyin-web/ ./cmd/mydouyin-web/
+COPY mygo.json ./
+ARG WEB_VERSION=""
+RUN WEB_VERSION=${WEB_VERSION:-$(awk -F '"' '/"version"/ {print $4; exit}' mygo.json)} && \
+	test -n "$WEB_VERSION" && CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} \
+	go build -tags mydouyin_web -trimpath -ldflags="-s -w -X douyin/internal/webclient.Version=${WEB_VERSION}" -o /out/mydouyin-web ./cmd/mydouyin-web
+
+FROM ${RUNTIME_IMAGE}
+ARG APT_MIRROR=""
+# ffmpeg turns HEVC streams into H.264 for browsers without an HEVC decoder
+# (MYDOUYIN_WEB_TRANSCODE_H264). Build with INSTALL_FFMPEG=0 to leave it out.
+ARG INSTALL_FFMPEG=1
+RUN if [ -n "${APT_MIRROR}" ]; then \
+		mirror="${APT_MIRROR#http://}"; mirror="${mirror#https://}"; \
+		sed -i "s|deb.debian.org|${mirror%/}|g" /etc/apt/sources.list.d/debian.sources; \
+	fi \
+	&& apt-get update \
+	&& apt-get install -y --no-install-recommends ca-certificates curl tzdata \
+	&& if [ "${INSTALL_FFMPEG}" = "1" ]; then apt-get install -y --no-install-recommends ffmpeg; fi \
+	&& rm -rf /var/lib/apt/lists/* \
+	&& groupadd -g 10001 mydouyin \
+	&& useradd -u 10001 -g 10001 -d /data -s /usr/sbin/nologin -M mydouyin \
+	&& install -d -o 10001 -g 10001 /data
+COPY --from=builder /out/mydouyin-web /usr/local/bin/mydouyin-web
+ENV MYDOUYIN_DATA_DIR=/data \
+	MYDOUYIN_WEB_ADDR=0.0.0.0:8080 \
+	TZ=Asia/Shanghai
+VOLUME ["/data"]
+WORKDIR /data
+EXPOSE 8080/tcp
+USER 10001:10001
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+	CMD curl -fsS "http://127.0.0.1:${MYDOUYIN_WEB_ADDR##*:}/healthz" >/dev/null || exit 1
+ENTRYPOINT ["/usr/local/bin/mydouyin-web"]

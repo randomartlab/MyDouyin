@@ -24,6 +24,61 @@ func (w *fakeStealthWin) SetOpacity(v float64)        { w.opacity = v }
 func (w *fakeStealthWin) SetIgnoreMouseEvents(v bool) { w.through = v }
 func (w *fakeStealthWin) SetHasShadow(v bool)         { w.shadow = v }
 
+type fakeStealthMain struct {
+	fakeStealthWin
+	visible, topmost bool
+}
+
+func (w *fakeStealthMain) Hide()                 { w.visible = false }
+func (w *fakeStealthMain) IsVisible() bool       { return w.visible }
+func (w *fakeStealthMain) ShowInactive()         { w.visible = true }
+func (w *fakeStealthMain) Minimize()             { w.minimized = true }
+func (w *fakeStealthMain) SetAlwaysOnTop(v bool) { w.topmost = v }
+
+func TestStealthMainOverFullscreen(t *testing.T) {
+	a := &app{}
+	a.stealth.on = true
+	main := &fakeStealthMain{visible: true}
+	main.bounds = mygo.Rectangle{Width: 800, Height: 600}
+	in, out := mygo.Point{X: 100, Y: 100}, mygo.Point{X: 900}
+	now := time.Unix(1000, 0)
+	step := func(w stealthWindow, p mygo.Point) {
+		now = now.Add(stealthDelay)
+		a.stealthApply(w, main, p, a.bossHidden, now)
+	}
+	for range 2 {
+		step(main, out)
+		step(main, out)
+		if main.visible || main.topmost {
+			t.Fatal("hidden main window still visible or pinned")
+		}
+		step(main, in)
+		if !main.visible || !main.topmost || main.through {
+			t.Fatal("pointer return left the player behind the fullscreen window")
+		}
+	}
+	a.stealth.on = false
+	step(main, out)
+	if main.topmost {
+		t.Fatal("disabling stealth left the window pinned")
+	}
+	a.stealth.on = true
+	pip := &fakeStealthWin{bounds: main.bounds}
+	step(pip, out)
+	step(pip, out)
+	step(pip, in)
+	if main.topmost || !main.visible {
+		t.Fatal("PiP reveal should only restore the task switcher entry")
+	}
+	step(main, out)
+	step(main, out)
+	a.bossHidden = true
+	step(main, in)
+	if main.visible || main.topmost {
+		t.Fatal("boss key must keep the window hidden")
+	}
+}
+
 // #370: 隐身模式 makes the window invisible and lets the mouse through once
 // the pointer has been out of it a moment, gives it back as it was as the
 // pointer returns, holds it shown for 老板键 and the like, moves to 小窗
@@ -161,7 +216,7 @@ func TestStealthAutoPauseAndResume(t *testing.T) {
 	now := time.Unix(2000, 0)
 	step := func(pt mygo.Point, hold bool, after time.Duration) {
 		now = now.Add(after)
-		a.stealthApply(win, pt, hold, now)
+		a.stealthApply(win, nil, pt, hold, now)
 	}
 
 	a.stealth.on = true

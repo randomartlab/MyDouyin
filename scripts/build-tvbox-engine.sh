@@ -102,6 +102,8 @@ mkdir -p "$BUILD" "$DIST"
 echo "==> Cloning $REPO ($REF)..."
 git clone --depth 1 --branch "$REF" "$REPO" "$SRC"
 
+"$(cd "$(dirname "$0")" && pwd)/tvbox-engine-unidbg.sh" "$SRC/companion/lib-unidbg"
+
 CP="$(find "$SRC/companion/lib" "$SRC/companion/lib-unidbg" -name '*.jar' ! -name 'json-2*.jar' | sort | tr '\n' ':')"
 
 echo "==> Compiling android-bridge..."

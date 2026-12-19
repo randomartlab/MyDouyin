@@ -207,19 +207,31 @@ func (a *app) hgSwipe(delta int) {
 // hgSegmented is a switch of labels over the video, sel the one on, as 刷剧's
 // bar has them; it gives the one clicked, -1 for none, and whether the
 // pointer is over it, which keeps the bar shown.
-func hgSegmented(c *ui.Context, key, name string, labels []string, sel int) (clicked int, hovered bool) {
+func hgSegmented(c *ui.Context, key, name string, labels []string, sel int, compact bool) (clicked int, hovered bool) {
 	clicked = -1
 	ui.Row(c.Key(key)).Height(28).Padding(0, 2, 0, 2).Radius(14).Shrink(0).AlignItems(ui.Center).
 		Background(ui.RGBA(255, 255, 255, 0.12)).Children(func() {
 		for i, label := range labels {
 			on := i == sel
-			b := ui.ButtonBase(c.Key(key + ":" + label)).Height(24).PaddingX(10).Radius(12).Center().
+			b := ui.ButtonBase(c.Key(key + ":" + label)).Height(24).PaddingX(onOff(compact, float32(3), 10)).Radius(12).Center().
 				FocusRing(false).Label(tl(name + "：" + label))
 			switch {
 			case on:
 				b.Background(ui.RGBA(255, 255, 255, 0.92))
 			case b.Hovered():
 				b.Background(ui.RGBA(255, 255, 255, 0.14))
+			}
+			if compact && uiEnglish.Load() {
+				switch label {
+				case "换一部":
+					label = "整剧"
+				case "换一集":
+					label = "单集"
+				case "真人剧":
+					label = "真人"
+				case "漫剧":
+					label = "动画"
+				}
 			}
 			b.Children(func() {
 				ui.Text(c, tl(label)).FontSize(12).FontWeight(600).TextColor(onOff(on, ui.RGB(20, 20, 20), ui.RGBA(255, 255, 255, 0.78))).SingleLine()
@@ -235,9 +247,11 @@ func hgSegmented(c *ui.Context, key, name string, labels []string, sel int) (cli
 
 // hgFeedBar is 刷剧's part of the bar over the video (#62): what the wheel
 // and ↑/↓ move to, and what it plays. It tells whether the pointer is over it.
-func (a *app) hgFeedBar(c *ui.Context) bool {
-	ui.Text(c, tl("滚动或 ↑↓")).FontSize(12).TextColor(ui.RGBA(255, 255, 255, 0.7)).SingleLine().Shrink(1).MinWidth(0)
-	step, overStep := hgSegmented(c, "hg-feed-swipe", "刷剧下滑", []string{"换一部", "换一集"}, onOff(a.hgFeedEpisodes, 1, 0))
+func (a *app) hgFeedBar(c *ui.Context, compact bool) bool {
+	if !compact {
+		ui.Text(c, tl("滚动或 ↑↓")).FontSize(12).TextColor(ui.RGBA(255, 255, 255, 0.7)).SingleLine().Shrink(1).MinWidth(0)
+	}
+	step, overStep := hgSegmented(c, "hg-feed-swipe", "刷剧下滑", []string{"换一部", "换一集"}, onOff(a.hgFeedEpisodes, 1, 0), compact)
 	if step >= 0 {
 		a.hgFeedEpisodes = step == 1
 	}
@@ -249,7 +263,7 @@ func (a *app) hgFeedBar(c *ui.Context) bool {
 			sel = i
 		}
 	}
-	scope, overScope := hgSegmented(c, "hg-feed-scope", "刷剧范围", labels, sel)
+	scope, overScope := hgSegmented(c, "hg-feed-scope", "刷剧范围", labels, sel, compact)
 	if scope >= 0 {
 		a.hgSetFeedScope(hgFeedScopes[scope].value)
 	}

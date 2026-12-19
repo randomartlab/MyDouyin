@@ -206,7 +206,8 @@ class ModePickerTest {
 
         assertEquals(0, nova.icon)
         assertFalse(modeSupportsQrLogin(nova, novaInfo))
-        assertTrue(modeSupportsQrLogin(nova, novaInfo.copy(capabilities = listOf("qr_auth"))))
+        // The capability the core declares and serves QR login behind (plugin.CapQRLogin, #994).
+        assertTrue(modeSupportsQrLogin(nova, novaInfo.copy(capabilities = listOf("qr_login"))))
 
         assertEquals(ModeGroup.VOD_DRAMA, ModeGroup.of(nova, modeInfos))
         assertEquals(

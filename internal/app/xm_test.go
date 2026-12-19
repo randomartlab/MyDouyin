@@ -633,11 +633,15 @@ func newXMTestApp(t *testing.T, svc *fakeXMService) (*app, *ui.Tester, *fakeXMSe
 		newXMService: func(xm.Config) xm.Service { return svc },
 		openXMAudio:  tracker.open,
 	})
+	stubOfflineServices(a)
 	a.openHubLog()
 	tt := newTester(a)
 	tt.Frame()
 	t.Cleanup(func() {
 		a.xmClose()
+		a.biliClose()
+		a.fqClose()
+		a.settingsSave.cancel()
 		if a.hub != nil {
 			_ = a.hub.Flush()
 		}

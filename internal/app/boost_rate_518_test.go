@@ -33,14 +33,15 @@ func TestBoostRateDefaultAndPersistence(t *testing.T) {
 	tt := newTester(a)
 	tt.Frame()
 
-	for _, tc := range []struct {
+	type boostCase struct {
 		label string
 		want  float64
-	}{
-		{"1.5x", 1.5},
-		{"3x", 3},
-		{"4x", 4},
-	} {
+	}
+	cases := []boostCase{{"1.5x", 1.5}, {"3x", 3}}
+	if maxSpeed >= 4 { // no 4x on Windows (#1043)
+		cases = append(cases, boostCase{"4x", 4})
+	}
+	for _, tc := range cases {
 		tvClickScrolled(t, a, tt, tc.label)
 		tt.Frame()
 		if got := a.boostRateValue(); got != tc.want {
@@ -155,7 +156,7 @@ func TestBoostRateDouyinHoldAndRelease(t *testing.T) {
 	}
 }
 
-func TestBiliPausedForwardStepsOnceOnPress(t *testing.T) {
+func TestBiliPausedForwardResumes(t *testing.T) {
 	a, tt := newBiliPlayingApp(t, &stubBiliService{})
 	bp := a.bili.player
 	waitUntil(t, a, tt, "video ready", func() bool { return bp.pl.vp != nil && !bp.loading })
@@ -167,20 +168,23 @@ func TestBiliPausedForwardStepsOnceOnPress(t *testing.T) {
 		t.Fatal("space did not pause")
 	}
 	start := bp.currentPos()
-	for i, held := range []time.Duration{50 * time.Millisecond, time.Second} {
-		tt.KeyDown(ui.KeyRight)
-		tt.Frame()
-		tt.Frame()
-		want := start + time.Duration(i+1)*5*time.Second
-		if got := bp.currentPos(); got != want || !tt.HasText("+5秒") {
-			t.Fatalf("paused press at %v, want %v with feedback", got, want)
-		}
-		tt.Advance(held)
-		tt.KeyUp(ui.KeyRight)
-		tt.Frame()
-		if !bp.paused || bp.currentPos() != want || bp.pl.vp.Playing() {
-			t.Fatalf("release at %v, want paused at %v", bp.currentPos(), want)
-		}
+	tt.KeyDown(ui.KeyRight)
+	tt.Advance(boostHoldDelay)
+	if bp.paused || !bp.pl.vp.Playing() || a.rate() != 2 || bp.currentPos() != start {
+		t.Fatalf("hold: playing=%v rate=%g position=%v", bp.pl.vp.Playing(), a.rate(), bp.currentPos())
+	}
+	tt.KeyUp(ui.KeyRight)
+	tt.Frame()
+	if bp.paused || !bp.pl.vp.Playing() || a.rate() != 1 || bp.currentPos() != start {
+		t.Fatalf("release: playing=%v rate=%g position=%v", bp.pl.vp.Playing(), a.rate(), bp.currentPos())
+	}
+	tt.Key(0, ui.KeySpace)
+	tt.Frame()
+	tt.Key(0, ui.KeyRight)
+	tt.Frame()
+	tt.Frame()
+	if bp.paused || !bp.pl.vp.Playing() || bp.currentPos() != start+5*time.Second || !tt.HasText("+5秒") {
+		t.Fatalf("tap: playing=%v position=%v", bp.pl.vp.Playing(), bp.currentPos())
 	}
 }
 

@@ -39,7 +39,7 @@ func BenchmarkColdImagePost(b *testing.B) {
 		im.slots <- struct{}{}
 		b.StartTimer()
 		go func() {
-			im.load(url, url, p, coverEdge, false)
+			im.load(url, url, p, coverEdge, false, false, imageLaneMain)
 			loaded <- struct{}{}
 		}()
 		fn := <-done

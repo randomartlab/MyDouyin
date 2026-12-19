@@ -220,35 +220,42 @@ func (c *Client) loadSavedAccounts() {
 					if activeIdx >= 0 {
 						c.activeMID = valid[activeIdx].MID
 						c.session = valid[activeIdx].Session
-						c.saveSessionLocked()
 					}
-					return
 				}
 			}
 		}
 	}
 
-	// Legacy single-account migration from bilibili-session.json.
-	sessPath := c.sessionFile()
-	if sessPath == "" {
+	// Every change to the active session rewrites bilibili-session.json, so a
+	// valid one that differs was written from outside: a legacy profile, an
+	// import or a companion sync (#741). It is the newer login.
+	if s, ok := c.readSessionFile(); ok && s.SESSDATA != c.session.SESSDATA {
+		c.session, c.activeMID = s, ""
+		if sessionMID(s) != "" {
+			c.upsertAccountLocked(s, true)
+			c.saveAccountsLocked()
+		}
 		return
 	}
-	data, err := os.ReadFile(sessPath)
+	if c.activeMID != "" {
+		c.saveSessionLocked()
+	}
+}
+
+func (c *Client) readSessionFile() (Session, bool) {
+	path := c.sessionFile()
+	if path == "" {
+		return Session{}, false
+	}
+	data, err := os.ReadFile(path)
 	if err != nil {
-		return
+		return Session{}, false
 	}
 	var s Session
 	if json.Unmarshal(data, &s) != nil || !sessionValid(s) {
-		return
+		return Session{}, false
 	}
-	c.session = s
-	if mid := sessionMID(s); mid != "" {
-		saved := savedAccountFromSession(s, c.now())
-		c.session = saved.Session
-		c.activeMID = mid
-		c.accounts = []SavedAccount{saved}
-		c.saveAccountsLocked()
-	}
+	return s, true
 }
 
 func (c *Client) saveAccountsLocked() {

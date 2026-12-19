@@ -111,9 +111,32 @@ func TestBiliSponsorSkipsMutesOffersAndMovesOn(t *testing.T) {
 	}
 
 	a.autoNext = true
+	a.biliAutoNext = true // B 站 has its own 连播 (#949)
 	a.sponsor.setPolicy("outro", sponsorAuto)
 	tick(585 * time.Second)
 	waitUntil(t, a, tt, "part 2 plays", func() bool { return bp.partIdx == 1 })
+}
+
+// 空降助手's switch, server and policies survive a restart; a policy a
+// category cannot take is dropped (#926).
+func TestBiliSponsorSettingsPersist(t *testing.T) {
+	t.Parallel()
+	a, _, _ := newBiliTestApp(t, &stubBiliService{})
+	a.sponsor.on, a.sponsor.server = true, " https://sb.example.com "
+	a.sponsor.setPolicy("intro", sponsorAuto)
+	a.sponsor.setPolicy("sponsor", sponsorManual)
+	if err := a.flushSettings(); err != nil {
+		t.Fatal(err)
+	}
+	b, _, _ := newBiliTestApp(t, &stubBiliService{})
+	b.loadSettings(a.settingsFile)
+	if !b.sponsor.ready() || b.sponsor.server != "https://sb.example.com" ||
+		b.sponsor.policyOf("intro") != sponsorAuto || b.sponsor.policyOf("sponsor") != sponsorManual || b.sponsor.policyOf("outro") != sponsorManual {
+		t.Fatalf("reloaded %+v", b.sponsor)
+	}
+	if got := loadSponsorPolicy(map[string]string{"poi_highlight": sponsorAuto, "nope": sponsorAuto, "intro": "sometimes"}); len(got) != 0 {
+		t.Fatalf("kept %v", got)
+	}
 }
 
 // A server that does not answer leaves the video playing, unmarked.

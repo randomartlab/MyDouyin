@@ -6,7 +6,7 @@ func init() {
 	enText["伴侣角色"] = "Companion role"
 	enText["客厅伴侣角色"] = "Living-room companion role"
 	enText["作为服务端向电视同步本机配置，或作为客户端连接外部伴侣（如 NAS / 另一台电脑）"] = "Serve this computer's setup to TVs, or connect to an external companion (such as a NAS or another computer)"
-	enText["局域网同步订阅、登录与观看记录，支持作为服务端或连接外部伴侣"] = "Sync subscriptions, sign-ins, and watch history on LAN as a server or external companion client"
+	enText["在同一局域网内，与电视或其他伴侣设备同步订阅、登录信息和观看记录"] = "Sync subscriptions, sign-ins and watch history with a TV or another companion on your local network"
 	enText["服务端运行中"] = "Server running"
 	enText["启动失败"] = "Start failed"
 	enText["已连接"] = "Connected"

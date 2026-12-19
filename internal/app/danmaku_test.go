@@ -221,7 +221,7 @@ func TestLongVideoReplayResetsDanmakuLanes(t *testing.T) {
 	const end = 12 * time.Minute
 	opening := dy.Danmaku{At: time.Second, Text: "片头弹幕"}
 	comments := []dy.Danmaku{opening}
-	for i := range dmLanesMax {
+	for i := range 24 { // more than the 640×360 layer's lanes
 		comments = append(comments, dy.Danmaku{At: end - time.Second, Text: fmt.Sprintf("片尾弹幕-%d", i)})
 	}
 

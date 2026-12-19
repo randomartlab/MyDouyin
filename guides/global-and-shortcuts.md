@@ -46,6 +46,23 @@ MyDouyin 将十种内置模式按内容形态归并为六大分类组（已安�
 - **全局 AI 字幕**：支持配置本机 `whisper-server` 或 OpenAI 兼容语音转写接口（如 `whisper-large-v3-turbo`、`FunAudioLLM/SenseVoiceSmall`），为无原生字幕的视频自动生成实时字幕并支持双语显示开关。
 - **自定义下载位置与 WebDAV 云备份**：「设置 → 通用 → 下载位置」与下载面板支持更改默认保存目录；「设置 → WebDAV 备份」可同步偏好设置、番茄书架 / 书签 / 自定义书源（本机下载路径自动隔离）。
 
+#### 本地 AI 字幕（Windows x64）
+
+在设置的「弹幕与 AI 字幕 → AI 实时字幕接口」将语音识别方式设为「本地模型」，选择 Whisper 模型并点击「下载模型」。也可从播放器的「配置 AI 字幕…」打开设置。选择模型、开启 GPU 或开始播放均不会自动下载文件。已有模型放入「模型下载目录」后，程序会检查文件大小，加载前再校验 SHA-256；已有匹配模型只需下载运行组件。
+
+| 用途 | 模型 | 模型文件大小，约 |
+| --- | --- | --- |
+| 语音识别 | Whisper Tiny / Base / Small / Medium | 78 MB / 148 MB / 488 MB / 1.53 GB |
+| 字幕翻译 | Qwen2.5 0.5B / 1.5B，Q4_K_M | 491 MB / 1.12 GB |
+
+识别与翻译可以独立选择本地模型或 API。要让字幕处理完全离线，将翻译方式设为「本地模型翻译」或「仅转写不翻译」；默认的「内置免费翻译」仍会联网。视频自身的播放请求不受此设置影响。本地识别不会发送音频，也不会复用保存的语音识别 API Key。
+
+「模型下载目录」同时用于查找已有模型和保存新模型，切换或重置目录不会移动、删除原文件。运行组件保存在 `%APPDATA%\Douyin\ai-subtitles\runtime`，与模型目录分开。备份不包含 API Key 或本机模型路径。模型来自 [Whisper GGML 仓库](https://huggingface.co/ggerganov/whisper.cpp)与 [Qwen GGUF 仓库](https://huggingface.co/Qwen)，运行组件来自 [whisper.cpp](https://github.com/ggml-org/whisper.cpp)、[Whisper.net](https://github.com/sandrohanea/whisper.net)和 [llama.cpp](https://github.com/ggml-org/llama.cpp)。下载失败会清理未完成的临时文件，再次点击会复用已校验的完整文件。
+
+「GPU 加速」优先使用 Vulkan 显卡，缺少组件或初始化失败时退回 CPU，并在字幕区域提示。点击模型的下载或修复按钮安装 GPU 组件，再运行「测试配置」检查实际设备。CPU 处理较大模型时可能跟不上播放，字幕会出现延迟；可以选择较小模型或使用 GPU。「模型常驻」保留模型至本次字幕会话结束，以减少重复加载，代价是持续占用内存或显存。关闭 AI 字幕、换视频或退出程序会结束对应会话并释放模型。
+
+这项本地推理暂不支持 Windows ARM64、macOS、Linux 或 Android；桌面端原有 API 字幕方式仍可使用。它按音频片段生成字幕，首次加载和直播均有延迟。遇到停止出字幕，可检查 `%APPDATA%\Douyin\logs\app.log` 中的 `aisub:` 记录，查看每段音频的读取耗时、识别耗时和实际设备；这些记录不包含识别出的正文。
+
 ### Windows D3D11 兼容渲染与诊断信息
 
 - **兼容渲染模式**：若 Windows 开启游戏 OSD 覆盖层、RTX HDR 或自动 HDR 导致画面过曝泛白，可在「设置 → 外观与窗口」开启 **兼容渲染模式（禁用 GPU 界面渲染）** 规避注入冲突。
@@ -125,11 +142,11 @@ Linux 适配通过 MyGo（OpenGL）绘制界面、**GStreamer** 硬解视频（�
 1. 安装依赖（需 **Go 1.27.3+**）：
 
 ```sh
-# Arch Linux / CachyOS
-sudo pacman -S --needed go gtk3 webkit2gtk-4.1 gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugins-ugly gst-libav
+# Arch Linux / CachyOS（libayatana-appindicator 用于系统托盘，可选）
+sudo pacman -S --needed go gtk3 webkit2gtk-4.1 gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugins-ugly gst-libav libayatana-appindicator
 
-# Debian / Ubuntu（需自行确保 Go >= 1.27.3）
-sudo apt install libgtk-3-0 libwebkit2gtk-4.1-0 gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav
+# Debian / Ubuntu（需自行确保 Go >= 1.27.3；libayatana-appindicator3-1 用于系统托盘，可选）
+sudo apt install libgtk-3-0 libwebkit2gtk-4.1-0 gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav libayatana-appindicator3-1
 ```
 
 2. 编译与运行：

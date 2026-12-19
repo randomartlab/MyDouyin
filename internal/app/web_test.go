@@ -16,7 +16,7 @@ import (
 
 func TestWebIdleKeepsPageInUse(t *testing.T) {
 	t.Parallel()
-	for _, held := range []string{"script", "login", "layout", "stale timer"} {
+	for _, held := range []string{"script", "login", "layout", "stale timer", "comments"} {
 		t.Run(held, func(t *testing.T) {
 			a := &app{}
 			w := &a.web
@@ -37,6 +37,8 @@ func TestWebIdleKeepsPageInUse(t *testing.T) {
 				w.layout = true
 			case "stale timer":
 				w.touch()
+			case "comments": // their replies go through the page
+				a.signedIn, a.sheet = true, &sheet{}
 			}
 			page := w.v
 			w.expire(gen)
@@ -47,15 +49,6 @@ func TestWebIdleKeepsPageInUse(t *testing.T) {
 				t.Fatal("idle deadline was not renewed")
 			}
 		})
-	}
-}
-
-func TestCommentsLeaveSigningPageIdle(t *testing.T) {
-	a := &app{signedIn: true, sheet: &sheet{}}
-	a.web.a, a.web.v = a, &mygo.WebView{}
-	a.showSheetTab(a.sheet, sheetTabComments)
-	if !a.web.warmIdle() || a.web.idle != nil {
-		t.Fatal("opening comments kept the signing page alive")
 	}
 }
 
@@ -146,11 +139,6 @@ func TestSignPageStateResetOnDestroy(t *testing.T) {
 	w.destroy()
 	if w.signOnly {
 		t.Fatal("destroy left signOnly set")
-	}
-	w.verified = true
-	w.destroy()
-	if w.verified {
-		t.Fatal("a new document would inherit verification")
 	}
 }
 
@@ -321,6 +309,40 @@ func TestVerifyPanelSaysCaptchaDidNotLoad(t *testing.T) {
 	look(true, captchaLoadTimeout+2*time.Second) // hidden again: the wait starts over
 	if tt.HasText(captchaHint) {
 		t.Fatalf("hint without a new wait: %q", tt.Texts())
+	}
+}
+
+// #903: Douyin's 3×3 drag captcha stands about 760 tall with its prompt and
+// submit button. On a desktop window the verification panel gives its page
+// that much instead of a fixed 660 box; on a compact window it fills what
+// there is and stays inside the window.
+func TestVerifyPanelFitsTallCaptcha(t *testing.T) {
+	const header, captcha = 52, 760
+	for _, tc := range []struct {
+		name       string
+		w, h       int
+		minWebView float32
+	}{
+		{"1080p at 125%", 1536, 864, captcha},
+		{"tall desktop", 1440, 1000, captcha},
+		{"compact", 900, 560, 560 - 48 - header},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := &app{loginOpen: true, login: login{verify: true}}
+			a.web.a, a.web.v = a, &mygo.WebView{}
+			tt := ui.NewTester(func(c *ui.Context) { a.loginPanel(c) }, tc.w, tc.h)
+			tt.Frame()
+			panel, ok := tt.Find("扫码登录抖音")
+			if !ok || !tt.HasText("请在下方完成登录或身份验证") {
+				t.Fatalf("verification panel not shown: %q", tt.Texts())
+			}
+			if web := panel.H - header; web < tc.minWebView {
+				t.Fatalf("page area %.0f tall in a %dx%d window, want at least %.0f (panel %+v)", web, tc.w, tc.h, tc.minWebView, panel)
+			}
+			if panel.X < 0 || panel.Y < 0 || panel.X+panel.W > float32(tc.w) || panel.Y+panel.H > float32(tc.h) {
+				t.Fatalf("panel %+v outside the %dx%d window", panel, tc.w, tc.h)
+			}
+		})
 	}
 }
 

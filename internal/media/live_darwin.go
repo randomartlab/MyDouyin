@@ -1,3 +1,5 @@
+//go:build darwin && !ios
+
 package media
 
 import (
@@ -6,13 +8,13 @@ import (
 	"fmt"
 	"image"
 	"io"
+	"log"
 	"math"
 	"net/url"
 	"path"
 	"strings"
 	"structs"
 	"sync"
-	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -75,6 +77,35 @@ const (
 // AVPlayerTimeControlStatusWaitingToPlayAtSpecifiedRate
 const waitingToPlay = 1
 
+// vodStuckKick is how long an on-demand video asked to play may stand still
+// before it is paused and played again, which recovers an AVPlayer that
+// keeps its rate but stopped moving (#856).
+const vodStuckKick = 3 * time.Second
+
+// stuckClock tells when a playhead that should move has stood still for
+// vodStuckKick.
+type stuckClock struct {
+	pos   time.Duration
+	since time.Time
+}
+
+// due notes the playhead at pos and reports whether it has stood there for
+// vodStuckKick, starting the count again when it has.
+func (s *stuckClock) due(pos time.Duration, now time.Time) bool {
+	if s.since.IsZero() || pos != s.pos {
+		s.pos, s.since = pos, now
+		return false
+	}
+	if now.Sub(s.since) < vodStuckKick {
+		return false
+	}
+	s.since = now
+	return true
+}
+
+// reset forgets the playhead: it is not asked to move.
+func (s *stuckClock) reset() { s.since = time.Time{} }
+
 // maxRateUnready is the fastest rate played before AVPlayer can show it.
 // Past 2× AVPlayer must wait until the item is ready and a video layer or
 // pixel output is attached. Handed 2.5× or 3× before then, as the next
@@ -96,12 +127,15 @@ type Live struct {
 	last      float64 // the host time of the last picture handed out
 	vod       bool
 	tuned     bool // the buffer suits the length and size, known once the item is ready
+	waits     bool // AVPlayer waits to minimize stalling: a long or large video
+	stuck     stuckClock
 	paused    bool
 	speed     float32
 	capped    bool // playing at maxRateUnready until the item is ready and shown
 	layered   bool // an AVPlayerLayer shows the video
 	audioOnly bool
-	seekDone  *atomic.Bool
+	seekDone  *time.Duration // latest target while an AVPlayer seek is outstanding
+	quickSeek bool
 	frame     *image.RGBA
 
 	// Loudness levelling (loudness_darwin.go): the tap on a progressive
@@ -113,8 +147,13 @@ type Live struct {
 	hls         bool      // AVPlayer runs no tap on it
 	tap         *tapState // nil until the item is ready
 	tapDone     bool      // tap attached, or never will be
+	tapSkip     bool      // levelling goes by the volume, not a tap; a boost still takes one
 	tapApplied  bool      // the volume last set counted the tap as levelling
 	lastObs     time.Time // when the leveler last observed a segment; zero before the first
+	// measure reads a split MP4's loudness the service did not give, once
+	// levelling wants it; stopMeasure ends that read.
+	measure     func(context.Context) (LoudnessMeta, error)
+	stopMeasure context.CancelFunc
 }
 
 var (
@@ -199,7 +238,7 @@ func urlNeedsDarwinProxy(rawURL string, vod bool) bool {
 }
 
 func streamNeedsDarwinProxy(rawURL string, opts StreamOptions, vod bool) bool {
-	return len(opts.DecryptKey) != 0 || opts.Client != nil || opts.DASH != nil || opts.SABR != nil || opts.FilterAds || urlNeedsDarwinProxy(rawURL, vod)
+	return len(opts.DecryptKey) != 0 || opts.Client != nil || opts.DASH != nil || opts.SABR != nil || opts.FilterAds || opts.LiveDelay > 0 || urlNeedsDarwinProxy(rawURL, vod)
 }
 
 func openStreamOptions(ctx context.Context, url string, opts StreamOptions, vod, pixels bool) (*Live, error) {
@@ -210,7 +249,7 @@ func openStreamOptions(ctx context.Context, url string, opts StreamOptions, vod,
 	if !streamNeedsDarwinProxy(url, opts, vod) { // AVFoundation fetches it itself
 		l, err := openStream(url, opts.Headers, vod, pixels)
 		if err == nil {
-			l.setLoudness(opts, ext == ".m3u8")
+			l.setLoudness(opts, ext == ".m3u8", url, opts.Headers)
 		}
 		return l, err
 	}
@@ -237,7 +276,7 @@ func openStreamOptions(ctx context.Context, url string, opts StreamOptions, vod,
 	l.release = release
 	l.route = route
 	// A DASH composition keeps the levelling it had as HLS: no tap.
-	l.setLoudness(opts, urlExt(proxyURL, "") == ".m3u8")
+	l.setLoudness(opts, urlExt(proxyURL, "") == ".m3u8", proxyURL, nil)
 	probe.attach(l)
 	return l, nil
 }
@@ -245,13 +284,24 @@ func openStreamOptions(ctx context.Context, url string, opts StreamOptions, vod,
 // BytesProgress returns total upstream bytes received on this stream's
 // loopback proxy route and the timestamp of the last received chunk (#408).
 func (l *Live) BytesProgress() (int64, time.Time) {
+	return l.loopbackRoute().progress()
+}
+
+func (l *Live) loopbackRoute() *proxyRoute {
 	if l == nil {
-		return 0, time.Time{}
+		return nil
 	}
 	l.mu.Lock()
-	r := l.route
-	l.mu.Unlock()
-	return r.progress()
+	defer l.mu.Unlock()
+	return l.route
+}
+
+func (l *Live) LoopbackMediaUnreached() bool {
+	return l.loopbackRoute().mediaUnreached()
+}
+
+func (l *Live) LoopbackStallDiagnostic(reason string) (diagLine, userHint string) {
+	return l.loopbackRoute().stallDiagnostic(reason)
 }
 
 // openDASH plays the DASH stream the proxy serves at proxyURL from its two
@@ -409,6 +459,9 @@ func (l *Live) Position() time.Duration {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if !l.closed {
+		if l.seekDone != nil {
+			return *l.seekDone
+		}
 		if t := objc.Send[cmTime](l.player, sel("currentTime")); t.valid() {
 			return t.dur()
 		}
@@ -435,7 +488,7 @@ func (l *Live) Duration() time.Duration {
 func (l *Live) Seeking() bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return !l.closed && l.seekDone != nil && !l.seekDone.Load()
+	return !l.closed && l.seekDone != nil
 }
 
 func (l *Live) Seek(at time.Duration) {
@@ -443,16 +496,54 @@ func (l *Live) Seek(at time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if !l.closed && l.vod {
-		t := cmTime{Value: int64(at), Timescale: int32(time.Second), Flags: 1}
-		zero := cmTime{Timescale: 1, Flags: 1}
-		done := &atomic.Bool{}
-		l.seekDone = done
-		completed := objc.NewBlock(func(_ objc.Block, _ bool) { done.Store(true) })
-		defer completed.Release()
-		l.player.Send(sel("seekToTime:toleranceBefore:toleranceAfter:completionHandler:"), t, zero, zero, completed)
-		l.last = 0
+		at = max(0, at)
+		if l.seekDone != nil {
+			*l.seekDone = at
+			return
+		}
+		l.seekDone = &at
+		l.seekLocked(at)
 	}
 }
+
+// AVPlayer cancels unfinished seeks when given another. Finish one decode
+// and chase only the newest target, even if no Frame poll is due.
+func (l *Live) seekLocked(at time.Duration) {
+	l.last = 0
+	l.stuck.reset()
+	t := cmTime{Value: int64(at), Timescale: int32(time.Second), Flags: 1}
+	zero := cmTime{Timescale: 1, Flags: 1}
+	// Allow a nearby keyframe ahead, never a landing behind the bar.
+	// Paused positioning, resume before readiness and rewinds stay exact.
+	after := zero
+	if l.quickSeek && at > 0 && !l.paused && l.tuned {
+		after = cmTime{Value: 1, Timescale: 4, Flags: 1}
+	}
+	completed := objc.NewBlock(func(_ objc.Block, finished bool) {
+		// AVFoundation can call back while Seek or Close still holds mu.
+		go l.finishSeek(at, finished)
+	})
+	defer completed.Release()
+	l.player.Send(sel("seekToTime:toleranceBefore:toleranceAfter:completionHandler:"), t, zero, after, completed)
+}
+
+func (l *Live) finishSeek(at time.Duration, finished bool) {
+	defer autorelease()()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed {
+		return
+	}
+	if at != *l.seekDone {
+		l.seekLocked(*l.seekDone)
+		return
+	}
+	l.seekDone = nil
+	if finished && !l.paused {
+		l.setRateLocked()
+	}
+}
+
 func (l *Live) SetMuted(m bool) {
 	defer autorelease()()
 	l.mu.Lock()
@@ -462,7 +553,10 @@ func (l *Live) SetMuted(m bool) {
 	}
 }
 
-// SetVolume sets the stream's sound, from 0 to 1.
+// SetVolume sets the stream's sound, from 0 to MaxVolumeBoost. AVPlayer's
+// volume does up to 1; a proxied live stream's sound takes the rest on its
+// way to the segments (live_boost_darwin.go), as soon as they reach the
+// player, and a progressive stream's in a tap (#922). HLS stops at 1.
 func (l *Live) SetVolume(v float64) {
 	if math.IsNaN(v) {
 		return
@@ -470,7 +564,7 @@ func (l *Live) SetVolume(v float64) {
 	defer autorelease()()
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.userVol = clamp(v, 0, 1)
+	l.userVol = clamp(v, 0, MaxVolumeBoost)
 	if !l.closed {
 		l.applyVolumeLocked()
 	}
@@ -486,6 +580,9 @@ func (l *Live) SetLoudnessNorm(enabled bool) {
 		l.tap.enabled.Store(enabled)
 	}
 	if !l.closed {
+		if enabled {
+			l.measureLocked()
+		}
 		l.levelLocked()
 		l.applyVolumeLocked()
 	}
@@ -507,40 +604,99 @@ func (l *Live) SetLoudnessMeta(meta LoudnessMeta) {
 	}
 }
 
-// setLoudness takes opts' levelling for a Live just opened.
-func (l *Live) setLoudness(opts StreamOptions, hls bool) {
+// setLoudness takes opts' levelling for a Live just opened from url with
+// headers.
+func (l *Live) setLoudness(opts StreamOptions, hls bool, url string, headers map[string]string) {
 	defer autorelease()()
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.hls = hls
+	// An AVAudioMix tap stalls the picture at each change of rate, as when
+	// → is held and let go: a split MP4 levels on AVPlayer's volume by its
+	// loudness, the service's or, without one, its first seconds'.
+	l.quickSeek = opts.SplitMP4Audio && !hls
+	l.tapSkip = l.quickSeek
+	if l.quickSeek && !opts.Loudness.Valid {
+		l.measure = func(ctx context.Context) (LoudnessMeta, error) {
+			return measureMP4Loudness(ctx, localProxy.client, url, headers)
+		}
+	}
 	l.normEnabled = opts.LoudnessNorm
 	l.meta = opts.Loudness
 	l.leveler.Reset(opts.Loudness)
 	if l.normEnabled {
+		l.measureLocked()
 		l.levelLocked()
 		l.applyVolumeLocked()
 	}
+}
+
+// measureLocked starts reading the loudness the stream lacks, once.
+func (l *Live) measureLocked() {
+	measure := l.measure
+	if measure == nil || l.closed {
+		return
+	}
+	l.measure = nil
+	ctx, cancel := context.WithCancel(context.Background())
+	l.stopMeasure = cancel
+	go func() {
+		defer cancel()
+		meta, err := measure(ctx)
+		if err != nil {
+			if ctx.Err() == nil {
+				VideoDiagf("loudness of the split MP4 unknown: %v", err)
+			}
+			return
+		}
+		l.adoptMeasuredLoudness(meta)
+	}()
+}
+
+// adoptMeasuredLoudness levels by meta, read from the stream itself, unless
+// a loudness came meanwhile.
+func (l *Live) adoptMeasuredLoudness(meta LoudnessMeta) {
+	defer autorelease()()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed || l.meta.Valid {
+		return
+	}
+	l.meta = meta
+	l.leveler.Reset(meta)
+	l.applyVolumeLocked()
 }
 
 // applyVolumeLocked hands AVPlayer the user's volume, levelled by the
 // leveler unless the tap levels the audio itself.
 func (l *Live) applyVolumeLocked() {
 	l.tapApplied = l.tap != nil && l.tap.active.Load()
-	l.player.Send(sel("setVolume:"), float32(l.leveler.EffectiveVolume(l.userVol, l.normEnabled && !l.tapApplied)))
+	l.player.Send(sel("setVolume:"), float32(l.leveler.EffectiveVolume(min(l.userVol, 1), l.normEnabled && !l.tapApplied)))
+	if l.tap != nil {
+		l.tap.boost.Set(l.userVol)
+	}
+	if l.route != nil && l.route.flv != nil && l.route.flv.live {
+		l.route.flv.setBoost(max(l.userVol, 1))
+	}
 }
 
 // levelLocked attaches the tap once the item is ready, and gives the user's
 // volume back to the player once the tap has audio.
 func (l *Live) levelLocked() {
-	if !l.normEnabled {
-		return
-	}
-	if !l.tapDone && !l.hls {
+	if l.wantTapLocked() {
 		l.tap, l.tapDone = attachLoudnessTap(l.item, l.meta, l.normEnabled)
+		if l.tap != nil {
+			l.tap.boost.Set(l.userVol)
+		}
 	}
 	if l.tap != nil && l.tap.active.Load() != l.tapApplied {
 		l.applyVolumeLocked()
 	}
+}
+
+// wantTapLocked reports a tap to attach: to level, or to boost over 1.
+func (l *Live) wantTapLocked() bool {
+	return !l.tapDone && !l.hls && (l.normEnabled && !l.tapSkip || l.userVol > 1)
 }
 
 // observeSegmentAudio levels an HLS stream by the loudness of a segment the
@@ -612,12 +768,6 @@ func (l *Live) poll(deadline *time.Time) (ui.VideoFrame, error, bool) {
 	if status == 2 { // failed
 		return ui.VideoFrame{}, itemError(l.item), true
 	}
-	if l.seekDone != nil && l.seekDone.Load() {
-		l.seekDone = nil
-		if !l.paused {
-			l.setRateLocked()
-		}
-	}
 	if l.capped && status == 1 && (l.audioOnly || l.out != 0 || l.layered) && !l.paused && l.seekDone == nil {
 		l.setRateLocked()
 	}
@@ -636,6 +786,9 @@ func (l *Live) poll(deadline *time.Time) (ui.VideoFrame, error, bool) {
 			objc.Send[int](l.player, sel("timeControlStatus")) != waitingToPlay {
 			l.setRateLocked()
 		}
+		l.kickStuckLocked(status, at)
+	} else {
+		l.stuck.reset()
 	}
 	if l.paused {
 		*deadline = time.Now().Add(20 * time.Second)
@@ -677,7 +830,35 @@ func (l *Live) tuneBufferLocked(end cmTime) {
 	if long || size.W*size.H >= largeVODPixels {
 		l.item.Send(sel("setPreferredForwardBufferDuration:"), float64(longForwardBuffer))
 		l.player.Send(sel("setAutomaticallyWaitsToMinimizeStalling:"), true)
+		l.waits = true
 	}
+}
+
+// kickStuckLocked pauses and plays again a ready video that keeps a rate but
+// has stood still for vodStuckKick: on macOS 15 the picture froze, then the
+// sound, until the user did just that (#856). A long video waiting on an
+// empty buffer is left to wait for it.
+func (l *Live) kickStuckLocked(status int, at cmTime) {
+	if status != 1 || !at.valid() || objc.Send[float32](l.player, sel("rate")) == 0 {
+		l.stuck.reset()
+		return
+	}
+	if !l.stuck.due(at.dur(), time.Now()) {
+		return
+	}
+	empty := objc.Send[bool](l.item, sel("isPlaybackBufferEmpty"))
+	if l.waits && empty {
+		return
+	}
+	reason := ""
+	if r := l.player.Send(sel("reasonForWaitingToPlay")); r != 0 {
+		reason = objc.Send[string](r, sel("UTF8String"))
+	}
+	log.Printf("media: playback stood at %v for %v, pausing and playing again: timeControlStatus=%d reason=%q bufferEmpty=%v likelyToKeepUp=%v",
+		at.dur().Round(time.Millisecond), vodStuckKick, objc.Send[int](l.player, sel("timeControlStatus")), reason,
+		empty, objc.Send[bool](l.item, sel("isPlaybackLikelyToKeepUp")))
+	l.player.Send(sel("pause"))
+	l.setRateLocked()
 }
 
 // WaitReady waits until the item can play and returns its picture size, for
@@ -718,10 +899,12 @@ func (l *Live) markAudioOnly() {
 
 // Player returns nil on macOS, where Live presents through AVPlayerLayer or
 // AVPlayerItemVideoOutput rather than mygo/ui/video.
-func (l *Live) Player() *ui.VideoPlayer { return nil }
+func (l *Live) Player() *ui.VideoPlayer     { return nil }
+func (l *Live) SourcePlayer() *SourcePlayer { return nil }
+func (l *Live) UsedSourceReader() bool      { return false }
 func (l *Live) Sync() {
 	l.mu.Lock()
-	need := !l.closed && l.normEnabled && ((!l.tapDone && !l.hls) || (l.tap != nil && l.tap.active.Load() != l.tapApplied))
+	need := !l.closed && (l.wantTapLocked() || l.tap != nil && l.tap.active.Load() != l.tapApplied)
 	l.mu.Unlock()
 	if !need {
 		return
@@ -862,6 +1045,9 @@ func (l *Live) Close() error {
 	}
 	l.closed = true
 	noteLiveClose()
+	if l.stopMeasure != nil {
+		l.stopMeasure()
+	}
 	rel := l.release
 	l.release = nil
 	l.player.Send(sel("pause"))

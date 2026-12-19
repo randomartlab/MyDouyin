@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="pick_tabs_manage">Manage Picks categories</string>
+    <string name="pick_tabs_expand">Expand</string>
+    <string name="pick_tabs_collapse">Collapse</string>
+    <string name="pick_tabs_reset">Restore defaults</string>
+    <string name="pick_tabs_last">Keep at least one Picks category visible</string>
+</resources>

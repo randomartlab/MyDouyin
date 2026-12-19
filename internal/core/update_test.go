@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -259,5 +260,280 @@ func TestUpdateCheckFallsBackToGitHubWhenPrimaryR2Stalls(t *testing.T) {
 	var u TVUpdate
 	if err := json.NewDecoder(resp.Body).Decode(&u); err != nil || !u.Newer || u.Latest != "0.3.1" || u.Asset != "mydouyin-tv-0.3.1-armeabi-v7a.apk" {
 		t.Fatalf("decoded update = %+v, err=%v", u, err)
+	}
+}
+
+func TestUpdateUsesMobileLatestManifestIndependentlyOfDesktop(t *testing.T) {
+	apkName := "mydouyin-tv-0.4.0-arm64-v8a.apk"
+	apkBytes := []byte(strings.Repeat(apkName, 2048))
+	apkSum := sha256.Sum256(apkBytes)
+	apkHexUpper := strings.ToUpper(hex.EncodeToString(apkSum[:]))
+	ipaName := "mydouyin-ios-0.4.0-unsigned.ipa"
+	manifestJSON := fmt.Sprintf(`{
+		"version": "0.4.0",
+		"notes": "  - 移动端独立发版 0.4.0\n",
+		"assets": {
+			%q: { "sha256": %q },
+			%q: { "sha256": %q }
+		}
+	}`, apkName, apkHexUpper, ipaName, strings.Repeat("b", 64))
+
+	for _, tc := range []struct {
+		name           string
+		desktopHandler func(http.ResponseWriter, *http.Request)
+	}{
+		{
+			name: "desktop manifest 404",
+			desktopHandler: func(w http.ResponseWriter, r *http.Request) {
+				http.NotFound(w, r)
+			},
+		},
+		{
+			name: "desktop at different version 0.3.19",
+			desktopHandler: func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprint(w, `{"version":"0.3.19","notes":"- Desktop only notes\n"}`)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var seen []string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				name := strings.TrimPrefix(r.URL.Path, "/")
+				mu.Lock()
+				seen = append(seen, name)
+				mu.Unlock()
+				switch name {
+				case "mobile-latest.json":
+					w.Header().Set("Content-Type", "application/json")
+					fmt.Fprint(w, manifestJSON)
+				case "update-linux-amd64.json":
+					tc.desktopHandler(w, r)
+				case apkName:
+					w.Write(apkBytes)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			t.Cleanup(srv.Close)
+			oldBase := releaseBase
+			releaseBase = srv.URL + "/"
+			t.Cleanup(func() { releaseBase = oldBase })
+
+			c := startCore(t, Config{AppVersion: "0.3.19-tv"})
+			var u TVUpdate
+			if st := call(t, c, "GET", "/api/v1/update?abis=arm64-v8a,armeabi-v7a", nil, &u); st != 200 {
+				t.Fatalf("check = %d", st)
+			}
+			if !u.Newer || u.Current != "0.3.19" || u.Latest != "0.4.0" || u.Asset != apkName || u.Notes != "- 移动端独立发版 0.4.0" {
+				t.Fatalf("update = %+v", u)
+			}
+
+			mu.Lock()
+			for _, name := range seen {
+				if name == "SHA256SUMS" || name == "update-linux-amd64.json" {
+					t.Errorf("unexpected legacy desktop fetch %q when mobile-latest.json succeeded", name)
+				}
+			}
+			mu.Unlock()
+
+			call(t, c, "POST", "/api/v1/update/download", map[string]string{"asset": u.Asset}, nil)
+			d := waitDownload(t, c, dlReady)
+			data, err := os.ReadFile(d.Path)
+			if err != nil || string(data) != string(apkBytes) || d.Done != int64(len(apkBytes)) || d.Total != d.Done {
+				t.Fatalf("ready = %+v, len=%d err=%v", d, len(data), err)
+			}
+			if st := call(t, c, "POST", "/api/v1/update/download", map[string]string{"asset": ipaName}, nil); st != 400 {
+				t.Errorf("non-TV iOS asset download = %d, want 400", st)
+			}
+		})
+	}
+}
+
+func TestUpdateFallsBackToSHA256SUMSWhenMobileLatestUnavailable(t *testing.T) {
+	apkName := "mydouyin-tv-0.3.20-arm64-v8a.apk"
+	apkBytes := []byte(strings.Repeat(apkName, 1024))
+	apkSum := sha256.Sum256(apkBytes)
+	sumsBody := fmt.Sprintf("%s  %s\n", hex.EncodeToString(apkSum[:]), apkName)
+
+	for _, tc := range []struct {
+		name          string
+		mobileHandler func(http.ResponseWriter, *http.Request)
+	}{
+		{
+			name: "mobile-latest.json returns 404",
+			mobileHandler: func(w http.ResponseWriter, r *http.Request) {
+				http.NotFound(w, r)
+			},
+		},
+		{
+			name: "mobile-latest.json returns invalid JSON",
+			mobileHandler: func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprint(w, "{invalid-json")
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var seen []string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				name := strings.TrimPrefix(r.URL.Path, "/")
+				mu.Lock()
+				seen = append(seen, name)
+				mu.Unlock()
+				switch name {
+				case "mobile-latest.json":
+					tc.mobileHandler(w, r)
+				case "SHA256SUMS":
+					fmt.Fprint(w, sumsBody)
+				case "update-linux-amd64.json":
+					fmt.Fprint(w, `{"version":"0.3.20","notes":"- 过渡期兼容更新\n"}`)
+				case apkName:
+					w.Write(apkBytes)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			t.Cleanup(srv.Close)
+			oldBase := releaseBase
+			releaseBase = srv.URL + "/"
+			t.Cleanup(func() { releaseBase = oldBase })
+
+			c := startCore(t, Config{AppVersion: "0.3.19-tv"})
+			var u TVUpdate
+			if st := call(t, c, "GET", "/api/v1/update?abis=arm64-v8a", nil, &u); st != 200 {
+				t.Fatalf("check = %d", st)
+			}
+			if !u.Newer || u.Latest != "0.3.20" || u.Asset != apkName || u.Notes != "- 过渡期兼容更新" {
+				t.Fatalf("fallback update = %+v", u)
+			}
+
+			mu.Lock()
+			gotOrder := append([]string(nil), seen...)
+			mu.Unlock()
+			if len(gotOrder) < 3 || gotOrder[0] != "mobile-latest.json" || gotOrder[1] != "SHA256SUMS" || gotOrder[2] != "update-linux-amd64.json" {
+				t.Fatalf("fetch order = %v, want mobile-latest.json -> SHA256SUMS -> update-linux-amd64.json", gotOrder)
+			}
+
+			call(t, c, "POST", "/api/v1/update/download", map[string]string{"asset": u.Asset}, nil)
+			d := waitDownload(t, c, dlReady)
+			data, err := os.ReadFile(d.Path)
+			if err != nil || string(data) != string(apkBytes) {
+				t.Fatalf("fallback download = %+v, len=%d err=%v", d, len(data), err)
+			}
+		})
+	}
+}
+
+func TestUpdateMobileMirrorFallbackUsesMobileLatestReleaseTag(t *testing.T) {
+	apkName := "mydouyin-tv-0.4.0-arm64-v8a.apk"
+	apkBytes := []byte(strings.Repeat(apkName, 1024))
+	apkSum := sha256.Sum256(apkBytes)
+	manifestJSON := fmt.Sprintf(`{
+		"version": "0.4.0",
+		"notes": "- 镜像回退更新\n",
+		"assets": {
+			%q: { "sha256": %q }
+		}
+	}`, apkName, hex.EncodeToString(apkSum[:]))
+
+	var mu sync.Mutex
+	var githubPaths []string
+	oldClient := updateClient
+	updateClient = &http.Client{
+		Transport: netproxy.WithReleaseMirror(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Host == "dl.imclawd.tech" {
+				<-req.Context().Done()
+				return nil, req.Context().Err()
+			}
+			mu.Lock()
+			githubPaths = append(githubPaths, req.URL.Path)
+			mu.Unlock()
+			switch req.URL.Path {
+			case "/margbug01/MyDouyin/releases/download/mobile-latest/mobile-latest.json":
+				return &http.Response{
+					StatusCode:    200,
+					Header:        http.Header{"Content-Type": {"application/json"}},
+					Body:          io.NopCloser(strings.NewReader(manifestJSON)),
+					ContentLength: int64(len(manifestJSON)),
+					Request:       req,
+				}, nil
+			case "/margbug01/MyDouyin/releases/download/mobile-latest/" + apkName:
+				return &http.Response{
+					StatusCode:    200,
+					Body:          io.NopCloser(strings.NewReader(string(apkBytes))),
+					ContentLength: int64(len(apkBytes)),
+					Request:       req,
+				}, nil
+			default:
+				return &http.Response{StatusCode: 404, Body: io.NopCloser(strings.NewReader("")), Request: req}, nil
+			}
+		})),
+	}
+	t.Cleanup(func() { updateClient = oldClient })
+
+	c := startCore(t, Config{AppVersion: "0.3.19-tv"})
+	ctx, cancel := context.WithTimeout(context.Background(), 7*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, c.Info().APIBaseURL+"/api/v1/update?abis=arm64-v8a,armeabi-v7a", nil)
+	req.Header.Set("Authorization", "Bearer "+c.Info().Token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("checkUpdate request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("checkUpdate with stalled R2 primary = %d: %s", resp.StatusCode, b)
+	}
+	var u TVUpdate
+	if err := json.NewDecoder(resp.Body).Decode(&u); err != nil || !u.Newer || u.Latest != "0.4.0" || u.Asset != apkName || u.Notes != "- 镜像回退更新" {
+		t.Fatalf("decoded update = %+v, err=%v", u, err)
+	}
+
+	call(t, c, "POST", "/api/v1/update/download", map[string]string{"asset": u.Asset}, nil)
+	d := waitDownload(t, c, dlReady)
+	data, err := os.ReadFile(d.Path)
+	if err != nil || string(data) != string(apkBytes) {
+		t.Fatalf("mirror APK download = %+v, len=%d err=%v", d, len(data), err)
+	}
+
+	mu.Lock()
+	paths := append([]string(nil), githubPaths...)
+	mu.Unlock()
+	wantManifest := "/margbug01/MyDouyin/releases/download/mobile-latest/mobile-latest.json"
+	wantAPK := "/margbug01/MyDouyin/releases/download/mobile-latest/" + apkName
+	if len(paths) != 2 || paths[0] != wantManifest || paths[1] != wantAPK {
+		t.Fatalf("github mirror paths = %v, want [%s %s]", paths, wantManifest, wantAPK)
+	}
+}
+
+func TestUpdateFallsBackToSumsWhenMobileManifestHasOnlyIOS(t *testing.T) {
+	apkName := "mydouyin-tv-0.4.0-arm64-v8a.apk"
+	apkHash := strings.Repeat("b", 64)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch strings.TrimPrefix(r.URL.Path, "/") {
+		case "mobile-latest.json":
+			fmt.Fprintf(w, `{"version":"0.4.1","notes":"- iOS only","assets":{"mydouyin-ios-0.4.1-unsigned.ipa":{"sha256":%q}}}`, strings.Repeat("c", 64))
+		case "SHA256SUMS":
+			fmt.Fprintf(w, "%s  %s\n", apkHash, apkName)
+		case "update-linux-amd64.json":
+			http.NotFound(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	old := releaseBase
+	releaseBase = srv.URL + "/"
+	t.Cleanup(func() { releaseBase = old })
+
+	c := startCore(t, Config{AppVersion: "0.3.19-tv"})
+	var u TVUpdate
+	if st := call(t, c, "GET", "/api/v1/update?abis=arm64-v8a", nil, &u); st != 200 {
+		t.Fatalf("check = %d", st)
+	}
+	if !u.Newer || u.Latest != "0.4.0" || u.Asset != apkName {
+		t.Fatalf("update = %+v, want fallback to %s", u, apkName)
 	}
 }

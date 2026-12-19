@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -555,5 +556,632 @@ func TestFanqieTVScoresAcrossFeedSearchDetailAndShelf(t *testing.T) {
 	}
 	if len(shelf.Items) != 1 || shelf.Items[0].Score != "9.7" {
 		t.Fatalf("shelf card = %+v, want score 9.7", shelf.Items)
+	}
+}
+
+func TestFanqieOfficialAudioTonesAndPlay(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	const (
+		bookMulti    = "7200000000000000201"
+		bookFallback = "7200000000000000202"
+		bookNoAudio  = "7200000000000000299"
+		ch1          = "7200000000000000211"
+		ch2          = "7200000000000000212"
+		chUnrendered = "7200000000000000213"
+		expireUnix   = int64(1799000000)
+	)
+	audioBytes80 := []byte("FAKE-FANQIE-OFFICIAL-AUDIO-TONE-80-PAYLOAD")
+	audioBytes74 := []byte("FAKE-FANQIE-OFFICIAL-AUDIO-TONE-74-FALLBACK")
+
+	var (
+		mu                sync.Mutex
+		seenFallbackTones []string
+	)
+
+	mux := http.NewServeMux()
+	srv := httptest.NewUnstartedServer(mux)
+	baseURL := "http://" + srv.Listener.Addr().String()
+
+	mux.HandleFunc("/service/2/device_register/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"device_id_str":"7100000000000011","install_id_str":"7100000000000012"}`)
+	})
+	mux.HandleFunc("/reading/bookapi/audio/toneinfo/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Query().Get("book_id") {
+		case bookMulti:
+			_, _ = io.WriteString(w, `{
+				"code": 0,
+				"message": "SUCCESS",
+				"data": {
+					"relate_novel_bookid": "`+bookMulti+`",
+					"tts_tones": [
+						{"id": 80, "title": "升级版", "is_multi_tone": true, "parent_tone_id": 51, "description": "自然流畅", "badge": "多角色", "tone_gender": 0},
+						{"id": 51, "title": "经典版", "is_multi_tone": true, "parent_tone_id": 51, "description": "很多人听", "badge": "多角色", "tone_gender": 0},
+						{"id": 74, "title": "成熟大叔音升级版", "parent_tone_id": 4, "tone_gender": 1}
+					],
+					"book_infos": [
+						{"book_id": "`+bookMulti+`", "first_chapter_item_id": "`+ch1+`", "tts_status": "1"}
+					]
+				}
+			}`)
+		case bookFallback:
+			_, _ = io.WriteString(w, `{
+				"code": 0,
+				"message": "SUCCESS",
+				"data": {
+					"relate_novel_bookid": "`+bookFallback+`",
+					"tts_tones": [
+						{"id": 74, "title": "成熟大叔音升级版", "parent_tone_id": 4, "tone_gender": 1}
+					],
+					"book_infos": [
+						{"book_id": "`+bookFallback+`", "first_chapter_item_id": "`+ch2+`", "tts_status": "1"}
+					]
+				}
+			}`)
+		default:
+			_, _ = io.WriteString(w, `{"code": 101049, "message": "NO_AUDIO_PRODUCT"}`)
+		}
+	})
+	mux.HandleFunc("/reading/reader/audio/playinfo/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		q := r.URL.Query()
+		bookID := q.Get("book_id")
+		itemID := q.Get("item_ids")
+		tone := q.Get("tone_id")
+
+		if bookID == bookFallback {
+			mu.Lock()
+			seenFallbackTones = append(seenFallbackTones, tone)
+			mu.Unlock()
+			if tone == "80" || itemID == chUnrendered {
+				_, _ = io.WriteString(w, `{"code": 101019, "message": "NO_THIS_TONE"}`)
+				return
+			}
+			vm, _ := json.Marshal(map[string]any{
+				"video_duration": 8.25,
+				"url_expire":     expireUnix,
+				"video_list": map[string]any{
+					"video_1": map[string]any{
+						"codec_type": "aac",
+						"bitrate":    64000,
+						"size":       len(audioBytes74),
+					},
+				},
+			})
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code":    0,
+				"message": "SUCCESS",
+				"data": []map[string]any{{
+					"main_url":    baseURL + "/audio/ch2-74.mp4",
+					"is_encrypt":  false,
+					"item_id":     itemID,
+					"video_model": string(vm),
+				}},
+			})
+			return
+		}
+
+		vm, _ := json.Marshal(map[string]any{
+			"video_duration": 12.5,
+			"url_expire":     expireUnix,
+			"volume": map[string]any{
+				"loudness": -14.5,
+				"peak":     0.91,
+			},
+			"video_list": map[string]any{
+				"video_1": map[string]any{
+					"codec_type": "opus",
+					"bitrate":    50396,
+					"size":       len(audioBytes80),
+				},
+			},
+		})
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"code":    0,
+			"message": "SUCCESS",
+			"data": []map[string]any{{
+				"main_url":    baseURL + "/audio/ch1-80.mp4",
+				"backup_url":  baseURL + "/audio/ch1-80-bak.mp4",
+				"is_encrypt":  false,
+				"item_id":     itemID,
+				"video_model": string(vm),
+			}},
+		})
+	})
+	mux.HandleFunc("/audio/ch1-80.mp4", func(w http.ResponseWriter, r *http.Request) {
+		http.ServeContent(w, r, "ch1-80.mp4", time.Time{}, bytes.NewReader(audioBytes80))
+	})
+	mux.HandleFunc("/audio/ch2-74.mp4", func(w http.ResponseWriter, r *http.Request) {
+		http.ServeContent(w, r, "ch2-74.mp4", time.Time{}, bytes.NewReader(audioBytes74))
+	})
+
+	srv.Start()
+	t.Cleanup(srv.Close)
+
+	old := newFQService
+	newFQService = func(cfg fq.Config) (*fq.Service, error) {
+		cfg.DisableOHG = true
+		cfg.QPS, cfg.Burst = 1000, 1000
+		cfg.WebBaseURL, cfg.SearchBaseURL, cfg.AppAPIOrigin, cfg.AppRegisterOrigin = srv.URL, srv.URL, srv.URL, srv.URL
+		cfg.HTTPClient = srv.Client()
+		return fq.NewService(cfg)
+	}
+	t.Cleanup(func() { newFQService = old })
+
+	c := startCore(t, Config{})
+
+	// 1. Tone catalog returns ordered multi-role and standard tones with defaultToneId=80.
+	var tonesResp FanqieAudioTones
+	if st := call(t, c, "GET", "/api/v1/fanqie/audio/tones?book="+bookMulti, nil, &tonesResp); st != http.StatusOK {
+		t.Fatalf("GET /api/v1/fanqie/audio/tones: HTTP %d", st)
+	}
+	if tonesResp.BookID != bookMulti || tonesResp.DefaultToneID != 80 || tonesResp.TTSStatus != "1" {
+		t.Fatalf("tones header = %+v", tonesResp)
+	}
+	if len(tonesResp.Tones) != 3 ||
+		tonesResp.Tones[0].ID != 80 || !tonesResp.Tones[0].MultiTone || tonesResp.Tones[0].DisplayName != "多角色 · 升级版" ||
+		tonesResp.Tones[1].ID != 51 || !tonesResp.Tones[1].MultiTone || tonesResp.Tones[1].DisplayName != "多角色 · 经典版" ||
+		tonesResp.Tones[2].ID != 74 || tonesResp.Tones[2].MultiTone || tonesResp.Tones[2].DisplayName != "成熟大叔音升级版" {
+		t.Fatalf("unexpected tones = %+v", tonesResp.Tones)
+	}
+
+	// 2. Audio play returns loopback stream URL, metadata, and serves audio bytes cleanly.
+	var play1 FanqieAudioPlay
+	if st := call(t, c, "GET", "/api/v1/fanqie/audio/play?book="+bookMulti+"&item="+ch1+"&tone=80", nil, &play1); st != http.StatusOK {
+		t.Fatalf("GET /api/v1/fanqie/audio/play tone=80: HTTP %d", st)
+	}
+	if play1.SessionID == "" || play1.BookID != bookMulti || play1.ItemID != ch1 ||
+		play1.ToneID != 80 || play1.ToneTitle != "多角色 · 升级版" ||
+		play1.DurationMS != 12500 || play1.Codec != "opus" || play1.Bitrate != 50396 ||
+		play1.Size != int64(len(audioBytes80)) ||
+		play1.ExpiresAt == nil || !play1.ExpiresAt.Equal(time.Unix(expireUnix, 0).UTC()) {
+		t.Fatalf("unexpected play1 = %+v", play1)
+	}
+	if !strings.HasPrefix(play1.StreamURL, "http://127.0.0.1:") {
+		t.Fatalf("play1.StreamURL = %q, want loopback proxy URL", play1.StreamURL)
+	}
+	if got := httpGet(t, play1.StreamURL); got != string(audioBytes80) {
+		t.Fatalf("play1 stream bytes = %q, want %q", got, string(audioBytes80))
+	}
+
+	// 3. DELETE /api/v1/play/{sessionId} releases the proxy route cleanly.
+	if st := call(t, c, "DELETE", "/api/v1/play/"+play1.SessionID, nil, nil); st != http.StatusOK {
+		t.Fatalf("DELETE /api/v1/play/%s: HTTP %d", play1.SessionID, st)
+	}
+	closedResp, err := http.Get(play1.StreamURL)
+	if err != nil {
+		t.Fatalf("GET closed streamUrl: %v", err)
+	}
+	_ = closedResp.Body.Close()
+	if closedResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("closed streamUrl status = %d, want 404", closedResp.StatusCode)
+	}
+
+	// 4. Tone 80 returning code=101019 NO_THIS_TONE automatically falls back to tone 74.
+	var play2 FanqieAudioPlay
+	if st := call(t, c, "GET", "/api/v1/fanqie/audio/play?book="+bookFallback+"&item="+ch2+"&tone=80", nil, &play2); st != http.StatusOK {
+		t.Fatalf("GET /api/v1/fanqie/audio/play fallback: HTTP %d", st)
+	}
+	if play2.SessionID == "" || play2.ToneID != 74 || play2.ToneTitle != "成熟大叔音升级版" ||
+		play2.DurationMS != 8250 || play2.Codec != "aac" || play2.Bitrate != 64000 {
+		t.Fatalf("unexpected fallback play2 = %+v", play2)
+	}
+	mu.Lock()
+	gotTones := append([]string(nil), seenFallbackTones...)
+	mu.Unlock()
+	if len(gotTones) != 2 || gotTones[0] != "80" || gotTones[1] != "74" {
+		t.Fatalf("fallback playinfo tones = %v, want [80 74]", gotTones)
+	}
+	if got := httpGet(t, play2.StreamURL); got != string(audioBytes74) {
+		t.Fatalf("play2 stream bytes = %q, want %q", got, string(audioBytes74))
+	}
+	if st := call(t, c, "DELETE", "/api/v1/play/"+play2.SessionID, nil, nil); st != http.StatusOK {
+		t.Fatalf("DELETE /api/v1/play/%s: HTTP %d", play2.SessionID, st)
+	}
+
+	// 5. A listed tone with no audio for the chapter answers no_chapter_audio, so the
+	// client streams it.
+	var noAudio struct {
+		Error Error `json:"error"`
+	}
+	if st := call(t, c, "GET", "/api/v1/fanqie/audio/play?book="+bookFallback+"&item="+chUnrendered+"&tone=74", nil, &noAudio); st != http.StatusNotFound || noAudio.Error.Code != "no_chapter_audio" {
+		t.Fatalf("unrendered chapter = HTTP %d %+v, want 404 no_chapter_audio", st, noAudio)
+	}
+
+	// 6. Input validation and not-found error mapping.
+	for _, tc := range []struct {
+		name string
+		path string
+		want int
+	}{
+		{"tones_missing_book", "/api/v1/fanqie/audio/tones", http.StatusBadRequest},
+		{"tones_invalid_book", "/api/v1/fanqie/audio/tones?book=bad-id!", http.StatusBadRequest},
+		{"tones_no_audio_product", "/api/v1/fanqie/audio/tones?book=" + bookNoAudio, http.StatusNotFound},
+		{"play_missing_book", "/api/v1/fanqie/audio/play?item=" + ch1, http.StatusBadRequest},
+		{"play_missing_item", "/api/v1/fanqie/audio/play?book=" + bookMulti, http.StatusBadRequest},
+		{"play_invalid_tone_str", "/api/v1/fanqie/audio/play?book=" + bookMulti + "&item=" + ch1 + "&tone=abc", http.StatusBadRequest},
+		{"play_negative_tone", "/api/v1/fanqie/audio/play?book=" + bookMulti + "&item=" + ch1 + "&tone=-1", http.StatusBadRequest},
+	} {
+		if st := call(t, c, "GET", tc.path, nil, nil); st != tc.want {
+			t.Errorf("%s (%s): HTTP %d, want %d", tc.name, tc.path, st, tc.want)
+		}
+	}
+}
+
+func TestFanqieOfficialAudioStream(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	const (
+		bookID       = "7200000000000000301"
+		itemStream   = "7200000000000000311"
+		itemOffAudio = "7200000000000000312"
+		itemGate     = "7200000000000000313"
+		expireUnix   = int64(1799000500)
+	)
+	seg1Bytes := []byte("FAKE-STREAMTTS-SEGMENT-1-BYTES")
+	seg2Bytes := []byte("FAKE-STREAMTTS-SEGMENT-2-BYTES")
+	offBytes := []byte("FAKE-STREAMTTS-OFF-AUDIO-BYTES")
+
+	type errEnvelope struct {
+		Error Error `json:"error"`
+	}
+
+	var (
+		streamCalls atomic.Int32
+		mu          sync.Mutex
+		seenTaskIDs []string
+	)
+
+	mux := http.NewServeMux()
+	srv := httptest.NewUnstartedServer(mux)
+	baseURL := "http://" + srv.Listener.Addr().String()
+
+	mux.HandleFunc("/service/2/device_register/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"device_id_str":"7100000000000021","install_id_str":"7100000000000022"}`)
+	})
+	mux.HandleFunc("/api/reader/user/info", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("x-tt-agw-login", "1")
+		_, _ = io.WriteString(w, `{"code":0,"message":"success","data":{"id":"889900","name":"番茄书友"}}`)
+	})
+	mux.HandleFunc("/reading/bookapi/bookshelf/info/v:version/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"code":0,"message":"SUCCESS","data":{"book_shelf_info":[]}}`)
+	})
+	mux.HandleFunc("/reading/bookapi/read_history/list/v:version/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"code":0,"message":"SUCCESS","data":{"has_more":false,"data_list":[]}}`)
+	})
+	mux.HandleFunc("/reading/media/streamtts/item/", func(w http.ResponseWriter, r *http.Request) {
+		streamCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if _, err := r.Cookie("sessionid"); err != nil {
+			// What Fanqie answers a signed-out reader for a chapter with prebuilt audio.
+			fmt.Fprint(w, `{"code": 102049, "message": "STREAM_TTS_ACCOUNT_GATE"}`)
+			return
+		}
+		var body struct {
+			BookID int64  `json:"book_id"`
+			ItemID int64  `json:"item_id"`
+			ToneID int64  `json:"tone_id"`
+			TaskID string `json:"task_id"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		switch fmt.Sprintf("%d", body.ItemID) {
+		case itemStream:
+			mu.Lock()
+			seenTaskIDs = append(seenTaskIDs, body.TaskID)
+			mu.Unlock()
+			if body.TaskID == "" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code":    0,
+					"message": "SUCCESS",
+					"data": map[string]any{
+						"stream_audio_info": map[string]any{
+							"task_id":                   "stream-task-1",
+							"domain":                    baseURL,
+							"is_end":                    false,
+							"status":                    1,
+							"req_gap_ms":                400,
+							"predict_audio_duration_ms": 5200,
+							"audio_datas": []map[string]any{{
+								"part_no":             1,
+								"sentence_index":      0,
+								"duration_ms":         2100,
+								"predict_duration_ms": 2150,
+								"uri":                 "/stream/seg1.mp3",
+								"reader_sentence_part": map[string]any{
+									"para_index":   0,
+									"start_offset": 0,
+									"end_offset":   8,
+									"text":         "第一句正文。",
+								},
+							}},
+						},
+						"user_select_point": map[string]any{
+							"tts_sentence_index": 3,
+						},
+						"not_support_audio_sync": true,
+					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code":    0,
+				"message": "SUCCESS",
+				"data": map[string]any{
+					"stream_audio_info": map[string]any{
+						"task_id":    body.TaskID,
+						"domain":     baseURL,
+						"is_end":     true,
+						"status":     2,
+						"req_gap_ms": 0,
+						"audio_datas": []map[string]any{
+							{
+								"part_no":        1,
+								"sentence_index": 0,
+								"duration_ms":    2100,
+								"uri":            "/stream/seg1.mp3",
+								"reader_sentence_part": map[string]any{
+									"para_index":   0,
+									"start_offset": 0,
+									"end_offset":   8,
+									"text":         "第一句正文。",
+								},
+							},
+							{
+								"part_no":        2,
+								"sentence_index": 1,
+								"duration_ms":    1850,
+								"uri":            "/stream/seg2.mp3",
+								"reader_sentence_part": map[string]any{
+									"para_index":   2,
+									"start_offset": 3,
+									"end_offset":   11,
+									"text":         "第二句正文。",
+								},
+							},
+						},
+					},
+				},
+			})
+		case itemOffAudio:
+			vm, _ := json.Marshal(map[string]any{
+				"video_duration": 15.5,
+				"url_expire":     expireUnix,
+				"volume": map[string]any{
+					"loudness": -14.0,
+					"peak":     0.88,
+				},
+				"video_list": map[string]any{
+					"video_1": map[string]any{
+						"codec_type": "opus",
+						"bitrate":    50396,
+						"size":       len(offBytes),
+					},
+				},
+			})
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code":    0,
+				"message": "SUCCESS",
+				"data": map[string]any{
+					"off_audio_info": map[string]any{
+						"main_url":    baseURL + "/stream/off-chapter.mp4",
+						"is_encrypt":  false,
+						"item_id":     itemOffAudio,
+						"video_model": string(vm),
+					},
+					"stream_audio_info": nil,
+				},
+			})
+		case itemGate:
+			w.Header().Set("X-Tt-Agw-Login", "0")
+			_, _ = io.WriteString(w, `{"code": 102049, "message": "<UNSET>"}`)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	mux.HandleFunc("/stream/seg1.mp3", func(w http.ResponseWriter, r *http.Request) {
+		http.ServeContent(w, r, "seg1.mp3", time.Time{}, bytes.NewReader(seg1Bytes))
+	})
+	mux.HandleFunc("/stream/seg2.mp3", func(w http.ResponseWriter, r *http.Request) {
+		http.ServeContent(w, r, "seg2.mp3", time.Time{}, bytes.NewReader(seg2Bytes))
+	})
+	mux.HandleFunc("/stream/off-chapter.mp4", func(w http.ResponseWriter, r *http.Request) {
+		http.ServeContent(w, r, "off-chapter.mp4", time.Time{}, bytes.NewReader(offBytes))
+	})
+
+	srv.Start()
+	t.Cleanup(srv.Close)
+
+	old := newFQService
+	newFQService = func(cfg fq.Config) (*fq.Service, error) {
+		cfg.DisableOHG = true
+		cfg.QPS, cfg.Burst = 1000, 1000
+		cfg.WebBaseURL, cfg.SearchBaseURL, cfg.AppAPIOrigin, cfg.AppRegisterOrigin = srv.URL, srv.URL, srv.URL, srv.URL
+		cfg.HTTPClient = srv.Client()
+		return fq.NewService(cfg)
+	}
+	t.Cleanup(func() { newFQService = old })
+
+	c := startCore(t, Config{})
+
+	// 1. Unsigned request goes upstream anonymously; the account gate returns HTTP 401 need_login.
+	var unauthErr errEnvelope
+	if st := call(t, c, "POST", "/api/v1/fanqie/audio/stream", FanqieAudioStreamRequest{
+		BookID: bookID,
+		ItemID: itemStream,
+		ToneID: 80,
+	}, &unauthErr); st != http.StatusUnauthorized || unauthErr.Error.Code != "need_login" || unauthErr.Error.Action != ActionLogin {
+		t.Fatalf("unsigned stream = HTTP %d %+v, want 401 need_login", st, unauthErr)
+	}
+	if streamCalls.Load() != 1 {
+		t.Fatalf("unsigned stream hit upstream %d times, want 1 anonymous request", streamCalls.Load())
+	}
+
+	// Sign in via cookie import.
+	if st := call(t, c, "POST", "/api/v1/auth/fanqie/import", []map[string]string{
+		{"name": "sessionid", "value": "stream-sess"},
+		{"name": "ttreq", "value": "1%3Astream-ttreq"},
+	}, nil); st != http.StatusOK {
+		t.Fatalf("import fanqie auth: HTTP %d", st)
+	}
+
+	// 2. Signed-in 2-page taskId polling reuses sessionId; both pages serve audio
+	// and DELETE /api/v1/play/{sessionId} releases both pages' proxy URLs.
+	var page1 FanqieAudioStream
+	if st := call(t, c, "POST", "/api/v1/fanqie/audio/stream", FanqieAudioStreamRequest{
+		BookID: bookID,
+		ItemID: itemStream,
+		ToneID: 80,
+	}, &page1); st != http.StatusOK {
+		t.Fatalf("page1 stream: HTTP %d", st)
+	}
+	if page1.SessionID == "" || page1.BookID != bookID || page1.ItemID != itemStream ||
+		page1.ToneID != 80 || page1.TaskID != "stream-task-1" || page1.IsEnd ||
+		page1.Status != 1 || page1.ReqGapMS != 400 || page1.PredictDurationMS != 5200 ||
+		page1.StartSentenceIndex != 3 || !page1.NotSupportAudioSync || page1.OffAudio != nil {
+		t.Fatalf("unexpected page1 = %+v", page1)
+	}
+	if len(page1.Segments) != 1 {
+		t.Fatalf("page1 segments len = %d, want 1", len(page1.Segments))
+	}
+	seg1 := page1.Segments[0]
+	if seg1.PartNo != 1 || seg1.SentenceIndex != 0 || seg1.DurationMS != 2100 || seg1.PredictDurationMS != 2150 ||
+		!seg1.HasParaIndex || seg1.ParaIndex != 0 || seg1.StartOffset != 0 || seg1.EndOffset != 8 || seg1.Text != "第一句正文。" {
+		t.Fatalf("unexpected page1 seg[0] = %+v", seg1)
+	}
+	if !strings.HasPrefix(seg1.StreamURL, "http://127.0.0.1:") {
+		t.Fatalf("page1 seg[0].StreamURL = %q, want loopback proxy URL", seg1.StreamURL)
+	}
+	if got := httpGet(t, seg1.StreamURL); got != string(seg1Bytes) {
+		t.Fatalf("page1 seg[0] bytes = %q, want %q", got, string(seg1Bytes))
+	}
+
+	var page2 FanqieAudioStream
+	if st := call(t, c, "POST", "/api/v1/fanqie/audio/stream", FanqieAudioStreamRequest{
+		SessionID: page1.SessionID,
+		BookID:    bookID,
+		ItemID:    itemStream,
+		ToneID:    80,
+		TaskID:    page1.TaskID,
+	}, &page2); st != http.StatusOK {
+		t.Fatalf("page2 stream: HTTP %d", st)
+	}
+	if page2.SessionID != page1.SessionID || page2.TaskID != "stream-task-1" || !page2.IsEnd || page2.Status != 2 {
+		t.Fatalf("unexpected page2 = %+v (want sessionId=%q)", page2, page1.SessionID)
+	}
+	if len(page2.Segments) != 2 {
+		t.Fatalf("page2 segments len = %d, want 2", len(page2.Segments))
+	}
+	if page2.Segments[0].StreamURL != seg1.StreamURL {
+		t.Fatalf("page2 overlapping seg[0].StreamURL = %q, want reused %q", page2.Segments[0].StreamURL, seg1.StreamURL)
+	}
+	seg2 := page2.Segments[1]
+	if seg2.PartNo != 2 || seg2.SentenceIndex != 1 || seg2.DurationMS != 1850 ||
+		!seg2.HasParaIndex || seg2.ParaIndex != 2 || seg2.StartOffset != 3 || seg2.EndOffset != 11 || seg2.Text != "第二句正文。" {
+		t.Fatalf("unexpected page2 seg[1] = %+v", seg2)
+	}
+	if !strings.HasPrefix(seg2.StreamURL, "http://127.0.0.1:") {
+		t.Fatalf("page2 seg[0].StreamURL = %q, want loopback proxy URL", seg2.StreamURL)
+	}
+	if got := httpGet(t, seg1.StreamURL); got != string(seg1Bytes) {
+		t.Fatalf("page1 seg[0] bytes after page2 = %q, want %q", got, string(seg1Bytes))
+	}
+	if got := httpGet(t, seg2.StreamURL); got != string(seg2Bytes) {
+		t.Fatalf("page2 seg[0] bytes = %q, want %q", got, string(seg2Bytes))
+	}
+	mu.Lock()
+	gotTasks := append([]string(nil), seenTaskIDs...)
+	mu.Unlock()
+	if len(gotTasks) != 2 || gotTasks[0] != "" || gotTasks[1] != "stream-task-1" {
+		t.Fatalf("upstream taskIds = %v, want [\"\" \"stream-task-1\"]", gotTasks)
+	}
+
+	if st := call(t, c, "DELETE", "/api/v1/play/"+page1.SessionID, nil, nil); st != http.StatusOK {
+		t.Fatalf("DELETE /api/v1/play/%s: HTTP %d", page1.SessionID, st)
+	}
+	for name, u := range map[string]string{"page1": seg1.StreamURL, "page2": seg2.StreamURL} {
+		resp, err := http.Get(u)
+		if err != nil {
+			t.Fatalf("GET closed %s streamUrl: %v", name, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("closed %s streamUrl status = %d, want 404", name, resp.StatusCode)
+		}
+	}
+
+	// 3. off_audio_info response returns proxied offAudio.streamUrl and non-nil empty segments.
+	var offResp FanqieAudioStream
+	if st := call(t, c, "POST", "/api/v1/fanqie/audio/stream", FanqieAudioStreamRequest{
+		BookID: bookID,
+		ItemID: itemOffAudio,
+		ToneID: 80,
+	}, &offResp); st != http.StatusOK {
+		t.Fatalf("off_audio stream: HTTP %d", st)
+	}
+	if offResp.SessionID == "" || offResp.Segments == nil || len(offResp.Segments) != 0 || offResp.OffAudio == nil {
+		t.Fatalf("unexpected off_audio response = %+v", offResp)
+	}
+	if offResp.OffAudio.SessionID != offResp.SessionID || offResp.OffAudio.BookID != bookID || offResp.OffAudio.ItemID != itemOffAudio ||
+		offResp.OffAudio.DurationMS != 15500 || offResp.OffAudio.Codec != "opus" || offResp.OffAudio.Bitrate != 50396 ||
+		offResp.OffAudio.Size != int64(len(offBytes)) ||
+		offResp.OffAudio.ExpiresAt == nil || !offResp.OffAudio.ExpiresAt.Equal(time.Unix(expireUnix, 0).UTC()) {
+		t.Fatalf("unexpected offAudio = %+v", offResp.OffAudio)
+	}
+	if !strings.HasPrefix(offResp.OffAudio.StreamURL, "http://127.0.0.1:") {
+		t.Fatalf("offAudio.StreamURL = %q, want loopback proxy URL", offResp.OffAudio.StreamURL)
+	}
+	if got := httpGet(t, offResp.OffAudio.StreamURL); got != string(offBytes) {
+		t.Fatalf("offAudio bytes = %q, want %q", got, string(offBytes))
+	}
+	if st := call(t, c, "DELETE", "/api/v1/play/"+offResp.SessionID, nil, nil); st != http.StatusOK {
+		t.Fatalf("DELETE offAudio session %s: HTTP %d", offResp.SessionID, st)
+	}
+	if resp, err := http.Get(offResp.OffAudio.StreamURL); err != nil {
+		t.Fatalf("GET closed offAudio streamUrl: %v", err)
+	} else {
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("closed offAudio streamUrl status = %d, want 404", resp.StatusCode)
+		}
+	}
+
+	// 4. code=102049 returns HTTP 401 need_login without clearing user's Auth state.
+	var gateErr errEnvelope
+	if st := call(t, c, "POST", "/api/v1/fanqie/audio/stream", FanqieAudioStreamRequest{
+		BookID: bookID,
+		ItemID: itemGate,
+		ToneID: 80,
+	}, &gateErr); st != http.StatusUnauthorized || gateErr.Error.Code != "need_login" || gateErr.Error.Action != ActionLogin {
+		t.Fatalf("code=102049 stream = HTTP %d %+v, want 401 need_login", st, gateErr)
+	}
+	var authResp struct {
+		Modes map[Mode]AuthState `json:"modes"`
+	}
+	if st := call(t, c, "GET", "/api/v1/auth/status", nil, &authResp); st != http.StatusOK {
+		t.Fatalf("GET /api/v1/auth/status: HTTP %d", st)
+	}
+	if !authResp.Modes[ModeFanqie].SignedIn || authResp.Modes[ModeFanqie].Account != "番茄书友" {
+		t.Fatalf("code=102049 cleared Auth state: %+v", authResp.Modes[ModeFanqie])
+	}
+
+	// 5. Request validation.
+	for _, tc := range []struct {
+		name string
+		req  FanqieAudioStreamRequest
+	}{
+		{"missing_book_id", FanqieAudioStreamRequest{ItemID: itemStream}},
+		{"missing_item_id", FanqieAudioStreamRequest{BookID: bookID}},
+		{"negative_tone_id", FanqieAudioStreamRequest{BookID: bookID, ItemID: itemStream, ToneID: -1}},
+	} {
+		if st := call(t, c, "POST", "/api/v1/fanqie/audio/stream", tc.req, nil); st != http.StatusBadRequest {
+			t.Errorf("%s: HTTP %d, want 400", tc.name, st)
+		}
 	}
 }

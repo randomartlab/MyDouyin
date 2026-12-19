@@ -337,3 +337,83 @@ func TestHGEpisodeSwitchDebouncesLoadingOverlay(t *testing.T) {
 		t.Fatalf("playback error did not render retry banner immediately; texts=%q", tt.Texts())
 	}
 }
+
+// An auto-next keeps the last frame up while the next episode opens. On
+// Windows that takes 0.5–1.5s for a short drama, which must not pop
+// 「正在解析播放地址…」 every episode; a stall past 2s still says so (#961).
+func TestHGAutoNextHidesLoadingOverlayUnlessStalled(t *testing.T) {
+	t.Parallel()
+	const loadingText = "正在解析播放地址…"
+	gates := map[string]chan struct{}{"ep-2": make(chan struct{}), "ep-3": make(chan struct{})}
+	svc := &playerStubHGService{
+		resolveFn: func(_ context.Context, epID string) (hg.Playback, error) {
+			if g := gates[epID]; g != nil {
+				<-g
+			}
+			return hg.Playback{
+				EpisodeID: epID,
+				Duration:  time.Minute,
+				ExpiresAt: time.Now().Add(10 * time.Minute),
+				Streams:   []hg.Stream{{Definition: "720p", Codec: "h264", URL: "https://cdn.example/" + epID + ".mp4", Height: 720}},
+			}, nil
+		},
+	}
+	a, tt, opened, mu := newHGPlayerTestEnv(t, svc, time.Minute)
+	a.switchMode(modeHongguo)
+	tt.Frame()
+	eps := []hg.Episode{
+		{ID: "ep-1", Index: 1, Duration: time.Minute},
+		{ID: "ep-2", Index: 2, Duration: time.Minute},
+		{ID: "ep-3", Index: 3, Duration: time.Minute},
+	}
+	a.hgOpenPlayer(hg.Series{ID: "ser-961", Title: "短剧连播", EpisodeCount: len(eps)}, eps, 0)
+	waitUntil(t, a, tt, "ep-1 ready", func() bool {
+		return a.hg.player != nil && a.hg.player.pl.vp != nil && !a.hg.player.loading
+	})
+
+	autoNext := func(idx int) {
+		t.Helper()
+		mu.Lock()
+		vp := (*opened)[len(*opened)-1].player
+		mu.Unlock()
+		vp.setErr(io.EOF)
+		tt.Frame()
+		waitUntil(t, a, tt, "auto-next loading", func() bool {
+			return a.hg.player.epIdx == idx && a.hg.player.loading
+		})
+	}
+
+	// A 1.2s switch, typical for Windows: the overlay never shows.
+	autoNext(1)
+	for range 6 {
+		tt.Advance(200 * time.Millisecond)
+		if tt.HasText(loadingText) {
+			t.Fatalf("auto-next showed %q within a normal 1.2s switch", loadingText)
+		}
+	}
+	close(gates["ep-2"])
+	waitUntil(t, a, tt, "ep-2 ready", func() bool {
+		if tt.HasText(loadingText) {
+			t.Fatalf("auto-next flashed %q as ep-2 opened", loadingText)
+		}
+		return a.hg.player.epIdx == 1 && a.hg.player.pl.vp != nil && !a.hg.player.loading
+	})
+
+	// A real stall still tells the user what is going on.
+	autoNext(2)
+	tt.Advance(1900 * time.Millisecond)
+	if tt.HasText(loadingText) {
+		t.Fatalf("auto-next showed %q before 2s", loadingText)
+	}
+	tt.Advance(200 * time.Millisecond)
+	if !tt.HasText(loadingText) {
+		t.Fatalf("auto-next stalled 2.1s without %q; texts=%q", loadingText, tt.Texts())
+	}
+	close(gates["ep-3"])
+	waitUntil(t, a, tt, "ep-3 ready", func() bool {
+		return a.hg.player.epIdx == 2 && a.hg.player.pl.vp != nil && !a.hg.player.loading
+	})
+	if tt.HasText(loadingText) {
+		t.Fatalf("%q stayed after ep-3 opened", loadingText)
+	}
+}

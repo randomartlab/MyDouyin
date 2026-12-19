@@ -18,6 +18,7 @@ type liveGiftPanel struct {
 }
 
 func (a *app) openLiveGifts(chat *liveRoomView) {
+	a.keepLiveRoom()
 	panel := &chat.gifts
 	panel.open = true
 	if panel.loading || panel.sending || panel.unconfirmed {

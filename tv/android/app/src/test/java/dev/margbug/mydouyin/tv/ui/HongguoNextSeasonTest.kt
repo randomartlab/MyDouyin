@@ -11,6 +11,8 @@ import dev.margbug.mydouyin.tv.core.PlayActions
 import dev.margbug.mydouyin.tv.core.PlayRequest
 import dev.margbug.mydouyin.tv.core.PlaySession
 import dev.margbug.mydouyin.tv.core.Route
+import dev.margbug.mydouyin.tv.remote.KeyInput
+import dev.margbug.mydouyin.tv.remote.RemoteKey
 import dev.margbug.mydouyin.tv.remote.RemoteState
 import dev.margbug.mydouyin.tv.remote.UiIntent
 import java.util.concurrent.CopyOnWriteArrayList
@@ -136,6 +138,7 @@ class HongguoNextSeasonTest {
     @After
     fun tearDown() {
         server.shutdown()
+        ShadowLooper.idleMainLooper()
     }
 
     private fun createReadyVm(sleepScope: TestScope = TestScope(StandardTestDispatcher())): AppViewModel {
@@ -461,6 +464,37 @@ class HongguoNextSeasonTest {
             1,
             playRequests.count { it.id == "1002" && it.episodeIndex == 0 },
         )
+    }
+
+    @Test
+    fun manualRotationFollowsAutoplaySwipesAndEpisodeSelectionWithinOneDrama() {
+        val vm = createReadyVm()
+        val episodes = List(4) { Episode(index = it, id = "ep-$it") }
+        playResponder = { req ->
+            season2Session.copy(
+                sessionId = "hg-${req.id}-${req.episodeIndex}",
+                episodes = episodes,
+                currentEpisodeIndex = req.episodeIndex,
+            )
+        }
+        vm.openCard(season2Card, listOf(season2Card), "hongguo/recommend")
+        waitUntil { vm.playback.session?.currentEpisodeIndex == 0 }
+        vm.playback.manualLandscape = true
+
+        fun checkEpisode(index: Int, landscape: Boolean) {
+            waitUntil { vm.playback.session?.currentEpisodeIndex == index }
+            assertEquals(landscape, vm.playback.manualLandscape)
+        }
+        vm.onPlaybackEnded()
+        checkEpisode(1, true)
+        vm.onKey(KeyInput(RemoteKey.UP))
+        checkEpisode(0, true)
+        vm.playback.manualLandscape = false
+        vm.onKey(KeyInput(RemoteKey.DOWN))
+        checkEpisode(1, false)
+        vm.playEpisode(3)
+        checkEpisode(3, false)
+        vm.intent(UiIntent.ClosePlayer)
     }
 
     @Test

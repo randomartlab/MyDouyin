@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
@@ -17,12 +18,14 @@ import dev.margbug.mydouyin.tv.core.CoreEndpoint
 import dev.margbug.mydouyin.tv.core.CoreJson
 import dev.margbug.mydouyin.tv.core.Detail
 import dev.margbug.mydouyin.tv.core.Episode
+import dev.margbug.mydouyin.tv.core.FeedPage
 import dev.margbug.mydouyin.tv.core.MediaCard
 import dev.margbug.mydouyin.tv.core.Mode
 import dev.margbug.mydouyin.tv.core.PlayRequest
 import dev.margbug.mydouyin.tv.core.PlaySession
 import dev.margbug.mydouyin.tv.core.Route
 import dev.margbug.mydouyin.tv.core.RouteOption
+import dev.margbug.mydouyin.tv.core.Shelf
 import dev.margbug.mydouyin.tv.player.currentEpisodeListIndex
 import dev.margbug.mydouyin.tv.remote.KeyInput
 import dev.margbug.mydouyin.tv.remote.KeyPhase
@@ -30,6 +33,7 @@ import dev.margbug.mydouyin.tv.remote.LongPhase
 import dev.margbug.mydouyin.tv.remote.RemoteKey
 import dev.margbug.mydouyin.tv.remote.RemoteState
 import dev.margbug.mydouyin.tv.remote.UiIntent
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.serialization.encodeToString
 import okhttp3.mockwebserver.Dispatcher
@@ -56,6 +60,7 @@ class EpisodeSelectionOrderAndFocusTest {
 
     private lateinit var server: MockWebServer
     private val recordedPlayRequests = CopyOnWriteArrayList<PlayRequest>()
+    private val collectionResponses = ConcurrentLinkedQueue<MockResponse>()
     private val createdVms = mutableListOf<AppViewModel>()
     private lateinit var detailPayload: Detail
 
@@ -77,9 +82,23 @@ class EpisodeSelectionOrderAndFocusTest {
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 return when (request.requestUrl?.encodedPath) {
+                    "/api/v1/modes/bili/channels" -> MockResponse()
+                        .setBody("""{"channels":[{"id":"mine","title":"我的","kind":"mine"}]}""")
+                    "/api/v1/modes/bili/feed" -> {
+                        val url = request.requestUrl!!
+                        if (url.queryParameter("channel") == "mine" && url.queryParameter("filter") == "tab=collections") {
+                            collectionResponses.remove()
+                        } else {
+                            MockResponse().setBody(CoreJson.encodeToString(FeedPage(shelves = listOf(Shelf("history", "历史记录")))))
+                        }
+                    }
                     "/api/v1/modes/${detailPayload.card!!.source.id}/detail" -> MockResponse()
                         .setResponseCode(200)
                         .setBody(CoreJson.encodeToString(detailPayload))
+                    "/api/v1/modes/hongguo/comments" -> {
+                        val id = request.requestUrl?.queryParameter("id")
+                        MockResponse().setBody("""{"items":[{"id":"1","text":"评论 $id"}]}""")
+                    }
                     "/api/v1/play" -> {
                         val req = CoreJson.decodeFromString(PlayRequest.serializer(), request.body.readUtf8())
                         recordedPlayRequests.add(req)
@@ -173,6 +192,33 @@ class EpisodeSelectionOrderAndFocusTest {
     }
 
     @Test
+    @Config(qualifiers = "w360dp-h800dp-port-xhdpi")
+    fun hongguoOpenCommentsFollowEpisodeEvenWithTheSameSessionId() {
+        val vm = createReadyVm()
+        val session = PlaySession(
+            sessionId = "same", source = Mode.HONGGUO, id = "series1", streamUrl = server.url("/video.mp4").toString(),
+            episodes = listOf(Episode(0, "ep1"), Episode(1, " ep2 ")),
+        )
+        val request = PlayRequest(Mode.HONGGUO, session.id)
+        assertEquals("series1", commentTargetId(session.copy(episodes = emptyList())))
+        composeRule.setContent { CompositionLocalProvider(LocalIsTv provides false) { AppRoot(vm) } }
+        composeRule.runOnIdle {
+            vm.intent(UiIntent.PlayShort)
+            vm.playback.applyOpenedState(session, request, startAtSec = 0)
+            vm.openShortDrawer(ShortDrawerTab.COMMENTS)
+        }
+        // The phone sheet loads its own thread: wait for what it shows.
+        waitForCondition { composeRule.onAllNodes(hasText("评论 series1:ep1")).fetchSemanticsNodes().isNotEmpty() }
+        composeRule.onNodeWithText("评论 series1:ep1").assertIsDisplayed()
+        composeRule.runOnIdle {
+            vm.playback.applyOpenedState(session.copy(currentEpisodeIndex = 1), request.copy(episodeIndex = 1), startAtSec = 0)
+        }
+        waitForCondition { composeRule.onAllNodes(hasText("评论 series1:ep2")).fetchSemanticsNodes().isNotEmpty() }
+        composeRule.onNodeWithText("评论 series1:ep1").assertDoesNotExist()
+        composeRule.onNodeWithText("评论 series1:ep2").assertIsDisplayed()
+    }
+
+    @Test
     fun douyinShortDrawerStartsCollectionFromPlayingVideo() {
         val vm = createReadyVm()
         composeRule.setContent { CompositionLocalProvider(LocalIsTv provides true) { AppRoot(vm) } }
@@ -192,8 +238,36 @@ class EpisodeSelectionOrderAndFocusTest {
     }
 
     @Test
+    fun biliMineOpensCollectionAndPlaysAllOnTv() {
+        checkCollection(Mode.BILI, "ugc_season:12", resume = false, tv = true)
+    }
+
+    @Test
+    @Config(qualifiers = "w360dp-h740dp-port-xhdpi")
     fun biliCollectionOffersResumeAndRestartOnPhone() {
         checkCollection(Mode.BILI, "ugc_season:12", resume = true, tv = false)
+    }
+
+    private fun openBiliCollections(vm: AppViewModel, tv: Boolean) {
+        composeRule.runOnIdle { vm.selectMode(Mode.BILI) }
+        waitForCondition { vm.feeds[vm.feedKey(Mode.BILI, "mine")]?.load is Load.Ready }
+        if (tv) composeRule.onNodeWithText("我的").assertIsDisplayed().performClick()
+        composeRule.onNodeWithText("合集与订阅").assertIsDisplayed().performClick()
+    }
+
+    @Test
+    fun biliMineRetriesCollectionsAndShowsEmptyState() {
+        val vm = createReadyVm()
+        collectionResponses.add(MockResponse().setResponseCode(502))
+        collectionResponses.add(MockResponse().setBody("""{"items":[]}"""))
+        composeRule.setContent { CompositionLocalProvider(LocalIsTv provides true) { AppRoot(vm) } }
+        openBiliCollections(vm, tv = true)
+        val key = vm.feedKey(Mode.BILI, "mine")
+        waitForCondition { vm.feeds[key]?.load is Load.Failed }
+        composeRule.onNodeWithText("合集与订阅").assertIsDisplayed()
+        composeRule.onNodeWithText("重试").assertIsDisplayed().performClick()
+        waitForCondition { vm.feeds[key]?.load is Load.Ready }
+        composeRule.onNodeWithText("还没有收藏的合集或订阅夹").assertIsDisplayed()
     }
 
     private fun checkCollection(source: Mode, id: String, resume: Boolean, tv: Boolean) {
@@ -209,7 +283,15 @@ class EpisodeSelectionOrderAndFocusTest {
             resumePositionSec = if (resume) 125 else 0,
         )
         composeRule.setContent { CompositionLocalProvider(LocalIsTv provides tv) { AppRoot(vm) } }
-        composeRule.runOnIdle { vm.openCard(card) }
+        if (source == Mode.BILI) {
+            val page = FeedPage(items = listOf(card.copy(badge = "合集 · 共2集")))
+            collectionResponses.add(MockResponse().setBody(CoreJson.encodeToString(page)))
+            openBiliCollections(vm, tv)
+            waitForCondition { vm.feeds[vm.feedKey(Mode.BILI, "mine")]?.load is Load.Ready }
+            composeRule.onNode(hasText("合集 · 共2集") and hasClickAction()).assertIsDisplayed().performClick()
+        } else {
+            composeRule.runOnIdle { vm.openCard(card) }
+        }
         waitForCondition { vm.detail?.load is Load.Ready }
         pumpFrames()
         composeRule.onNodeWithText("选集 · 共 2 集").assertIsDisplayed()
@@ -351,9 +433,10 @@ class EpisodeSelectionOrderAndFocusTest {
         }
         pumpFrames()
 
+        // A phone held landscape plays fullscreen; its 选集 sheet opens on the playing episode's range.
         composeRule.onNode(hasText("选集") and hasClickAction()).performClick()
         pumpFrames()
-        assertEquals(LongPhase.BottomDrawer, (vm.remote as? RemoteState.LongPlayer)?.phase)
-        composeRule.onNode(hasText("第160集") and hasClickAction()).assertIsDisplayed()
+        composeRule.onNode(hasText("151-170") and hasClickAction()).assertIsSelected()
+        composeRule.onNode(hasText("160") and hasClickAction()).assertIsDisplayed().assertIsSelected()
     }
 }

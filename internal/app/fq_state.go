@@ -57,7 +57,42 @@ const (
 	fqMaxCacheLimitMB       = 2048
 )
 
-var fqPaperThemes = []struct{ value, label string }{
+type fqChoice struct{ value, label string }
+
+var fqReaderFonts = []fqChoice{
+	{"", "随界面"}, {"song", "宋体"}, {"kai", "楷体"}, {"hei", "黑体"},
+}
+
+var fqPageAnimations = []fqChoice{
+	{"", "无动画"}, {"fade", "淡入淡出"}, {"slide", "滑动"},
+}
+
+func fqChoiceValue(choices []fqChoice, value string) string {
+	for _, choice := range choices {
+		if choice.value == value {
+			return value
+		}
+	}
+	return choices[0].value
+}
+
+func (a *app) fqBodyFont(rd *fqReaderState) string {
+	// Some chapters require a downloaded font to decode their glyphs.
+	if rd.fontFamily != "" {
+		return rd.fontFamily
+	}
+	switch a.fqReaderFont {
+	case "song":
+		return "Songti SC, SimSun, Noto Serif CJK SC, Source Han Serif SC, serif"
+	case "kai":
+		return "Kaiti SC, STKaiti, KaiTi, LXGW WenKai, AR PL UKai CN, serif"
+	case "hei":
+		return "PingFang SC, Microsoft YaHei, Noto Sans CJK SC, Source Han Sans SC, sans-serif"
+	}
+	return ""
+}
+
+var fqPaperThemes = []fqChoice{
 	{"follow", "跟随"},
 	{"paper", "素纸"},
 	{"sepia", "羊皮"},
@@ -65,19 +100,19 @@ var fqPaperThemes = []struct{ value, label string }{
 	{"night", "夜间"},
 }
 
-var fqPageModes = []struct{ value, label string }{
+var fqPageModes = []fqChoice{
 	{fqPageModeScroll, "滚动"},
 	{fqPageModePaged, "翻页"},
 	{fqPageModeDouble, "双页"},
 }
 
-var fqSpineStyles = []struct{ value, label string }{
+var fqSpineStyles = []fqChoice{
 	{fqSpineCrease, "书脊"},
 	{fqSpineLine, "细线"},
 	{fqSpineNone, "无界"},
 }
 
-var fqTapTurnModes = []struct{ value, label string }{
+var fqTapTurnModes = []fqChoice{
 	{fqTapTurnOff, "关闭"},
 	{fqTapTurnLR, "左右"},
 	{fqTapTurnLCR, "左中右"},
@@ -180,6 +215,29 @@ func (a *app) fqPageWidthValue() int     { return clampFQPageWidth(a.fqPageWidth
 func (a *app) fqPaperThemeValue() string { return normalizeFQPaperTheme(a.fqPaperTheme) }
 func (a *app) fqPageModeValue() string   { return normalizeFQPageMode(a.fqPageMode) }
 func (a *app) fqIsPagedMode() bool       { return isFQPagedMode(a.fqPageModeValue()) }
+
+// fqCommentScales are the 评论字号 steps, in percent of the comment lists'
+// own sizes (#946).
+var fqCommentScales = []int{85, 100, 115, 130, 150}
+
+func normalizeFQCommentScale(pct int) int {
+	if slices.Contains(fqCommentScales, pct) {
+		return pct
+	}
+	return 100
+}
+
+// fqCommentScale is what the comment lists multiply their sizes by.
+func (a *app) fqCommentScale() float32 {
+	return float32(normalizeFQCommentScale(a.fqCommentScalePct)) / 100
+}
+
+// fqStepCommentScale moves 评论字号 a step larger (d > 0) or smaller.
+func (a *app) fqStepCommentScale(d int) {
+	i := slices.Index(fqCommentScales, normalizeFQCommentScale(a.fqCommentScalePct))
+	a.fqCommentScalePct = fqCommentScales[max(0, min(len(fqCommentScales)-1, i+d))]
+	a.saveSettings()
+}
 
 func (a *app) fqSpineStyleValue() string {
 	return normalizeFQSpineStyle(a.fqSpineStyle)
@@ -2125,6 +2183,11 @@ func (a *app) fqRecordReadProgressOnOpen(sourceID, bookID, itemID, chapterTitle 
 		if tot := d.chapterTotal(); tot > item.ChapterTotal {
 			item.ChapterTotal = tot
 		}
+	}
+	if b, ok := a.pluginBookSummary(srcID, bookID); ok {
+		item.Title = fqFirstNonEmpty(item.Title, b.Title)
+		item.Author = fqFirstNonEmpty(item.Author, b.Author)
+		item.CoverURL = fqFirstNonEmpty(item.CoverURL, b.CoverURL)
 	}
 	if item.Title == "" && f.reader.chapter != nil {
 		item.Title = f.reader.chapter.BookName

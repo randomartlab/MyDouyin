@@ -995,7 +995,7 @@ func biliExecuteDownload(ctx context.Context, svc bili.Service, jobID string, wa
 	)
 	switch kind {
 	case "pgc":
-		if cid <= 0 || (sidecarOpts.SaveCover && coverURL == "") || (sidecarOpts.SaveDanmakuSub && bvidHint == "") {
+		if cid <= 0 || (sidecarOpts.SaveCover && coverURL == "") || ((sidecarOpts.SaveDanmakuSub || sidecarOpts.SaveSubs) && bvidHint == "") {
 			if sn, derr := svc.PGCSeasonDetail(rctx, 0, epID); derr == nil {
 				if coverURL == "" {
 					coverURL = strings.TrimSpace(sn.Cover)
@@ -1140,10 +1140,10 @@ func biliSaveDownloadSidecars(ctx context.Context, svc bili.Service, bvid string
 			saveCoverSidecar(ctx, target, norm, svc.FetchImage)
 		}
 	}
-	if !opts.SaveDanmakuSub || ctx.Err() != nil {
+	if !opts.SaveDanmakuSub && !opts.SaveSubs || ctx.Err() != nil {
 		return
 	}
-	if cid > 0 {
+	if cid > 0 && opts.SaveDanmakuSub {
 		dctx, dcancel := context.WithTimeout(ctx, biliRequestTimeout)
 		dms, err := svc.Danmaku(dctx, cid, dur)
 		dcancel()
@@ -1288,7 +1288,7 @@ func (a *app) biliPlayLocalFile(dst, title, author, bvid string) {
 	if a.yt != nil {
 		a.yt.downloadsOpen = false
 	}
-	a.switchMode(modeBili)
+	a.switchMainMode(modeBili)
 	b := a.ensureBili()
 	a.biliReleasePlayer()
 	a.biliReleaseLive()
@@ -1368,13 +1368,17 @@ func (a *app) biliPlayLocalFile(dst, title, author, bvid string) {
 		b.stack = append(b.stack, p)
 	}
 	b.player = bp
+	bp.localPath = dst
+	a.biliOpenLocalStream(b, bp)
+}
 
+func (a *app) biliOpenLocalStream(b *biliApp, bp *biliPlayer) {
 	ctx, cancel := context.WithCancel(context.Background())
 	bp.cancel = cancel
 	bp.loading = true
 	bp.loadGen++
 	gen := bp.loadGen
-	playURL := a.lv.files.playURL(dst)
+	playURL := a.lv.files.playURL(bp.localPath)
 	native := a.win != nil && media.NativeAvailable
 	openFn := a.biliStreamOpener("")
 	pauseOnOpen := a.pauseOnOpen()
@@ -1403,6 +1407,9 @@ func (a *app) biliPlayLocalFile(dst, title, author, bvid string) {
 				speed = 1
 			}
 			bp.applySpeed(speed)
+			if bp.resume > 0 {
+				bp.seekMedia(bp.resume)
+			}
 			bp.paused = pauseOnOpen()
 			if bp.paused {
 				bp.pauseMedia()

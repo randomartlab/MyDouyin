@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -192,6 +193,9 @@ func (a *app) diagnostics() string {
 		fmt.Fprintln(&b, line)
 	}
 	fmt.Fprintf(&b, "HEVC 硬解：%s\n", onOff(media.SupportsHEVCHardware(), "支持", "不支持"))
+	if pd := media.ProxyDiagnostics(); pd != "" {
+		fmt.Fprintf(&b, "本地代理：%s\n", pd)
+	}
 	fmt.Fprintf(&b, "当前模式：%s\n", a.mode)
 	if res := processResources(); res != "" {
 		fmt.Fprintf(&b, "进程资源：%s\n", res)
@@ -234,15 +238,22 @@ func stallFile() string {
 	return ""
 }
 
-// lastLines is d's last n lines, each cut to diagLineChars.
+// Keep extra space for the latest stall's counters and Windows proxy fields
+// without raising the copy limit for every log line.
 func lastLines(d []byte, n int) []byte {
 	lines := strings.Split(strings.TrimRight(string(d), "\n"), "\n")
 	if len(lines) > n {
 		lines = lines[len(lines)-n:]
 	}
-	for i, l := range lines {
-		if r := []rune(l); len(r) > diagLineChars {
-			lines[i] = string(r[:diagLineChars]) + "…"
+	keptStall := false
+	for i := len(lines) - 1; i >= 0; i-- {
+		limit := diagLineChars
+		if !keptStall && strings.Contains(lines[i], "player stall:") {
+			limit = 1024
+			keptStall = true
+		}
+		if r := []rune(lines[i]); len(r) > limit {
+			lines[i] = string(r[:limit]) + "…"
 		}
 	}
 	return []byte(strings.Join(lines, "\n"))
@@ -282,8 +293,177 @@ func firstLines(d []byte, n int) []byte {
 
 // copyDiagnostics puts diagnostics on the clipboard, saying so in a toast.
 func (a *app) copyDiagnostics() {
-	mygo.Clipboard.WriteText(a.diagnostics())
+	writeClipboardText(a.diagnostics())
 	a.toast = "诊断信息已复制，粘贴到 issue 的「诊断信息」一栏"
+}
+
+const (
+	feedbackIssueBaseURL   = "https://github.com/margbug01/MyDouyin/issues/new"
+	feedbackDiagMaxEncoded = 3200
+	feedbackDiagTrimNotice = "\n…（日志较长已精简，完整诊断信息已复制到剪贴板，可直接粘贴替换）…\n"
+)
+
+var (
+	openExternalURL    = mygo.Shell.OpenExternal
+	writeClipboardText = mygo.Clipboard.WriteText
+)
+
+func feedbackPlatformLabel(goos, goarch string) string {
+	switch goos {
+	case "windows":
+		return "Windows 10 / 11"
+	case "darwin":
+		if goarch == "arm64" {
+			return "macOS（Apple Silicon）"
+		}
+		return "macOS（Intel）"
+	case "linux":
+		return "Linux"
+	default:
+		return ""
+	}
+}
+
+func feedbackModeLabel(m appMode) string {
+	if m.isPlugin() {
+		return "插件市场 / 扩展插件"
+	}
+	switch m {
+	case modeDouyin:
+		return "抖音（MyDouyin）"
+	case modeHongguo:
+		return "红果短剧（MyHongguo）"
+	case modeTikTok:
+		return "TikTok（MyTikTok）"
+	case modeBili:
+		return "哔哩哔哩（MyBili）"
+	case modeYouTube:
+		return "YouTube（MyYouTube）"
+	case modeRenren:
+		return "人人视频（MyRenren）"
+	case modeTVBox:
+		return "影视（MyTV / TVBox）"
+	case modeFanqie:
+		return "番茄小说（MyFanqie）"
+	case modeLive:
+		return "聚合直播（MyLive）"
+	case modeXimalaya:
+		return "喜马拉雅（MyXimalaya）"
+	default:
+		return "不分模式（窗口、设置、更新、快捷键等）"
+	}
+}
+
+func feedbackOSDetail(osVer string, gpus []string) string {
+	var parts []string
+	if v := strings.TrimSpace(osVer); v != "" {
+		parts = append(parts, v)
+	}
+	if len(gpus) > 0 {
+		parts = append(parts, strings.Join(gpus, "；"))
+	}
+	return strings.Join(parts, "，")
+}
+
+// trimDiagnosticsForURL keeps both the system/runtime header and the latest
+// log/crash tail within maxEncoded URL-encoded bytes so the prefilled GitHub
+// issue URL stays safely below browser and server URI length limits.
+func trimDiagnosticsForURL(diag string, maxEncoded int) (string, bool) {
+	if len(url.QueryEscape(diag)) <= maxEncoded {
+		return diag, false
+	}
+	noticeEncoded := len(url.QueryEscape(feedbackDiagTrimNotice))
+	budget := maxEncoded - noticeEncoded
+	if budget <= 0 {
+		return "", true
+	}
+
+	head := diag
+	rest := ""
+	if before, after, ok := strings.Cut(diag, "\n--- "); ok {
+		head = before
+		rest = "--- " + after
+	}
+	headBudget := budget / 3
+	for len(head) > 0 && len(url.QueryEscape(head)) > headBudget {
+		r := []rune(head)
+		head = string(r[:len(r)-max(1, len(r)/6)])
+	}
+	tailBudget := budget - len(url.QueryEscape(head))
+
+	srcTail := rest
+	if srcTail == "" {
+		srcTail = diag
+	}
+	lines := strings.Split(srcTail, "\n")
+	var picked []string
+	used := 0
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := lines[i]
+		enc := len(url.QueryEscape(line)) + 3 // %0A separator
+		if used+enc > tailBudget {
+			if len(picked) == 0 && tailBudget > 0 {
+				r := []rune(line)
+				for len(r) > 0 && len(url.QueryEscape(string(r))) > tailBudget {
+					r = r[max(1, len(r)/6):]
+				}
+				if len(r) > 0 {
+					picked = append(picked, string(r))
+				}
+			}
+			break
+		}
+		picked = append(picked, line)
+		used += enc
+	}
+	for i, j := 0, len(picked)-1; i < j; i, j = i+1, j-1 {
+		picked[i], picked[j] = picked[j], picked[i]
+	}
+	return strings.TrimRight(head, "\n") + feedbackDiagTrimNotice + strings.Join(picked, "\n"), true
+}
+
+func buildFeedbackIssueURL(version, goos, goarch, osDetail string, mode appMode, diag string) string {
+	q := url.Values{}
+	q.Set("template", "bug.yml")
+	if v := strings.TrimSpace(version); v != "" && v != "开发版" {
+		q.Set("version", v)
+	}
+	if p := feedbackPlatformLabel(goos, goarch); p != "" {
+		q.Set("platform", p)
+	}
+	if d := strings.TrimSpace(osDetail); d != "" {
+		q.Set("os-detail", d)
+	}
+	if m := feedbackModeLabel(mode); m != "" {
+		q.Set("mode", m)
+	}
+	if trimmed, _ := trimDiagnosticsForURL(diag, feedbackDiagMaxEncoded); strings.TrimSpace(trimmed) != "" {
+		q.Set("diagnostics", trimmed)
+	}
+	return feedbackIssueBaseURL + "?" + q.Encode()
+}
+
+func (a *app) feedbackIssueURL(diag string) string {
+	return buildFeedbackIssueURL(
+		appVersion(),
+		runtime.GOOS,
+		runtime.GOARCH,
+		feedbackOSDetail(osVersion(), gpuNames()),
+		a.mode,
+		diag,
+	)
+}
+
+// openFeedbackIssue copies full diagnostics to the clipboard and opens the
+// prefilled GitHub bug form so reports arrive with version, hardware and logs.
+func (a *app) openFeedbackIssue() {
+	diag := a.diagnostics()
+	writeClipboardText(diag)
+	if err := openExternalURL(a.feedbackIssueURL(diag)); err != nil {
+		a.toast = "已复制诊断信息，但打不开浏览器：" + err.Error()
+		return
+	}
+	a.toast = "已打开问题反馈页，完整诊断信息也已复制到剪贴板"
 }
 
 func (a *app) renderModeSummary() string {

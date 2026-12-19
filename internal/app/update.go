@@ -29,10 +29,16 @@ import (
 // Installing leaves the running app as it is: the new version runs once the
 // app relaunches. So the download goes on behind the video once the dialog
 // is closed, and the app relaunches only when asked, opening what was
-// playing again where it was (#131).
+// playing again where it was (#131). With 自动下载更新 on, a found version
+// downloads that way by itself, leaving only 重启更新 to click (#1015).
 
 // updateEvery is how often the app checks again while it runs.
-const updateEvery = 6 * time.Hour
+// updateStaleAfter is how long a cached update check stays fresh before
+// reopening the update dialog triggers a background refresh.
+const (
+	updateEvery      = 6 * time.Hour
+	updateStaleAfter = 2 * time.Minute
+)
 
 // release is a newer version, its notes, and how to install it.
 type release struct {
@@ -45,10 +51,13 @@ type release struct {
 type updates struct {
 	check            func(context.Context) (*release, error) // nil while the build cannot update; a nil release when up to date
 	auto             bool                                    // checking by itself (the settings)
+	autoDownload     bool                                    // downloading a found version by itself (the settings, #1015)
+	autoTried        string                                  // the version a download by itself was started for, once
 	checking         bool
 	latest           bool   // the last check found nothing newer
 	checkErr         string // why the last check asked for in the settings failed
 	found            *release
+	checkedAt        time.Time
 	dialogOpen       bool // the release notes & install dialog is open
 	dismissed        bool // user clicked 稍后再说 for the current found version
 	busy             bool // downloading and installing found
@@ -92,7 +101,7 @@ func (a *app) watchUpdates() {
 // next one comes in updateEvery.
 func (a *app) checkUpdate(manual bool) {
 	u := &a.upd
-	if u.check == nil || u.busy || u.ready || u.checking {
+	if u.check == nil || u.busy || u.checking {
 		return
 	}
 	check := u.check
@@ -103,40 +112,105 @@ func (a *app) checkUpdate(manual bool) {
 		r, err := check(ctx)
 		a.post(func() {
 			u.checking = false
+			if u.busy {
+				return
+			}
 			switch {
 			case err != nil:
 				if manual {
 					u.checkErr = "检查失败：" + err.Error()
 				}
 			case r == nil:
-				u.latest = true
-			case !u.busy:
+				u.checkedAt = time.Now()
+				u.found, u.ready, u.err, u.latest, u.dialogOpen = nil, false, "", true, false
+			default:
+				u.checkedAt = time.Now()
 				prev := ""
 				if u.found != nil {
 					prev = u.found.Version
+				}
+				if r.Version != prev {
+					u.ready = false
 				}
 				u.found, u.err, u.latest = r, "", false
 				if manual || r.Version != prev {
 					u.dismissed = false
 				}
+				a.autoDownloadUpdate()
 			}
 		})
 	}()
 }
 
+// autoDownloadUpdate starts downloading the found version behind the video
+// when the settings ask for it, so all that is left is 重启更新 (#1015). It
+// tries a version once: a failed download waits in the pill for a retry.
+func (a *app) autoDownloadUpdate() {
+	u := &a.upd
+	r := u.found
+	if !u.autoDownload || r == nil || r.install == nil || u.busy || u.ready || u.autoTried == r.Version {
+		return
+	}
+	u.autoTried = r.Version
+	a.downloadUpdate(true)
+}
+
+func (a *app) openUpdateDialog() {
+	u := &a.upd
+	u.dialogOpen = true
+	if !u.busy && !u.checking && (u.checkedAt.IsZero() || time.Since(u.checkedAt) > updateStaleAfter) {
+		a.checkUpdate(false)
+	}
+}
+
 // percent is a share from 0 to 1 as people read it.
 func percent(f float64) string { return fmt.Sprintf("%d%%", int(f*100)) }
 
-// installUpdate downloads the version found, checks it and puts it in place,
-// then starts it.
-func (a *app) installUpdate() {
+// installUpdate re-checks the update feed so clicking update always jumps
+// straight to the newest release instead of installing a stale cached version,
+// then downloads and stages it in place.
+func (a *app) installUpdate() { a.downloadUpdate(false) }
+
+// downloadUpdate is installUpdate; silent is a download the app started by
+// itself, which leaves the relaunch to 重启更新 even with the dialog open.
+func (a *app) downloadUpdate(silent bool) {
 	u := &a.upd
 	r := u.found
 	if r == nil || u.busy {
 		return
 	}
+	check := u.check
 	u.busy, u.progress, u.err, u.dismissed = true, 0, "", false
 	go func() {
+		if check != nil {
+			checkCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			latest, err := check(checkCtx)
+			cancel()
+			if err != nil {
+				a.post(func() {
+					u.busy = false
+					u.err = "更新没装上：" + err.Error()
+				})
+				return
+			}
+			if latest == nil {
+				a.post(func() {
+					u.busy, u.found, u.ready, u.latest, u.err, u.dialogOpen = false, nil, false, true, "", false
+					u.checkedAt = time.Now()
+					a.toast = "已是最新版本"
+				})
+				return
+			}
+			changed := latest.Version != r.Version || latest.Notes != r.Notes
+			r = latest
+			if changed {
+				a.post(func() {
+					u.found = latest
+					u.ready = false
+					u.checkedAt = time.Now()
+				})
+			}
+		}
 		// No deadline over the whole install: on a slow network a download
 		// that keeps arriving may take longer than any fixed one (#286).
 		// mygo gives up on headers that do not come and on a body that stops.
@@ -156,8 +230,10 @@ func (a *app) installUpdate() {
 				u.err = "更新没装上：" + err.Error()
 				return
 			}
+			u.found = r
+			u.checkedAt = time.Now()
 			u.ready = true
-			if u.dialogOpen { // waited for in the dialog
+			if u.dialogOpen && !silent { // waited for in the dialog
 				a.relaunchUpdated()
 				return
 			}
@@ -255,7 +331,11 @@ func (a *app) updatePill(c *ui.Context) {
 		ui.Text(c, tl(text)).FontSize(12).FontWeight(600).TextColor(pal.strong).SingleLine()
 	})
 	if b.Clicked() {
-		u.dialogOpen = !u.dialogOpen
+		if u.dialogOpen {
+			u.dialogOpen = false
+		} else {
+			a.openUpdateDialog()
+		}
 	}
 }
 

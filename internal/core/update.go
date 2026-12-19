@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -20,9 +21,9 @@ import (
 	"douyin/internal/netproxy"
 )
 
-// The TV updates itself from the release the desktop updates from (#304).
-// Its SHA256SUMS names every APK, mydouyin-tv[-api22]-<version>-<abi>.apk,
-// with its hash, and a desktop update manifest carries the release notes.
+// Mobile/TV self-update reads mobile-latest.json first (independent of
+// desktop releases) and falls back to legacy SHA256SUMS +
+// update-linux-amd64.json when mobile-latest.json is unavailable.
 // The core fetches them, not the app: its TLS and CA bundle work on API 22
 // boxes, it goes through the TV's proxy, and a reset connection to R2 is
 // retried on GitHub (netproxy.WithReleaseMirror).
@@ -63,10 +64,18 @@ const (
 
 type tvUpdater struct {
 	mu     sync.Mutex
-	sums   map[string]string // the last check's SHA256SUMS
+	sums   map[string]string // asset -> lowercase SHA-256 from the last check
 	dl     TVDownload
 	cancel context.CancelFunc
 	gen    int // the current download's; an older one's goroutine leaves dl alone
+}
+
+type mobileManifest struct {
+	Version string `json:"version"`
+	Notes   string `json:"notes"`
+	Assets  map[string]struct {
+		SHA256 string `json:"sha256"`
+	} `json:"assets"`
 }
 
 // legacyBuild is the Android 5.1 package (#144), a separate app id: it
@@ -178,21 +187,77 @@ func releaseGet(ctx context.Context, name string) (*http.Response, error) {
 	return resp, nil
 }
 
+func normalizeSHA256(s string) (string, bool) {
+	s = strings.ToLower(strings.TrimSpace(s))
+	if len(s) != 64 {
+		return "", false
+	}
+	if _, err := hex.DecodeString(s); err != nil {
+		return "", false
+	}
+	return s, true
+}
+
+// fetchMobileManifest reads mobile-latest.json when published. Any fetch
+// error, non-200 status, malformed JSON, or empty valid asset set returns
+// ok=false so checkUpdate falls back to SHA256SUMS + update-linux-amd64.json.
+func fetchMobileManifest(ctx context.Context) (sums map[string]string, notes string, ok bool) {
+	resp, err := releaseGet(ctx, "mobile-latest.json")
+	if err != nil {
+		log.Printf("core: update check: mobile-latest.json: %v", err) // #945: the reason the fallback hides
+		return nil, "", false
+	}
+	defer resp.Body.Close()
+	var m mobileManifest
+	if json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&m) != nil {
+		return nil, "", false
+	}
+	sums = make(map[string]string, len(m.Assets))
+	for name, a := range m.Assets {
+		if name == "" || strings.Contains(name, "/") {
+			continue
+		}
+		if sum, valid := normalizeSHA256(a.SHA256); valid {
+			sums[name] = sum
+		}
+	}
+	if len(sums) == 0 {
+		return nil, "", false
+	}
+	return sums, strings.TrimSpace(m.Notes), true
+}
+
 // checkUpdate is GET /api/v1/update?abis=arm64-v8a,armeabi-v7a.
 func (c *Core) checkUpdate(r *http.Request) (any, error) {
 	_ = updateProxy.Set(c.env.settings.Get().ProxyURL)
 	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
 	defer cancel()
-	resp, err := releaseGet(ctx, "SHA256SUMS")
-	if err != nil {
-		return nil, ErrUpstream(fmt.Errorf("连不上更新服务器：%w", err))
-	}
-	sums := parseSums(resp.Body)
-	resp.Body.Close()
 
 	legacy := legacyBuild(c.cfg.AppVersion)
 	current, _, _ := strings.Cut(c.cfg.AppVersion, "-")
-	latest := latestTVVersion(sums, legacy)
+
+	mobileCtx, mobileCancel := context.WithTimeout(ctx, 12*time.Second)
+	sums, notes, fromMobileManifest := fetchMobileManifest(mobileCtx)
+	mobileCancel()
+
+	latest := ""
+	if fromMobileManifest {
+		latest = latestTVVersion(sums, legacy)
+		if latest == "" {
+			fromMobileManifest = false
+		}
+	}
+	if !fromMobileManifest {
+		resp, err := releaseGet(ctx, "SHA256SUMS")
+		if err != nil {
+			log.Printf("core: update check: SHA256SUMS: %v", err)
+			return nil, ErrUpstream(fmt.Errorf("连不上更新服务器：%w", err))
+		}
+		sums = parseSums(resp.Body)
+		resp.Body.Close()
+		latest = latestTVVersion(sums, legacy)
+	}
+
 	if latest == "" {
 		return nil, ErrUpstream(errors.New("最新的发布里没有电视版安装包"))
 	}
@@ -205,9 +270,13 @@ func (c *Core) checkUpdate(r *http.Request) (any, error) {
 			}
 		}
 		out.Asset = pickTVAsset(sums, latest, legacy, abis)
-		notesCtx, notesCancel := context.WithTimeout(r.Context(), 12*time.Second)
-		out.Notes = releaseNotes(notesCtx, latest)
-		notesCancel()
+		if fromMobileManifest {
+			out.Notes = notes
+		} else {
+			notesCtx, notesCancel := context.WithTimeout(r.Context(), 12*time.Second)
+			out.Notes = releaseNotes(notesCtx, latest)
+			notesCancel()
+		}
 	}
 	c.update.mu.Lock()
 	c.update.sums = sums

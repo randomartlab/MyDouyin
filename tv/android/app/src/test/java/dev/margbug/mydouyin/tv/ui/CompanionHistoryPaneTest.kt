@@ -9,6 +9,7 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.unit.dp
 import dev.margbug.mydouyin.tv.core.ActivateCompanionRequest
 import dev.margbug.mydouyin.tv.core.CoreClient
@@ -127,14 +128,15 @@ class CompanionHistoryPaneTest {
             }
         }
 
-        // Verify saved history section and online/offline snapshot badges.
-        composeRule.onNodeWithText("历史配对记录 · 2").assertIsDisplayed()
+        // Verify saved history section and online/offline snapshot badges (tablets use the touch companion page).
+        composeRule.onNodeWithText("已保存设备").assertIsDisplayed()
+        composeRule.onNodeWithText("2 台").assertIsDisplayed()
         composeRule.onNodeWithText("当前使用 · 在线").assertIsDisplayed()
-        composeRule.onNodeWithText("离线可用缓存").assertIsDisplayed()
-        composeRule.onNodeWithText("192.168.1.10:43220 · 上次同步：2026-12-02T10:00:00Z（已缓存 3 项配置）").assertIsDisplayed()
+        composeRule.onNodeWithText("离线可用缓存").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("192.168.1.10:43220 · 上次同步 2026-12-02T10:00:00Z · 已缓存 3 项配置").assertIsDisplayed()
 
         // Click 切换 on the offline saved companion.
-        composeRule.onNodeWithText("切换").performClick()
+        composeRule.onNodeWithText("切换").performScrollTo().performClick()
         val actDeadline = System.currentTimeMillis() + 5_000
         while ((activatedIds.isEmpty() || vm.companion.peerId != "peer-pc") && System.currentTimeMillis() < actDeadline) {
             ShadowLooper.idleMainLooper()
@@ -143,10 +145,10 @@ class CompanionHistoryPaneTest {
         assertEquals(listOf("peer-pc"), activatedIds)
         assertEquals("已切换至 书房电脑（离线配置已生效）", vm.toast?.message)
         composeRule.waitForIdle()
-        composeRule.onNodeWithText("当前使用 · 离线缓存生效中").assertIsDisplayed()
+        composeRule.onNodeWithText("当前使用 · 离线缓存").performScrollTo().assertIsDisplayed()
 
         // Click 移除 on the second entry (peer-nas).
-        composeRule.onAllNodesWithText("移除")[1].performClick()
+        composeRule.onAllNodesWithText("移除")[1].performScrollTo().performClick()
         val delDeadline = System.currentTimeMillis() + 5_000
         while ((removedIds.isEmpty() || vm.companion.saved.size != 1) && System.currentTimeMillis() < delDeadline) {
             ShadowLooper.idleMainLooper()
@@ -173,8 +175,8 @@ class CompanionHistoryPaneTest {
             }
         }
 
-        composeRule.onNodeWithText("已保存 · 点击切换").assertIsDisplayed()
-        composeRule.onNodeWithText("已保存 · 点击切换").performClick()
+        composeRule.onNodeWithText("点击切换").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("点击切换").performClick()
 
         val actDeadline = System.currentTimeMillis() + 5_000
         while (activatedIds.isEmpty() && System.currentTimeMillis() < actDeadline) {

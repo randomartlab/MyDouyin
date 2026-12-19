@@ -1,4 +1,4 @@
-//go:build linux && !android
+//go:build linux && !android && !mydouyin_web
 
 package media
 
@@ -175,7 +175,11 @@ func (m *Music) Err() error {
 	return m.vp.Err()
 }
 
+// Close stops the music. A nil Music has nothing to close.
 func (m *Music) Close() {
+	if m == nil {
+		return
+	}
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()

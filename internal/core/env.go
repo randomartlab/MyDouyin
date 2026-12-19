@@ -7,6 +7,8 @@ import (
 	"net/url"
 	"sync"
 
+	"douyin/internal/companion"
+	"douyin/internal/dy"
 	"douyin/internal/hub"
 	"douyin/internal/media"
 	"douyin/internal/plugin"
@@ -56,22 +58,12 @@ type WebResult struct {
 	Cookies []webCookie
 }
 
-type webCookie struct {
-	Name   string `json:"name"`
-	Value  string `json:"value"`
-	Domain string `json:"domain"`
-	Path   string `json:"path"`
-}
+type webCookie = dy.Cookie
 
 // YTPrepare asks for YouTube's playback signing: with ServerABRURL and
 // PlayerJSURL the n parameter solved, with VideoID a poToken minted, with
 // OrigN alone n solved.
-type YTPrepare struct {
-	VideoID      string `json:"videoId"`
-	ServerABRURL string `json:"serverAbrUrl"`
-	PlayerJSURL  string `json:"playerJsUrl"`
-	OrigN        string `json:"origN"`
-}
+type YTPrepare companion.YTPrepareRequest
 
 type YTPrepared struct {
 	SolvedURL string `json:"solvedUrl"`
@@ -120,8 +112,12 @@ type PlayScope struct {
 	id       string
 	mu       sync.Mutex
 	releases []func()
+	streams  map[string]string
 	released bool
 	live     bool
+	// muxed serves split DASH and SABR tracks as one fMP4 stream, which an
+	// offline download saves as a single file.
+	muxed bool
 }
 
 func newScope(e *env) *PlayScope {
@@ -143,6 +139,18 @@ func (s *PlayScope) isLive() bool {
 // Stream exposes source through the loopback media proxy for as long as
 // the session lives, and returns the URL the player opens.
 func (s *PlayScope) Stream(ctx context.Context, source string, opts media.StreamOptions, vod bool) (string, error) {
+	if s.muxed {
+		if opts.DASH != nil {
+			d := *opts.DASH
+			d.ForceMuxedFMP4 = true
+			opts.DASH = &d
+		}
+		if opts.SABR != nil {
+			sb := *opts.SABR
+			sb.ForceMuxedFMP4, sb.ForceMPEGTS = true, false
+			opts.SABR = &sb
+		}
+	}
 	u, release, err := media.ExposeCoreProxy(ctx, source, opts, vod)
 	if err != nil {
 		return "", err
@@ -151,6 +159,41 @@ func (s *PlayScope) Stream(ctx context.Context, source string, opts media.Stream
 		s.markLive()
 	}
 	s.onRelease(release)
+	return u, nil
+}
+
+// CachedStream reuses a previously exposed loopback proxy URL for cacheKey
+// within the same PlayScope so cumulative stream polls do not allocate
+// duplicate proxy routes or alter segment URLs across polls.
+func (s *PlayScope) CachedStream(ctx context.Context, cacheKey, source string, opts media.StreamOptions, vod bool) (string, error) {
+	if cacheKey != "" {
+		s.mu.Lock()
+		if !s.released && s.streams != nil {
+			if existing, ok := s.streams[cacheKey]; ok {
+				s.mu.Unlock()
+				return existing, nil
+			}
+		}
+		s.mu.Unlock()
+	}
+	u, err := s.Stream(ctx, source, opts, vod)
+	if err != nil {
+		return "", err
+	}
+	if cacheKey != "" {
+		s.mu.Lock()
+		if !s.released {
+			if s.streams == nil {
+				s.streams = make(map[string]string)
+			}
+			if existing, ok := s.streams[cacheKey]; ok {
+				s.mu.Unlock()
+				return existing, nil
+			}
+			s.streams[cacheKey] = u
+		}
+		s.mu.Unlock()
+	}
 	return u, nil
 }
 
@@ -192,7 +235,7 @@ func (s *PlayScope) OnRelease(f func()) { s.onRelease(f) }
 func (s *PlayScope) release() {
 	s.mu.Lock()
 	fs := s.releases
-	s.releases, s.released = nil, true
+	s.releases, s.streams, s.released = nil, nil, true
 	s.mu.Unlock()
 	for _, f := range fs {
 		f()

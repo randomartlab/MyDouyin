@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<meta name="theme-color" content="#0b0b0f">
+<title>MyDouyin 诊断信息导出</title>
+<style>
+:root{--bg:#0b0b0f;--card:#17171f;--line:#2a2a36;--text:#f2f2f5;--dim:#9a9aab;--accent:#0ea5e9;--ok:#22c55e;--err:#f43f5e}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC","Noto Sans SC",sans-serif;padding:16px 16px calc(28px + env(safe-area-inset-bottom))}
+h1{font-size:20px;margin:0}
+.sub{margin:4px 0 14px;color:var(--dim);font-size:13px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin-bottom:12px}
+.meta{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px}
+.chip{border:1px solid var(--line);background:#0f0f15;color:var(--dim);border-radius:999px;padding:3px 10px;font-size:12px}
+pre{margin:0;background:#0f0f15;border:1px solid var(--line);border-radius:10px;padding:12px;font:12.5px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:pre-wrap;word-break:break-word;max-height:52vh;overflow:auto;color:#e6e6ec}
+.btn{display:block;width:100%;margin-top:10px;border:0;border-radius:10px;padding:12px;background:var(--accent);color:#fff;font-size:16px;font-weight:600;text-align:center;text-decoration:none;cursor:pointer}
+.btn.ok{background:#16a34a}
+.btn.alt{background:#0f0f15;border:1px solid var(--line);color:var(--text)}
+.btn:active{opacity:.78}
+.hint{color:var(--dim);font-size:12px;margin:8px 0 0}
+#toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%) translateY(20px);opacity:0;background:#22222c;border:1px solid var(--line);padding:10px 16px;border-radius:12px;font-size:14px;transition:.2s;max-width:90vw;pointer-events:none}
+#toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+#toast.err{border-color:var(--err);color:#ffd0d8}
+</style>
+</head>
+<body>
+<h1>MyDouyin 诊断信息</h1>
+<p class="sub" id="status">正在从设备读取诊断信息…</p>
+
+<div class="card">
+  <div class="meta" id="meta"></div>
+  <pre id="report">加载中…</pre>
+  <button class="btn" id="copyBtn">一键复制诊断信息</button>
+  <button class="btn ok" id="issueBtn">带诊断去 GitHub 提 Issue</button>
+  <button class="btn alt" id="refreshBtn">刷新诊断信息</button>
+  <p class="hint">链接已自动隐藏敏感参数。点击「带诊断去 GitHub 提 Issue」会同时把完整日志复制到手机剪贴板。</p>
+</div>
+
+<div id="toast"></div>
+<script>
+const key = new URLSearchParams(location.search).get('k') || '';
+const issueBase = 'https://github.com/margbug01/MyDouyin/issues/new';
+const trimNotice = '\n…（日志较长已精简，完整诊断信息已复制到剪贴板，可直接粘贴替换）…\n';
+let snap = { report: '', version: '', platform: '', osDetail: '', mode: '' };
+
+let toastTimer;
+function showToast(msg, err) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.className = err ? 'show err' : 'show';
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.className = ''; }, 2600);
+}
+
+async function copyText(text) {
+  if (!text) return false;
+  if (navigator.clipboard && window.isSecureContext) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch (_) {}
+  }
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.focus();
+  ta.select();
+  ta.setSelectionRange(0, text.length);
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch (_) {}
+  document.body.removeChild(ta);
+  return ok;
+}
+
+function trimForUrl(text, maxEncoded) {
+  if (encodeURIComponent(text).length <= maxEncoded) return text;
+  const budget = maxEncoded - encodeURIComponent(trimNotice).length;
+  if (budget <= 0) return '';
+  const lines = text.split('\n');
+  let head = [];
+  let headUsed = 0;
+  const headBudget = Math.floor(budget * 0.4);
+  for (const line of lines) {
+    const cost = encodeURIComponent(line).length + 3;
+    if (head.length > 0 && headUsed + cost > headBudget) break;
+    head.push(line);
+    headUsed += cost;
+  }
+  const tailBudget = budget - headUsed;
+  const tail = [];
+  let tailUsed = 0;
+  for (let i = lines.length - 1; i >= head.length; i--) {
+    const cost = encodeURIComponent(lines[i]).length + 3;
+    if (tailUsed + cost > tailBudget) break;
+    tail.push(lines[i]);
+    tailUsed += cost;
+  }
+  tail.reverse();
+  return head.join('\n') + trimNotice + tail.join('\n');
+}
+
+function buildIssueUrl(s) {
+  const p = new URLSearchParams();
+  p.set('template', 'bug.yml');
+  if (s.version) p.set('version', s.version);
+  if (s.platform) p.set('platform', s.platform);
+  if (s.osDetail) p.set('os-detail', s.osDetail);
+  if (s.mode) p.set('mode', s.mode);
+  if (s.report) p.set('diagnostics', trimForUrl(s.report, 3200));
+  return issueBase + '?' + p.toString();
+}
+
+function renderMeta(s) {
+  const box = document.getElementById('meta');
+  box.innerHTML = '';
+  for (const item of [s.version && ('v' + s.version), s.platform, s.mode].filter(Boolean)) {
+    const span = document.createElement('span');
+    span.className = 'chip';
+    span.textContent = item;
+    box.appendChild(span);
+  }
+}
+
+async function loadDiagnostics() {
+  const statusEl = document.getElementById('status');
+  try {
+    const res = await fetch('/remote/api/diagnostics', { headers: { 'X-Remote-Key': key } });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    snap = await res.json();
+    document.getElementById('report').textContent = snap.report || '暂无诊断信息';
+    renderMeta(snap);
+    statusEl.textContent = snap.updatedAt
+      ? '已同步设备诊断信息（' + new Date(snap.updatedAt).toLocaleTimeString() + '）'
+      : '已连接设备，请在设备上打开「设置 → 诊断信息」后点击刷新';
+  } catch (err) {
+    statusEl.textContent = '读取失败：' + (err && err.message ? err.message : err);
+    showToast('连接设备失败，请确认手机和电视在同一局域网', true);
+  }
+}
+
+document.getElementById('copyBtn').addEventListener('click', async () => {
+  const ok = await copyText(snap.report || '');
+  showToast(ok ? '已复制完整诊断信息' : '复制失败，请长按上方文本框全选复制', !ok);
+});
+
+document.getElementById('issueBtn').addEventListener('click', async () => {
+  await copyText(snap.report || '');
+  window.open(buildIssueUrl(snap), '_blank', 'noopener');
+  showToast('已打开 GitHub 反馈页，完整日志也已复制');
+});
+
+document.getElementById('refreshBtn').addEventListener('click', loadDiagnostics);
+loadDiagnostics();
+</script>
+</body>
+</html>

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"strconv"
 	"strings"
 	"time"
@@ -49,15 +50,23 @@ return await new Promise(resolve => {
   req.onerror = req.ontimeout = req.onabort = () => resolve('{}');
   req.send();
 });`)
-	const uncertain = "没收到抖音的发送确认，请先查看互动栏再重试"
+	// The answer the user gets is the same whatever went missing; the log
+	// keeps which (#864).
+	unconfirmed := func(format string, args ...any) (LiveMessage, error) {
+		log.Printf("dy: live comment unconfirmed: "+format, args...)
+		return LiveMessage{}, errors.New("没收到抖音的发送确认，请先查看互动栏再重试")
+	}
 	encoded, _ := value.(string)
 	var result struct {
 		HTTP  int
 		Body  string
 		Error string
 	}
-	if err != nil || json.Unmarshal([]byte(encoded), &result) != nil {
-		return LiveMessage{}, errors.New(uncertain)
+	if err != nil {
+		return unconfirmed("page: %v", err)
+	}
+	if json.Unmarshal([]byte(encoded), &result) != nil {
+		return unconfirmed("page answered %d bytes that are not JSON", len(encoded))
 	}
 	if result.Error != "" {
 		return LiveMessage{}, errors.New(result.Error)
@@ -72,8 +81,11 @@ return await new Promise(resolve => {
 			User    struct{ Nickname string }
 		}
 	}
+	if result.HTTP == 0 {
+		return unconfirmed("no answer to room/chat (network error or timeout)")
+	}
 	if result.HTTP != 200 || json.Unmarshal([]byte(result.Body), &reply) != nil || reply.Code == nil {
-		return LiveMessage{}, errors.New(uncertain)
+		return unconfirmed("room/chat HTTP %d, %d bytes, status_code present %t", result.HTTP, len(result.Body), reply.Code != nil)
 	}
 	if *reply.Code != 0 {
 		for _, reason := range []string{reply.Data.Prompts, reply.Data.Toast} {

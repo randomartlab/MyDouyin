@@ -2,6 +2,8 @@ package core
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/url"
 	"slices"
@@ -17,6 +19,19 @@ type fakeBiliDynamic struct {
 	bili.CollectionService
 	mu      sync.Mutex
 	queries []bili.DynamicQuery
+	bodies  int
+}
+
+func (f *fakeBiliDynamic) PostBody(_ context.Context, ref bili.PostRef) (bili.PostBody, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.bodies++
+	if ref.OpusID != "1278163794697125911" || ref.CVID != "42" {
+		return bili.PostBody{}, fmt.Errorf("wrong original %+v", ref)
+	}
+	return bili.PostBody{Title: "原作标题", Images: []string{"//i0.hdslb.com/inline.jpg"}, Blocks: []bili.PostBlock{
+		{Kind: "image", Ratio: 2}, {Kind: "paragraph", Runs: []bili.PostRun{{Text: "正文末段"}}},
+	}}, nil
 }
 
 func (f *fakeBiliDynamic) LoggedIn() bool { return true }
@@ -101,6 +116,7 @@ func (f *fakeBiliDynamic) DynamicVideos(_ context.Context, q bili.DynamicQuery) 
 		Owner:   bili.Author{MID: 7, Name: "转发君", Avatar: "https://i0.hdslb.com/fwd.jpg"},
 		Dynamic: &bili.DynamicPost{
 			ID:           "202",
+			BodyRef:      bili.PostRef{OpusID: "1278163794697125911", CVID: "42"},
 			Kind:         "forward",
 			ForwardText:  "推荐大家看看",
 			OrigAuthor:   bili.Author{MID: 88, Name: "原作者", Avatar: "https://i0.hdslb.com/orig_up.jpg"},
@@ -180,6 +196,29 @@ func TestBiliDynamicFilterAndRichCardMapping(t *testing.T) {
 	origImgs, _ := fwdDrawCard.Extra["origImages"].([]any)
 	if len(origImgs) != 1 || !strings.Contains(origImgs[0].(string), "orig1.jpg") {
 		t.Fatalf("fwdDrawCard origImages = %+v", fwdDrawCard.Extra["origImages"])
+	}
+
+	fake.mu.Lock()
+	before := fake.bodies
+	fake.mu.Unlock()
+	if before != 0 || fwdDrawCard.Extra["opusId"] != "1278163794697125911" || drawCard.Extra["opusId"] != nil {
+		t.Fatal("feed should only carry the original article reference")
+	}
+	extra, err := json.Marshal(fwdDrawCard.Extra)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var d Detail
+	if code := call(t, c, "GET", "/api/v1/modes/bili/detail?id=dyn:202&extra="+url.QueryEscape(string(extra)), nil, &d); code != http.StatusOK {
+		t.Fatalf("GET dynamic detail: HTTP %d", code)
+	}
+	body := d.PostBody
+	if d.Card.ID != "dyn:202" || body == nil || len(body.Blocks) != 2 || body.Blocks[0].Ratio != 2 || body.Blocks[1].Runs[0].Text != "正文末段" || len(body.Images) != 1 {
+		t.Fatal("missing ordered dynamic detail")
+	}
+	img, err := url.Parse(body.Images[body.Blocks[0].ImageIndex])
+	if err != nil || img.Path != "/api/v1/image" || img.Query().Get("source") != "bili" || img.Query().Get("url") != "https://i0.hdslb.com/inline.jpg" {
+		t.Fatal("inline image must use the Bili proxy")
 	}
 
 	// Switching filter to "视频" asks for video-only dynamics and keeps the filter bar.

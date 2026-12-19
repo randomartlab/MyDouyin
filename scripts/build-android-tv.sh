@@ -5,7 +5,7 @@
 # into tv/android/app/src/main/jniLibs/.
 #
 # Usage:
-#   ./scripts/build-android-tv.sh [--api22] [--skip-core] [--test] [--release-dir DIR] [debug|release]
+#   ./scripts/build-android-tv.sh [--api22] [--skip-core] [--test] [--release-dir DIR] [--version VER] [debug|release]
 #
 #   --api22        build the Android 5.1 (API 22) APKs instead: package
 #                  dev.margbug.mydouyin.tv.legacy, its own Go core built for
@@ -15,8 +15,9 @@
 #                  starts, then shows "内核缺失" instead of the app)
 #   --test         run the JVM unit tests (testDebugUnitTest) before assembling
 #   --release-dir  copy the signed release APKs into DIR/android-tv as
-#                  mydouyin-tv-<version>-<abi>.apk, where publish-release.sh
-#                  uploads them with the desktop release built into DIR
+#                  mydouyin-tv-<version>-<abi>.apk for release publishing
+#   --version VER  override mobile version (default: mobile-version.txt,
+#                  falling back to mygo.json only if mobile-version.txt is absent)
 #
 # Environment: JAVA_HOME (default: Homebrew OpenJDK 21), ANDROID_HOME (default:
 # /opt/homebrew/share/android-commandlinetools). A release build is signed when
@@ -30,6 +31,7 @@ VARIANT=debug
 SKIP_CORE=0
 RUN_TESTS=0
 RELEASE_DIR=""
+VERSION=""
 API22=0
 while [[ $# -gt 0 ]]; do
 	case "$1" in
@@ -37,11 +39,29 @@ while [[ $# -gt 0 ]]; do
 	--skip-core) SKIP_CORE=1; shift ;;
 	--test) RUN_TESTS=1; shift ;;
 	debug|release) VARIANT="$1"; shift ;;
-	--release-dir) RELEASE_DIR="$2"; shift 2 ;;
-	-h|--help) sed -n '2,23p' "$0"; exit 0 ;;
+	--release-dir)
+		[[ $# -ge 2 && -n "$2" ]] || { echo "--release-dir requires a value" >&2; exit 2; }
+		RELEASE_DIR="$2"
+		shift 2
+		;;
+	--version)
+		[[ $# -ge 2 && -n "$2" ]] || { echo "--version requires a value" >&2; exit 2; }
+		VERSION="${2#v}"
+		shift 2
+		;;
+	--version=*)
+		VERSION="${1#--version=}"
+		VERSION="${VERSION#v}"
+		[[ -n $VERSION ]] || { echo "--version requires a value" >&2; exit 2; }
+		shift
+		;;
+	-h|--help) sed -n '2,24p' "$0"; exit 0 ;;
 	*) echo "unknown option: $1" >&2; exit 2 ;;
 	esac
 done
+if [[ -n $VERSION ]]; then
+	[[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "invalid --version: $VERSION" >&2; exit 2; }
+fi
 if [[ -n $RELEASE_DIR && $RELEASE_DIR != /* ]]; then
 	RELEASE_DIR="$PWD/$RELEASE_DIR"
 fi
@@ -53,6 +73,14 @@ export ANDROID_SDK_ROOT="$ANDROID_HOME"
 [[ -d "$ANDROID_HOME/platforms" ]] || { echo "Android SDK not found at ANDROID_HOME=$ANDROID_HOME" >&2; exit 1; }
 
 gradle=(./gradlew --console=plain)
+if [[ -n $VERSION ]]; then
+	gradle+=(-PmobileVersion="$VERSION")
+elif [[ ! -f "$ROOT/mobile-version.txt" ]]; then
+	VERSION=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$ROOT/mygo.json")
+	VERSION="${VERSION#v}"
+	[[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "invalid version in mygo.json: $VERSION" >&2; exit 2; }
+	gradle+=(-PmobileVersion="$VERSION")
+fi
 app_build="$APP/app/build"
 core_libs="$APP/app/src/main/jniLibs"
 asset_prefix=mydouyin-tv
@@ -107,7 +135,15 @@ if [[ -n $RELEASE_DIR ]]; then
 		echo "refusing to publish unsigned APKs: a TV cannot install them" >&2
 		exit 1
 	fi
-	version=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$ROOT/mygo.json")
+	if [[ -n $VERSION ]]; then
+		version="$VERSION"
+	elif [[ -f "$ROOT/mobile-version.txt" ]]; then
+		version=$(tr -d '[:space:]' < "$ROOT/mobile-version.txt")
+	else
+		version=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$ROOT/mygo.json")
+	fi
+	version="${version#v}"
+	[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "invalid version: $version" >&2; exit 2; }
 	mkdir -p "$RELEASE_DIR/android-tv"
 	for abi in arm64-v8a armeabi-v7a universal; do
 		apk="$out/app-$abi-release.apk"

@@ -29,7 +29,7 @@ class SettingsPaneTest {
         val allVisible = platformSettingsVisibility(emptySet())
         assertTrue(allVisible.showShortVideoQuality)
         assertTrue(allVisible.showShortVideoSkipLive)
-        assertTrue(allVisible.showDouyinPicks)
+        assertTrue(allVisible.showDouyinOptions)
         assertTrue(allVisible.showTikTokRegion)
         assertEquals("抖音 / TikTok", shortVideoSettingsHeader(emptySet()))
         assertEquals(Mode.entries.filter { it != Mode.TVBOX }, allVisible.accountModes)
@@ -39,7 +39,7 @@ class SettingsPaneTest {
         val visNoTikTok = platformSettingsVisibility(noTikTok)
         assertTrue(visNoTikTok.showShortVideoQuality)
         assertTrue(visNoTikTok.showShortVideoSkipLive)
-        assertTrue(visNoTikTok.showDouyinPicks)
+        assertTrue(visNoTikTok.showDouyinOptions)
         assertFalse(visNoTikTok.showTikTokRegion)
         assertEquals("抖音", shortVideoSettingsHeader(noTikTok))
         assertFalse(Mode.TIKTOK in visNoTikTok.accountModes)
@@ -50,7 +50,7 @@ class SettingsPaneTest {
         val visNoDouyin = platformSettingsVisibility(noDouyin)
         assertTrue(visNoDouyin.showShortVideoQuality)
         assertTrue(visNoDouyin.showShortVideoSkipLive)
-        assertFalse(visNoDouyin.showDouyinPicks)
+        assertFalse(visNoDouyin.showDouyinOptions)
         assertTrue(visNoDouyin.showTikTokRegion)
         assertEquals("TikTok", shortVideoSettingsHeader(noDouyin))
         assertFalse(Mode.DOUYIN in visNoDouyin.accountModes)
@@ -61,7 +61,7 @@ class SettingsPaneTest {
         val visNoShort = platformSettingsVisibility(noShortVideo)
         assertFalse(visNoShort.showShortVideoQuality)
         assertFalse(visNoShort.showShortVideoSkipLive)
-        assertFalse(visNoShort.showDouyinPicks)
+        assertFalse(visNoShort.showDouyinOptions)
         assertFalse(visNoShort.showTikTokRegion)
         assertFalse(Mode.DOUYIN in visNoShort.accountModes)
         assertFalse(Mode.TIKTOK in visNoShort.accountModes)
@@ -113,9 +113,8 @@ class SettingsPaneTest {
         assertEquals(Mode.BILI, nextDefaultMode(Mode.TVBOX, hidden))
 
         val allInfos = Mode.entries.map { ModeInfo(it) }
-        assertEquals(Mode.BILI, startupMode(lastModeId = "tvbox", defaultMode = Mode.DOUYIN, modes = allInfos, hiddenModes = hidden))
-        assertEquals(Mode.XIMALAYA, startupMode(lastModeId = "ximalaya", defaultMode = Mode.BILI, modes = allInfos, hiddenModes = hidden))
-        assertEquals(Mode.XIMALAYA, startupMode(lastModeId = "tiktok", defaultMode = Mode.XIMALAYA, modes = allInfos, hiddenModes = hidden))
+        assertEquals(Mode.BILI, startupMode(Mode.DOUYIN, allInfos, hidden))
+        assertEquals(Mode.XIMALAYA, startupMode(Mode.XIMALAYA, allInfos, hidden))
     }
 
     @Test
@@ -138,8 +137,8 @@ class SettingsPaneTest {
         val novaNoAuth = novaWithAuth.copy(capabilities = listOf("home", "search"))
         assertFalse(nova in platformSettingsVisibility(emptySet(), Mode.entries.map { ModeInfo(it) } + novaNoAuth).accountModes)
 
-        assertEquals(nova, startupMode(lastModeId = "novavod", defaultMode = Mode.TVBOX, modes = allInfos))
-        assertEquals(Mode.TVBOX, startupMode(lastModeId = "novavod", defaultMode = Mode.TVBOX, modes = allInfos, hiddenModes = setOf(nova)))
+        assertEquals(nova, startupMode(nova, allInfos))
+        assertEquals(Mode.TVBOX, startupMode(nova, allInfos, setOf(nova)))
         assertEquals(nova, nextDefaultMode(Mode.DONGPIAN, emptySet(), allInfos))
     }
 

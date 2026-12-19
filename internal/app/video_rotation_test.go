@@ -176,7 +176,7 @@ func TestVideoRotationPaintsClockwiseAndFits(t *testing.T) {
 	defer vp.Close()
 	turns := 0
 	tt := ui.NewTester(func(c *ui.Context) {
-		rotatedVideo(c, vp, turns, ui.Contain).Fill().Fit(ui.Contain)
+		orientedVideo(c, vp, orientation{turns: turns}, ui.Contain).Fill().Fit(ui.Contain)
 	}, 320, 180)
 	for _, order := range [][4]int{{0, 1, 2, 3}, {2, 0, 3, 1}, {3, 2, 1, 0}, {1, 3, 0, 2}} {
 		tt.Frame()

@@ -9,12 +9,15 @@ import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.util.Log
 import androidx.core.content.FileProvider
 import dev.margbug.mydouyin.tv.BuildConfig
 import dev.margbug.mydouyin.tv.core.TvDownload
 import dev.margbug.mydouyin.tv.core.TvUpdate
+import dev.margbug.mydouyin.tv.core.runningAbi
 import java.io.File
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -72,9 +75,9 @@ internal fun downloadStep(update: TvUpdate, d: TvDownload): UpdateUi = when (d.s
 internal fun plainNotes(notes: String): String = notes.replace("**", "").replace("`", "").trim()
 
 /** 0.2.91 · 标准版 · arm64-v8a */
-fun appVersionLine(): String {
+fun appVersionLine(context: Context): String {
     val variant = if (BuildConfig.APPLICATION_ID.endsWith(".legacy")) "API 22 兼容版" else "标准版"
-    return listOfNotNull(BuildConfig.VERSION_NAME.substringBefore('-'), variant, Build.SUPPORTED_ABIS.firstOrNull()).joinToString(" · ")
+    return listOfNotNull(BuildConfig.VERSION_NAME.substringBefore('-'), variant, runningAbi(context)).joinToString(" · ")
 }
 
 /** Immediate outcome of handing a downloaded APK to Android's installer. */
@@ -154,15 +157,30 @@ internal fun readableByOthers(cacheDir: File, apk: File) {
  * Hands a checked APK to Android's [PackageInstaller.Session] so the full archive is staged inside
  * the system installer before our app leaves the foreground (#410), avoiding LMK process death,
  * cache eviction, and OEM FileProvider/file:// parse failures. Falls back to ACTION_VIEW if session
- * creation or commit throws.
+ * creation or commit throws, or if the committed session never answers (#975).
  */
 object ApkInstall {
     private const val TAG = "ApkInstall"
     internal const val ACTION_INSTALL_RESULT = "dev.margbug.mydouyin.tv.action.INSTALL_RESULT"
     internal const val EXTRA_APK_PATH = "apk_path"
 
+    /**
+     * How long a committed session may stay silent before ACTION_VIEW takes over. VIDDA's Android 11
+     * ROM seals and commits the session but never sends any status, not even PENDING_USER_ACTION (#975).
+     */
+    internal const val COMMIT_ANSWER_TIMEOUT_MS = 8_000L
+
     @Volatile
     private var confirmedSessionId: Int = -1
+
+    /** The committed session the watchdog still waits on; set before commit, cleared by its first status. */
+    @Volatile
+    private var unansweredSessionId: Int = -1
+
+    /** Sessions this app abandoned; their late ABORTED broadcasts are not about the current install. */
+    private val abandonedSessionIds: MutableSet<Int> = java.util.Collections.synchronizedSet(HashSet())
+
+    private val main by lazy { Handler(Looper.getMainLooper()) }
 
     private val _events = MutableSharedFlow<ApkInstallEvent>(extraBufferCapacity = 4)
     val events: SharedFlow<ApkInstallEvent> = _events
@@ -178,10 +196,59 @@ object ApkInstall {
     internal fun wasSessionConfirmed(sessionId: Int): Boolean =
         sessionId >= 0 && confirmedSessionId == sessionId
 
-    /** Android 8 asks the user to let each app install packages. */
+    /** Records that [sessionId] answered; false when it is a session this app already abandoned. */
+    internal fun answered(sessionId: Int): Boolean {
+        if (sessionId in abandonedSessionIds) return false
+        if (sessionId == unansweredSessionId) unansweredSessionId = -1
+        return true
+    }
+
+    /**
+     * Android 8 asks the user to let each app install packages. Before it one global 未知来源 switch
+     * decides: off, the system installer refuses the APK with the ROM's own words (a Skyworth 5.1 TV
+     * sends the user to the maker's website, #1054), so the update asks for the switch first (#1065).
+     */
     fun allowed(context: Context): Boolean =
-        Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            @Suppress("DEPRECATION")
+            runCatching { Settings.Secure.getInt(context.contentResolver, Settings.Secure.INSTALL_NON_MARKET_APPS, 1) != 0 }.getOrDefault(true)
+        } else {
             runCatching { context.packageManager.canRequestPackageInstalls() }.getOrDefault(true)
+        }
+
+    /** Whether the app's activity is off screen; set by [MainActivity] (#1065). */
+    @Volatile
+    private var inBackground = false
+
+    /** The installer screen waiting for the app to come back on screen. */
+    @Volatile
+    private var deferredLaunch: Intent? = null
+
+    fun onAppBackground() {
+        inBackground = true
+    }
+
+    /** Opens the installer screen an off-screen install could not open, from the activity now on screen. */
+    fun onAppForeground(activity: Context) {
+        inBackground = false
+        val intent = deferredLaunch ?: return
+        deferredLaunch = null
+        runCatching { activity.startActivity(intent) }.onFailure { Log.w(TAG, "deferred installer screen failed", it) }
+    }
+
+    /**
+     * Opens [intent], an installer screen. Android 10+ silently drops an activity start from an app
+     * that is off screen, as when a download finishes after the user left (HyperOS on a Xiaomi
+     * 22041216C never showed the confirmation, #1065): such a start waits for [onAppForeground].
+     */
+    internal fun launch(context: Context, intent: Intent, sdkInt: Int = Build.VERSION.SDK_INT) {
+        if (sdkInt >= Build.VERSION_CODES.Q && inBackground) {
+            Log.i(TAG, "app off screen, installer screen waits for it: ${intent.action}")
+            deferredLaunch = intent
+            return
+        }
+        context.startActivity(intent)
+    }
 
     fun start(context: Context, apk: File): ApkInstallResult {
         val archiveErr = validateApkArchive(
@@ -194,7 +261,8 @@ object ApkInstall {
             return ApkInstallResult.Failed(archiveErr)
         }
         return try {
-            installViaSession(context, apk)
+            val sessionId = installViaSession(context, apk)
+            main.postDelayed({ fallBackIfUnanswered(context, sessionId, apk) }, COMMIT_ANSWER_TIMEOUT_MS)
             ApkInstallResult.SessionCommitted
         } catch (t: Throwable) {
             Log.w(TAG, "PackageInstaller.Session failed, falling back to ACTION_VIEW", t)
@@ -213,14 +281,41 @@ object ApkInstall {
         info?.packageName
     }.getOrNull()
 
-    private fun installViaSession(context: Context, apk: File) {
+    /**
+     * The #975 watchdog, on the main thread like [ApkInstallReceiver]: a session still silent after
+     * [COMMIT_ANSWER_TIMEOUT_MS] is abandoned and the APK goes to the ACTION_VIEW installer instead.
+     */
+    private fun fallBackIfUnanswered(context: Context, sessionId: Int, apk: File) {
+        if (unansweredSessionId != sessionId) return
+        unansweredSessionId = -1
+        Log.w(TAG, "session $sessionId gave no status in ${COMMIT_ANSWER_TIMEOUT_MS}ms, falling back to ACTION_VIEW")
+        abandon(context.packageManager.packageInstaller, sessionId)
+        emitEvent(
+            when (val fb = startViaActionView(context, apk)) {
+                is ApkInstallResult.Failed -> ApkInstallEvent.Failed("系统安装程序没有响应，备用安装方式也失败：${fb.message}")
+                else -> ApkInstallEvent.PendingUserAction
+            },
+        )
+    }
+
+    private fun abandon(installer: PackageInstaller, sessionId: Int) {
+        abandonedSessionIds += sessionId
+        runCatching { installer.abandonSession(sessionId) }
+            .onFailure { Log.w(TAG, "abandonSession($sessionId) failed", it) }
+    }
+
+    /** Returns the committed session's id. */
+    private fun installViaSession(context: Context, apk: File): Int {
         val installer = context.packageManager.packageInstaller
+        // Sessions a silent ROM left sealed and committed pile up across attempts (#975).
+        runCatching { installer.mySessions }.getOrDefault(emptyList()).forEach { abandon(installer, it.sessionId) }
         val length = apk.length()
         val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
             setSize(length)
             setAppPackageName(context.packageName)
         }
         val sessionId = installer.createSession(params)
+        abandonedSessionIds -= sessionId
         try {
             installer.openSession(sessionId).use { session ->
                 session.openWrite("update.apk", 0, length).use { out ->
@@ -235,12 +330,14 @@ object ApkInstall {
                 val flags = PendingIntent.FLAG_UPDATE_CURRENT or
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
                 val pi = PendingIntent.getBroadcast(context, sessionId, callback, flags)
+                unansweredSessionId = sessionId
                 session.commit(pi.intentSender)
             }
         } catch (t: Throwable) {
-            runCatching { installer.abandonSession(sessionId) }
+            abandon(installer, sessionId)
             throw t
         }
+        return sessionId
     }
 
     internal fun startViaActionView(context: Context, apk: File): ApkInstallResult {
@@ -255,7 +352,7 @@ object ApkInstall {
             val intent = Intent(Intent.ACTION_VIEW)
                 .setDataAndType(uri, "application/vnd.android.package-archive")
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            context.startActivity(intent)
+            launch(context, intent)
             ApkInstallResult.StartedFallback
         } catch (_: ActivityNotFoundException) {
             ApkInstallResult.Failed("这台设备没有系统安装器，打不开安装包")
@@ -266,8 +363,10 @@ object ApkInstall {
         }
     }
 
-    internal fun permissionSettingsIntents(packageName: String): List<Intent> {
+    internal fun permissionSettingsIntents(packageName: String, sdkInt: Int = Build.VERSION.SDK_INT): List<Intent> {
         val pkgUri = Uri.parse("package:$packageName")
+        // Before Android 8 the 未知来源 switch is in 安全, and app details has none.
+        if (sdkInt < Build.VERSION_CODES.O) return listOf(Intent(Settings.ACTION_SECURITY_SETTINGS), Intent(Settings.ACTION_SETTINGS))
         return listOf(
             Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, pkgUri),
             // Android 8 Leanback TvSettings often omits <data android:scheme="package"/> on its filter.
@@ -295,6 +394,7 @@ class ApkInstallReceiver : BroadcastReceiver() {
         val sessionId = intent.getIntExtra(PackageInstaller.EXTRA_SESSION_ID, -1)
         val message = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)
         val apk = intent.getStringExtra(ApkInstall.EXTRA_APK_PATH)?.let(::File)?.takeIf { it.isFile }
+        if (!ApkInstall.answered(sessionId)) return
         if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
             val confirm: Intent? = runCatching {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -305,7 +405,7 @@ class ApkInstallReceiver : BroadcastReceiver() {
                 }
             }.getOrNull()
             if (confirm != null) {
-                val launched = runCatching { context.startActivity(confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }.isSuccess
+                val launched = runCatching { ApkInstall.launch(context, confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }.isSuccess
                 if (launched) {
                     ApkInstall.markSessionConfirmed(sessionId)
                     ApkInstall.emitEvent(ApkInstallEvent.PendingUserAction)

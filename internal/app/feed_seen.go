@@ -2,7 +2,6 @@ package app
 
 import (
 	"encoding/json"
-	"log"
 	"os"
 	"path/filepath"
 )
@@ -56,7 +55,5 @@ func (a *app) keepShownInFeed(ids []string) {
 		return
 	}
 	b, _ := json.Marshal(a.feedSeen)
-	if err := writeFileAtomic(filepath.Dir(file), file, b); err != nil {
-		log.Printf("douyin: 推荐 shown not kept: %v", err)
-	}
+	a.saveInBackground(file, "feed seen", b)
 }

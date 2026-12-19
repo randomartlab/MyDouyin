@@ -25,6 +25,7 @@ const (
 	defaultDesktopBaseURL = "https://www.huya.com"
 	defaultSearchAPIURL   = "https://search.cdn.huya.com/"
 	defaultDanmakuWSURL   = "wss://cdnws.api.huya.com/"
+	defaultWUPURL         = "https://wup.huya.com"
 	huyaReferer           = "https://www.huya.com/"
 	huyaMobileReferer     = "https://m.huya.com/"
 	maxPageBytes          = 4 << 20
@@ -67,6 +68,7 @@ type Provider struct {
 	desktopBaseURL string
 	searchAPIURL   string
 	wsURL          string
+	wupURL         string
 
 	heartbeatInterval time.Duration
 	backoffBase       time.Duration
@@ -89,6 +91,7 @@ func NewProvider(client *http.Client, cookieFunc func() string) *Provider {
 		desktopBaseURL:    defaultDesktopBaseURL,
 		searchAPIURL:      defaultSearchAPIURL,
 		wsURL:             defaultDanmakuWSURL,
+		wupURL:            defaultWUPURL,
 		heartbeatInterval: 55 * time.Second,
 		backoffBase:       3 * time.Second,
 		ridCache:          make(map[string]string),

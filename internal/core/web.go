@@ -4,10 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
 	"douyin/internal/dy"
+	"douyin/internal/tiktok"
 )
 
 // Each platform's page, where a script gets the site's signing.
@@ -37,30 +42,108 @@ func (w *brokerWeb) page() string {
 }
 
 func (w *brokerWeb) run(ctx context.Context, op, js string) (WebResult, error) {
-	if o := w.e.companion(); o != nil {
-		r, err := o.WebEval(ctx, w.platform, op, w.page(), js)
-		if err == nil || w.desktopOnly() {
+	page := w.page()
+	var seeds []dy.Cookie
+	var session dy.Cookie
+	if w.platform == "douyin" {
+		seeds = w.e.seedCookies(w.platform, page)
+		for _, ck := range seeds {
+			if ck.Name == "sessionid" && ck.Value != "" {
+				session = ck
+				break
+			}
+		}
+	}
+	// A paired device can subsequently sign in on Android itself. Keep each
+	// login on the page that owns its device keys, including during refresh.
+	desktopOnly := w.platform == "douyin" && !session.LocalWeb && w.e.paired != nil && w.e.paired()
+	if o := w.e.companion(); o != nil && !session.LocalWeb {
+		if op == "eval" && session.Value != "" {
+			live, err := o.WebEval(ctx, w.platform, "cookies", page, "")
+			if err != nil {
+				return WebResult{}, err
+			}
+			if !slices.ContainsFunc(live.Cookies, func(c webCookie) bool {
+				return c.Name == "sessionid" && c.Value == session.Value
+			}) {
+				return WebResult{}, ErrNeedLogin("电脑上的抖音登录已改变，请在电脑确认登录后重新同步，或在本机网页登录")
+			}
+		}
+		r, err := o.WebEval(ctx, w.platform, op, page, js)
+		if err == nil || desktopOnly {
 			return r, err
 		}
 		if !w.e.bridge.Connected() {
 			return WebResult{}, err
 		}
 	}
-	if w.desktopOnly() {
-		return WebResult{}, ErrNeedCompanion("电脑伴侣离线：抖音的操作要在电脑上的 MyDouyin 打开时进行")
+	if desktopOnly {
+		return WebResult{}, ErrNeedCompanion("电脑伴侣离线：请打开电脑上的 MyDouyin。若要独立使用，请在「设置 → 客厅伴侣」中断开配对")
 	}
 	if !w.e.bridge.Connected() {
 		return WebResult{}, ErrNeedCompanion("此操作需要网页签名：请在电脑上打开 MyDouyin 的「客厅伴侣服务」并配对，或使用带 WebView 的电视系统")
 	}
-	return bridgeEval(ctx, w.e.bridge, w.page(), js, false)
+	if w.platform != "douyin" {
+		seeds = w.e.seedCookies(w.platform, page)
+	} else if session.LocalWeb && w.pageURL == "" {
+		// Android retains the page that completed verification under this URL.
+		// Navigating to the feed here discards its in-memory signing state.
+		page = dy.LoginURL
+	}
+	r, err := bridgeEval(ctx, w.e.bridge, page, js, false, seeds...)
+	if session.LocalWeb {
+		for i := range r.Cookies {
+			r.Cookies[i].LocalWeb = r.Cookies[i].Name == "sessionid"
+		}
+	}
+	return r, err
 }
 
-// desktopOnly is Douyin with a desktop paired: its login came from the
-// desktop, and a second Douyin page on it renews the device's signing keys,
-// which logs the session out everywhere (dy.Web); its scripts run only on
-// the desktop's page.
-func (w *brokerWeb) desktopOnly() bool {
-	return w.platform == "douyin" && w.e.paired != nil && w.e.paired()
+// dyPageHere tells whether a Douyin page read runs in this device's own
+// WebView, as brokerWeb.run picks it: a login made here, or no desktop
+// paired at all. Only then can a verification passed here help.
+func (e *env) dyPageHere() bool {
+	if e.bridge == nil || !e.bridge.Connected() {
+		return false
+	}
+	if slices.ContainsFunc(e.seedCookies("douyin", webHome["douyin"]), func(c dy.Cookie) bool {
+		return c.Name == "sessionid" && c.LocalWeb
+	}) {
+		return true
+	}
+	return e.companion() == nil && (e.paired == nil || !e.paired())
+}
+
+// Read the current profile for each local call: an import or account switch
+// can replace it while the broker and the Android page are both still alive.
+func (e *env) seedCookies(platform, page string) []dy.Cookie {
+	u, err := url.Parse(page)
+	if err != nil || u.Scheme != "https" || u.User != nil || (u.Port() != "" && u.Port() != "443") {
+		return nil
+	}
+	host, domain := strings.ToLower(u.Hostname()), platform+".com"
+	if host != domain && !strings.HasSuffix(host, "."+domain) {
+		return nil
+	}
+	var raw []byte
+	loggedIn := dy.LoggedIn
+	switch platform {
+	case "douyin":
+		raw, err = os.ReadFile(filepath.Join(e.profileDir, "cookies.json"))
+	case "tiktok":
+		raw, err = tiktok.ExportPersistedCookiesJSON()
+		loggedIn = tiktok.LoggedIn
+	default:
+		return nil
+	}
+	var cookies []dy.Cookie
+	if err != nil || json.Unmarshal(raw, &cookies) != nil || !loggedIn(cookies) {
+		return nil
+	}
+	if platform == "douyin" {
+		fixDouyinHeaderDomain(cookies)
+	}
+	return cookies
 }
 
 // bridgeEval runs js, the body of an async function, in the TV's WebView at
@@ -68,15 +151,19 @@ func (w *brokerWeb) desktopOnly() bool {
 // body returns; the app awaits it and answers it as result.value. A blank
 // page is an empty document at pageURL's origin, fetched from nowhere: the
 // WebView reaches the network without the proxy the core uses (#142).
-func bridgeEval(ctx context.Context, b *bridge, pageURL, js string, blank bool) (WebResult, error) {
+func bridgeEval(ctx context.Context, b *bridge, pageURL, js string, blank bool, seedCookies ...dy.Cookie) (WebResult, error) {
 	wrapped := "(async () => { " + js + "\n})().then(v => JSON.stringify(v === undefined ? null : v))"
 	timeout := webEvalTimeout
 	if dl, ok := ctx.Deadline(); ok {
 		timeout = time.Until(dl)
 	}
-	raw, err := b.Call(ctx, "webview.eval", map[string]any{
+	params := map[string]any{
 		"url": pageURL, "js": wrapped, "timeoutMs": timeout.Milliseconds(), "blank": blank,
-	})
+	}
+	if len(seedCookies) != 0 {
+		params["seedCookies"] = seedCookies
+	}
+	raw, err := b.Call(ctx, "webview.eval", params)
 	if err != nil {
 		return WebResult{}, err
 	}
@@ -111,6 +198,9 @@ func parseBridgeCookies(raw json.RawMessage, pageURL string) []webCookie {
 	if json.Unmarshal(raw, &cs) == nil {
 		return cs
 	}
+	// Decoding Android's []string as []webCookie leaves a zero-value
+	// element for every string, even though Unmarshal returned an error.
+	cs = nil
 	var header string
 	if json.Unmarshal(raw, &header) != nil {
 		var list []string
@@ -163,9 +253,5 @@ func (w *brokerWeb) Cookies() ([]dy.Cookie, error) {
 	if len(r.Cookies) == 0 {
 		return nil, errors.New("网页没有登录 Cookie")
 	}
-	out := make([]dy.Cookie, 0, len(r.Cookies))
-	for _, c := range r.Cookies {
-		out = append(out, dy.Cookie{Name: c.Name, Value: c.Value, Domain: c.Domain, Path: c.Path})
-	}
-	return out, nil
+	return r.Cookies, nil
 }

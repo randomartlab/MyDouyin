@@ -3,17 +3,20 @@ package livehub
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	mygonetproxy "github.com/egoist/mygo/netproxy"
 
 	"douyin/internal/bili"
+	"douyin/internal/dy"
 	"douyin/internal/live"
 )
 
@@ -25,6 +28,15 @@ type stubBiliService struct {
 	searchRooms []bili.LiveRoom
 	sentMsg     string
 	sentRoom    int64
+	following   []bili.LiveRoom
+	followErr   error
+}
+
+func (s *stubBiliService) LiveFollowing(_ context.Context, page int) ([]bili.LiveRoom, bool, error) {
+	if page > 1 {
+		return nil, false, nil
+	}
+	return s.following, false, s.followErr
 }
 
 func (s *stubBiliService) SearchLive(_ context.Context, _ string, _ int) ([]bili.LiveRoom, bool, error) {
@@ -126,7 +138,7 @@ func TestHubBiliBatchStatusesStreamAndSend(t *testing.T) {
 	if !h.CanSendDanmaku(live.PlatformBili) || h.CanSendDanmaku(live.PlatformHuya) {
 		t.Fatalf("unexpected CanSendDanmaku flags")
 	}
-	if err := h.SendDanmaku(context.Background(), live.PlatformBili, "6", "GG!"); err != nil {
+	if _, err := h.SendDanmaku(context.Background(), live.PlatformBili, "6", "GG!"); err != nil {
 		t.Fatalf("SendDanmaku: %v", err)
 	}
 	if sb.sentRoom != 6 || sb.sentMsg != "GG!" {
@@ -134,9 +146,68 @@ func TestHubBiliBatchStatusesStreamAndSend(t *testing.T) {
 	}
 }
 
+func TestHubDouyinDanmakuSendsThroughSignedInRoomPage(t *testing.T) {
+	c, err := dy.NewAt(t.TempDir(), &http.Transport{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	type call struct{ webRID, text string }
+	var calls []call
+	h, err := New(Config{Douyin: c, DouyinChat: func(_ context.Context, webRID, text string) (dy.LiveMessage, error) {
+		calls = append(calls, call{webRID, text})
+		return dy.LiveMessage{ID: 7301, User: "小明", Text: text}, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if h.CanSendDanmaku(live.PlatformDouyin) {
+		t.Fatal("a signed-out Douyin client can send")
+	}
+	if _, err := h.SendDanmaku(t.Context(), live.PlatformDouyin, "656", "你好"); !errors.Is(err, live.ErrChatSignedOut) || len(calls) != 0 {
+		t.Fatalf("signed-out send: err=%v calls=%v", err, calls)
+	}
+
+	if err := c.SaveCookies([]dy.Cookie{{Name: "sessionid", Value: "s", Domain: ".douyin.com", Path: "/"}}); err != nil {
+		t.Fatal(err)
+	}
+	if !h.CanSendDanmaku(live.PlatformDouyin) || h.CanSendDanmaku(live.PlatformHuya) || h.CanSendDanmaku(live.PlatformDouyu) {
+		t.Fatal("only signed-in Douyin should send here")
+	}
+	if _, err := h.SendDanmaku(t.Context(), live.PlatformDouyin, " ", "你好"); err == nil || len(calls) != 0 {
+		t.Fatalf("send without a room: err=%v calls=%v", err, calls)
+	}
+	msg, err := h.SendDanmaku(t.Context(), live.PlatformDouyin, " 656 ", " 你好 ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 1 || calls[0] != (call{"656", "你好"}) {
+		t.Fatalf("calls = %v", calls)
+	}
+	if msg.ID != "7301" || msg.User != "小明" || msg.Text != "你好" || msg.Platform != live.PlatformDouyin {
+		t.Fatalf("sent message = %+v", msg)
+	}
+	if _, err := h.SendDanmaku(t.Context(), live.PlatformHuya, "1", "你好"); err == nil {
+		t.Fatal("Huya send succeeded")
+	}
+
+	// Without the app's room page there is no way to sign a Douyin send.
+	bare, err := New(Config{Douyin: c})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bare.CanSendDanmaku(live.PlatformDouyin) {
+		t.Fatal("Douyin can send without a chat sender")
+	}
+}
+
 func TestHubSearchAcrossPlatformsInterleavesLiveFirst(t *testing.T) {
+	var twitchAsked atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
+		case "/gql": // Twitch out of reach
+			twitchAsked.Add(1)
+			http.Error(w, "unreachable", http.StatusBadGateway)
 		case "/huya-search":
 			_, _ = w.Write([]byte(`{"response":{"1":{"docs":[
 				{"room_id":485503,"game_nick":"<em>Doinb</em>","live_intro":"解说杯训练赛","game_name":"英雄联盟","gameLiveOn":true,"game_activityCount":230000},
@@ -166,6 +237,7 @@ func TestHubSearchAcrossPlatformsInterleavesLiveFirst(t *testing.T) {
 	}
 	h.Huya().SetSearchAPIURL(srv.URL + "/huya-search")
 	h.Douyu().WebBaseURL = srv.URL
+	h.Twitch().GQLURL = srv.URL + "/gql"
 
 	rooms, err := h.Search(context.Background(), "LOL", "")
 	if err != nil {
@@ -183,6 +255,15 @@ func TestHubSearchAcrossPlatformsInterleavesLiveFirst(t *testing.T) {
 	}
 	if rooms[0].Anchor != "Doinb" || rooms[1].Anchor != "南波儿" {
 		t.Fatalf("HTML tags were not stripped: %+v", rooms[:2])
+	}
+
+	// Twitch failed once: the next all-platform search leaves it out; asking
+	// Twitch alone still tries it.
+	if _, err := h.Search(context.Background(), "LOL", ""); err != nil || twitchAsked.Load() != 1 {
+		t.Fatalf("second search: err=%v, Twitch asked %d times", err, twitchAsked.Load())
+	}
+	if _, err := h.Search(context.Background(), "LOL", live.PlatformTwitch); err == nil || twitchAsked.Load() != 2 {
+		t.Fatalf("Twitch alone: err=%v, asked %d times", err, twitchAsked.Load())
 	}
 }
 
@@ -274,4 +355,42 @@ func TestHubLiveNetworkSmoke(t *testing.T) {
 		}(plat, rm)
 	}
 	wg.Wait()
+}
+
+// #750 / #797: Huya and Douyu send once their saved cookies carry a chat
+// login; Twitch is a provider that plays and reads chat, never sends.
+func TestHubChatAbilityByPlatform(t *testing.T) {
+	huyaCookie, douyuCookie := "", ""
+	h, err := New(Config{
+		HuyaCookies:  func() string { return huyaCookie },
+		DouyuCookies: func() string { return douyuCookie },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []live.Platform{live.PlatformHuya, live.PlatformDouyu, live.PlatformTwitch} {
+		if h.CanSendDanmaku(p) {
+			t.Errorf("%s can send signed out", p)
+		}
+	}
+	if _, err := h.SendDanmaku(t.Context(), live.PlatformHuya, "102", "hi"); !errors.Is(err, live.ErrChatSignedOut) {
+		t.Errorf("signed-out Huya send: %v", err)
+	}
+
+	huyaCookie = "yyuid=42; udb_passdata=P"
+	douyuCookie = "acf_uid=7; acf_auth=A" // the site's login, without the chat ticket
+	if !h.CanSendDanmaku(live.PlatformHuya) || h.CanSendDanmaku(live.PlatformDouyu) {
+		t.Error("Huya with a udb login sends; Douyu without acf_ltkid/acf_stk doesn't")
+	}
+	douyuCookie += "; acf_username=u7; acf_ltkid=L; acf_stk=S"
+	if !h.CanSendDanmaku(live.PlatformDouyu) {
+		t.Error("Douyu with its chat ticket sends")
+	}
+
+	if pr, ok := h.Provider(live.PlatformTwitch); !ok || pr.Platform() != live.PlatformTwitch {
+		t.Fatal("no Twitch provider")
+	}
+	if _, err := h.SendDanmaku(t.Context(), live.PlatformTwitch, "shroud", "hi"); err == nil {
+		t.Error("Twitch send should be refused")
+	}
 }

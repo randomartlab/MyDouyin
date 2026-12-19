@@ -215,7 +215,8 @@ func TestCloudFavoritesReadWriteReadback(t *testing.T) {
 		if entry["book_id"] != "7300000000000000002" || jsonText(entry["video_shelf_operate_type"]) != "0" || jsonText(entry["book_type"]) != "2" {
 			t.Errorf("shelf entry = %v", entry)
 		}
-		shelf = append(shelf, map[string]any{"video_data": map[string]any{"series_id": "7300000000000000002", "title": "乙"}, "collect_time": 1764000100000})
+		added := map[string]any{"video_data": map[string]any{"series_id": "7300000000000000002", "title": "乙"}, "collect_time": 1764000100000}
+		shelf = append([]any{added}, shelf...)
 		writeJSON(w, map[string]any{"code": 0})
 	})
 	favs, err := s.SetCloudFavorite(context.Background(), "7300000000000000002", true)
@@ -280,7 +281,7 @@ func TestCloudFavoritesContentTypeAndPagination(t *testing.T) {
 							"cover":        "https://p.example/102.jpg",
 							"content_type": ContentTypeShortPlay,
 						},
-						"collect_time": 1764000050,
+						"modify_time": 1764000300,
 					},
 				},
 			}})
@@ -291,7 +292,7 @@ func TestCloudFavoritesContentTypeAndPagination(t *testing.T) {
 				"video_shelf_info": []any{
 					// Duplicate from page 1 should be collapsed.
 					map[string]any{"series_id": "7300000000000000101", "series_title": "漫剧甲", "collect_time": 1764000100},
-					// Newer favorite missing title/cover/content_type is hydrated via fillSeries.
+					// Missing title/cover/content_type is hydrated via fillSeries.
 					map[string]any{"series_id": "7300000000000000103", "collect_time": 1764000200},
 				},
 			}})
@@ -315,15 +316,11 @@ func TestCloudFavoritesContentTypeAndPagination(t *testing.T) {
 	if len(favs) != 3 {
 		t.Fatalf("len(favs) = %d, want 3: %+v", len(favs), favs)
 	}
-	// Re-sorted by CollectedAt desc across pages: 103 (200) -> 101 (100) -> 102 (50).
-	if favs[0].Series.ID != "7300000000000000103" || favs[0].Series.Title != "漫剧丙" || favs[0].Series.ContentType != ContentTypeMotionComic {
-		t.Fatalf("favs[0] = %+v", favs[0])
-	}
-	if favs[1].Series.ID != "7300000000000000101" || favs[1].Series.ContentType != ContentTypeMotionComic {
-		t.Fatalf("favs[1] = %+v", favs[1])
-	}
-	if favs[2].Series.ID != "7300000000000000102" || favs[2].Series.ContentType != ContentTypeShortPlay {
-		t.Fatalf("favs[2] = %+v", favs[2])
+	// Neither a later modification nor a timestamp on page two changes the phone's order.
+	if favs[0].Series.ID != "7300000000000000101" || favs[0].Series.ContentType != ContentTypeMotionComic ||
+		favs[1].Series.ID != "7300000000000000102" || favs[1].Series.ContentType != ContentTypeShortPlay ||
+		favs[2].Series.ID != "7300000000000000103" || favs[2].Series.Title != "漫剧丙" || favs[2].Series.ContentType != ContentTypeMotionComic {
+		t.Fatalf("phone shelf after pagination and hydration = %+v", favs)
 	}
 
 	// Fallback video/list/v returning code: 0, data: null is treated cleanly as empty.

@@ -514,9 +514,7 @@ func TestCompanionSettingsUIModeSelectorAndClientRows(t *testing.T) {
 	}
 
 	// Clicking "去配对" on an unsaved LAN peer fills addrDraft.
-	if err := tt.Click("去配对"); err != nil {
-		t.Fatalf("click 去配对: %v", err)
-	}
+	clickScrolled(t, tt, "去配对")
 	tt.Frame()
 	if a.comp.cli.addrDraft != "192.168.1.88:43220" {
 		t.Fatalf("clicking 去配对 set addrDraft = %q, want 192.168.1.88:43220", a.comp.cli.addrDraft)

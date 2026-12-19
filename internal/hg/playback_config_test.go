@@ -337,6 +337,53 @@ func TestPlaybackConfigBoundaryRejections(t *testing.T) {
 	}
 }
 
+func TestPlaybackConfigStoreUpgradesOnlyRevisionOneDefaults(t *testing.T) {
+	pub, priv, pubB64 := generateTestEd25519Keypair(t)
+	old := PlaybackConfig{SchemaVersion: 1, Revision: 1, Routes: []PlaybackRoute{RouteV5Player, RouteVideoTab, RouteLegacy}}
+	custom := old
+	custom.FlagsHex = "0400"
+	later := old
+	later.Revision = 3
+	current := PlaybackConfig{SchemaVersion: 1, Revision: 2, Routes: []PlaybackRoute{RouteV5Player, RouteV5, RouteVideoTab, RouteLegacy}}
+	for _, tc := range []struct {
+		name         string
+		signed, want PlaybackConfig
+	}{
+		{"original", old, current},
+		{"custom", custom, custom},
+		{"later", later, later},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := SignPlaybackConfig(tc.signed, priv)
+			if err != nil {
+				t.Fatal(err)
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write(raw)
+			}))
+			defer srv.Close()
+			path := filepath.Join(t.TempDir(), playbackConfigFile)
+			store := newPlaybackConfigStore(srv.URL, pubB64, path, srv.Client())
+			got, err := store.RefreshNow(t.Context())
+			if err != nil || got.Revision != tc.want.Revision || !got.Equal(tc.want) {
+				t.Errorf("refresh = %+v, %v, want %+v", got, err, tc.want)
+			}
+			cached, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			verified, err := VerifyPlaybackConfig(cached, pub)
+			if err != nil || verified.Revision != tc.signed.Revision || !verified.Equal(tc.signed) {
+				t.Fatalf("signed cache = %+v, %v, want %+v", verified, err, tc.signed)
+			}
+			got = newPlaybackConfigStore("-", pubB64, path, nil).Current()
+			if got.Revision != tc.want.Revision || !got.Equal(tc.want) {
+				t.Errorf("restart = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestPlaybackConfigStoreStartupDiskCache(t *testing.T) {
 	_, priv, pubB64 := generateTestEd25519Keypair(t)
 

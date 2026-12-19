@@ -107,6 +107,10 @@ func TestBiliWatchLaterPlaylistPlayAllAndCardClick(t *testing.T) {
 	if !bp.hasPlaylist() || bp.playlist.pos != 0 || len(bp.playlist.queue) != 3 {
 		t.Fatalf("playlist = %+v, want 3 items at pos 0", bp.playlist)
 	}
+	if bp.drawerTab != biliDrawerTabComments {
+		t.Fatalf("watch later opened tab %d, want comments", bp.drawerTab)
+	}
+	click(t, tt, "播放列表")
 	if bp.drawerTab != biliDrawerTabPlaylist || !tt.HasText("1 / 3") {
 		t.Fatalf("drawerTab=%d texts=%q; want playlist tab showing 1 / 3", bp.drawerTab, tt.Texts())
 	}
@@ -192,6 +196,10 @@ func TestBiliFavFolderPlaylistAndPagination(t *testing.T) {
 	if bp.video.BVID != allFav[1].BVID || bp.playlist.pos != 1 {
 		t.Fatalf("active=%s pos=%d, want %s / 1", bp.video.BVID, bp.playlist.pos, allFav[1].BVID)
 	}
+	if bp.drawerTab != biliDrawerTabComments {
+		t.Fatalf("favorite opened tab %d, want comments", bp.drawerTab)
+	}
+	click(t, tt, "播放列表")
 	if !tt.HasText("收藏夹 · 学习资料") {
 		t.Fatalf("missing favorite folder header in drawer, texts=%q", tt.Texts())
 	}
@@ -203,6 +211,9 @@ func TestBiliFavFolderPlaylistAndPagination(t *testing.T) {
 	tt.Key(0, ui.KeyN)
 	tt.Frame()
 	waitUntil(t, a, tt, "moved to fav 4 from page 2", func() bool { return a.bili.player.video.BVID == allFav[3].BVID })
+	if a.bili.player.drawerTab != biliDrawerTabPlaylist {
+		t.Fatal("changing videos lost the selected playlist tab")
+	}
 	if len(a.bili.stack) != 1 {
 		t.Fatalf("stack depth = %d, want 1", len(a.bili.stack))
 	}
@@ -233,6 +244,7 @@ func TestBiliPlaylistOrderModesAutoNextAndMultiP(t *testing.T) {
 	})
 
 	a.autoNext = true
+	a.biliAutoNext = true // B 站 has its own 连播 (#949)
 	// 1. Multi-P video finishing P1 advances to P2 first, NOT the next playlist item.
 	a.biliFinish(a.bili.player, time.Minute, time.Minute)
 	waitUntil(t, a, tt, "advanced to P2", func() bool {
@@ -251,6 +263,7 @@ func TestBiliPlaylistOrderModesAutoNextAndMultiP(t *testing.T) {
 	}
 
 	// 3. Switch to Reverse mode via drawer button: stays on wl[1], next plays wl[0].
+	click(t, tt, "播放列表")
 	if err := tt.Click("倒序"); err != nil {
 		t.Fatalf("click 倒序: %v", err)
 	}

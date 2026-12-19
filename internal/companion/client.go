@@ -61,6 +61,14 @@ type Client struct {
 	wake     chan struct{} // a pairing change wakes Run from its backoff
 }
 
+// The TV pings the desktop on its event stream. A desktop that loses power
+// never closes the socket, and a read would wait minutes for TCP to give up,
+// keeping Online true while every T3 call went to it (#812).
+const (
+	clientPingEvery = 15 * time.Second
+	clientPingWait  = 10 * time.Second
+)
+
 // NewClient loads the pairings kept at path, migrating a legacy single-pairing
 // companion.json seamlessly into the saved registry.
 func NewClient(path, deviceID, deviceName string) *Client {
@@ -584,6 +592,24 @@ func (c *Client) stream(ctx context.Context, onEvent func(Event), onStatus func(
 	if wentOnline && onStatus != nil {
 		onStatus(true)
 	}
+	go func() {
+		t := time.NewTicker(clientPingEvery)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+			}
+			pctx, cancel := context.WithTimeout(ctx, clientPingWait)
+			err := conn.Ping(pctx)
+			cancel()
+			if err != nil {
+				conn.CloseNow()
+				return
+			}
+		}
+	}()
 	for {
 		_, data, err := conn.Read(ctx)
 		if err != nil {

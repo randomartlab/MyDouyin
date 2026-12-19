@@ -222,6 +222,58 @@ func TestPlaybackSpeedSettings(t *testing.T) {
 	}
 }
 
+func TestVolumeStepSetting(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "settings.json")
+	a := withRoots(&app{pages: []*page{stub("推荐", 1)}})
+	a.loadSettings(file)
+	tt := newTester(a)
+	tt.Frame()
+	tt.Key(ui.Shift, ui.KeyMinus)
+	if a.volume != .9 {
+		t.Fatalf("default volume down = %g", a.volume)
+	}
+	a.openSettings(settingsWatch)
+	tt.Frame()
+	tvClickScrolled(t, a, tt, "音量快捷键步进")
+	tt.Key(0, ui.KeyHome)
+	tt.Frame()
+	if !tt.HasText("1%") {
+		t.Fatalf("missing step readout: %q", tt.Texts())
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	for range 7 {
+		tt.Key(ui.Shift, ui.KeyMinus)
+	}
+	if a.volume != .83 || a.indicator.value != "83%" {
+		t.Fatalf("seven 1%% steps: volume %g, indicator %q", a.volume, a.indicator.value)
+	}
+	flushTestSettings(t, a)
+	next := withRoots(&app{pages: []*page{stub("推荐", 1)}})
+	next.loadSettings(file)
+	tt = newTester(next)
+	tt.Frame()
+	tt.Key(ui.Shift, ui.KeyEqual)
+	if next.volume != .84 {
+		t.Fatalf("volume up after reload = %g", next.volume)
+	}
+	flushTestSettings(t, next)
+}
+
+func TestVolumeStepBounds(t *testing.T) {
+	for _, tc := range []struct{ raw, want int }{{-1, 1}, {0, 10}, {26, 25}} {
+		file := filepath.Join(t.TempDir(), "settings.json")
+		if err := os.WriteFile(file, []byte(fmt.Sprintf(`{"volumeStepPercent":%d}`, tc.raw)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		a := &app{}
+		a.loadSettings(file)
+		if got := a.current().VolumeStepPercent; got != tc.want {
+			t.Errorf("saved step for %d = %d, want %d", tc.raw, got, tc.want)
+		}
+	}
+}
+
 // 调速步进 is chosen in 设置 → 播放 and kept for the next launch; a speed the
 // keys set between the presets shows in 倍速 as it is.
 func TestSpeedStepSetting(t *testing.T) {
@@ -281,10 +333,10 @@ func TestKeyBindingSettings(t *testing.T) {
 	tvClickScrolled(t, a, tt, "修改加速的快捷键")
 	tt.Frame()
 	tt.Key(ui.Shift, ui.KeyUnknown)
-	tt.Key(0, ui.KeyW)
+	tt.Key(ui.Shift, ui.KeySlash)
 	tt.Frame()
-	if a.keyRec == nil || !tt.HasText("W 留给了「上一个/下一个」") {
-		t.Fatalf("W while recording: %q", tt.Texts())
+	if a.keyRec == nil || !tt.HasText("Shift + / 留给了「快捷键列表」") {
+		t.Fatalf("? while recording: %q", tt.Texts())
 	}
 	tt.Key(0, ui.KeyJ)
 	tt.Frame()
@@ -734,7 +786,7 @@ func TestSettingsSingleRowModeGroupCapsules(t *testing.T) {
 		{"红果", modeGroupHongguo, "红果网络与签名"},
 		{"视频社区", modeGroupVideo, "B 站空降助手"},
 		{"影视剧集", modeGroupVOD, "MyTV 片源"},
-		{"聚合直播", modeGroupLive, "四平台直播状态"},
+		{"聚合直播", modeGroupLive, "五平台直播状态"},
 		{"阅读听书", modeGroupRead, "番茄小说（MyFanqie）"},
 	}
 
@@ -824,6 +876,34 @@ func TestSettingsDecoupledHongguoMyTVAndCoexistingShortAccounts(t *testing.T) {
 	tt.Frame()
 	if !tt.HasText("MyTV 高级 · TMDB 与安卓源引擎") || tt.HasText("红果签名服务地址") || tt.HasText("红果匿名设备") {
 		t.Fatalf("MyTV page coupling check failed: %q", tt.Texts())
+	}
+}
+
+func TestSettingsTrayHints(t *testing.T) {
+	defer setUILang("")
+	for _, lang := range []string{"", langEnglish} {
+		setUILang(lang)
+		a := withRoots(&app{pages: []*page{stub("推荐", 1)}, c: &dy.Client{}})
+		a.openSettings(settingsLook)
+		a.settingsQuery = "托盘"
+		tt := newTester(a)
+		tt.Frame()
+		for _, note := range []string{
+			"关窗后应用留在托盘，默认暂停播放。点击托盘图标恢复窗口，右键可退出",
+			"最小化时可按设置暂停或打开小窗。缩到托盘后，任务栏图标会隐藏，第三方 Dock 也可能不再显示窗口",
+			"适合听音乐。关闭或最小化到托盘后继续在后台播放，不会自动暂停或打开小窗",
+		} {
+			want := note
+			if lang == langEnglish {
+				want = enText[note]
+				if want == "" || hasHan(want) {
+					t.Fatalf("missing English translation for %q", note)
+				}
+			}
+			if !tt.HasText(want) {
+				t.Errorf("language %q missing tray hint %q in %q", lang, want, tt.Texts())
+			}
+		}
 	}
 }
 
@@ -1141,5 +1221,30 @@ func TestSettingsLoadFailureDoesNotClobberExistingFile(t *testing.T) {
 	b.loadSettings(file)
 	if !b.autoNext || b.orbit.theme != "dark" || b.volume != 0.66 {
 		t.Fatalf("unreadable primary did not recover from backup: autoNext=%v theme=%q volume=%v", b.autoNext, b.orbit.theme, b.volume)
+	}
+}
+
+func TestSaveSettingsTimerDoesNotRecreateRemovedDir(t *testing.T) {
+	origDelay := settingsSaveDelay
+	settingsSaveDelay = 20 * time.Millisecond
+	t.Cleanup(func() { settingsSaveDelay = origDelay })
+
+	parent := t.TempDir()
+	root := filepath.Join(parent, "case")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(root, "Douyin", "settings.json")
+	a := withRoots(&app{pages: []*page{stub("推荐", 1)}, settingsFile: file})
+	a.autoNext = true
+	a.saveSettings()
+
+	if err := os.RemoveAll(root); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(80 * time.Millisecond)
+
+	if _, err := os.Stat(root); !os.IsNotExist(err) {
+		t.Fatalf("debounced save recreated removed directory %s (stat err=%v)", root, err)
 	}
 }

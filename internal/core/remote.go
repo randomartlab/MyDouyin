@@ -35,6 +35,7 @@ func (c *Core) remoteRoutes() http.Handler {
 		// The TV shows that the scan reached it (#306).
 		c.env.events.Emit(EvToast, map[string]string{"message": "手机已连接扫码助手", "level": "info"})
 	})
+	mux.HandleFunc("GET /remote/diagnostics", c.serveRemoteDiagnosticsHTML)
 	h := func(pattern string, fn func(r *http.Request) (any, error)) {
 		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
 			if !c.remoteAuthorized(r) {
@@ -44,6 +45,7 @@ func (c *Core) remoteRoutes() http.Handler {
 			c.handle(fn)(w, r)
 		})
 	}
+	h("GET /remote/api/diagnostics", c.remoteDiagnostics)
 	h("GET /remote/api/modes", c.usingModes(c.listModes))
 	h("GET /api/v1/modes", c.usingModes(c.listModes))
 	h("POST /remote/api/search", c.remoteSearch)

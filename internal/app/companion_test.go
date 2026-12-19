@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 	"douyin/internal/fq"
 	"douyin/internal/tiktok"
 	"douyin/internal/tvbox"
+	"douyin/internal/yt"
 )
 
 // Turning on 客厅伴侣服务 serves a TV that pairs by the code shown: it gets
@@ -57,6 +59,99 @@ func TestCompanionServiceServesAPairedTV(t *testing.T) {
 	a.setCompanion(false, false)
 	if a.comp.srv != nil || a.current().Companion {
 		t.Fatal("service still on")
+	}
+}
+
+type companionYTService struct {
+	stubYTService
+	home []string
+}
+
+func (s *companionYTService) HomeSigning(context.Context) (yt.PageSigning, error) {
+	if len(s.home) == 0 {
+		return yt.PageSigning{}, nil
+	}
+	name := s.home[0]
+	s.home = s.home[1:]
+	if name == "" {
+		return yt.PageSigning{}, errors.New("home unavailable")
+	}
+	return yt.PageSigning{
+		BgChallenge: &yt.BotGuardChallenge{Program: name, GlobalName: "vm", InterpreterJS: "script"},
+		YTCfgRaw:    `{"page":"` + name + `"}`,
+	}, nil
+}
+
+func (*companionYTService) WaaCreate(context.Context) (*yt.BotGuardChallenge, error) {
+	return &yt.BotGuardChallenge{Program: "waa", GlobalName: "vm", InterpreterJS: "script"}, nil
+}
+
+type companionYTPage struct{ program string }
+
+func (p *companionYTPage) EvalContext(_ context.Context, js string) (any, error) {
+	if strings.Contains(js, "document.readyState") {
+		return "ready", nil
+	}
+	if _, args, ok := strings.Cut(js, "const args = "); ok {
+		var snap struct{ Program, GlobalName, InterpJS, YTCfg string }
+		if err := json.NewDecoder(strings.NewReader(args)).Decode(&snap); err != nil {
+			return nil, err
+		}
+		if snap.GlobalName != "vm" || snap.InterpJS != "script" || (snap.Program != "waa" && snap.YTCfg != `{"page":"`+snap.Program+`"}`) {
+			return nil, errors.New("mismatched BotGuard challenge and ytcfg")
+		}
+		p.program = snap.Program
+		return `{"ok":true,"bgResp":"snapshot"}`, nil
+	}
+	out, _ := json.Marshal(map[string]any{"ok": true, "tok": []byte(p.program)})
+	return string(out), nil
+}
+
+func TestCompanionYTPageSigning(t *testing.T) {
+	watch := companion.YTPrepareRequest{VideoID: "v", ServerABRURL: "https://example.org/play",
+		BgChallenge: &companion.YTBgChallenge{Program: "watch", GlobalName: "vm", InterpreterJS: "script"},
+		YTCfgRaw:    `{"page":"watch"}`}
+	legacy := companion.YTPrepareRequest{VideoID: watch.VideoID, ServerABRURL: watch.ServerABRURL}
+	mint := companion.YTPrepareRequest{VideoID: watch.VideoID}
+	for _, tc := range []struct {
+		name string
+		home []string
+		reqs []companion.YTPrepareRequest
+		want []string
+	}{
+		{"watch", []string{"fresh"}, []companion.YTPrepareRequest{watch, mint, mint}, []string{"watch", "fresh", "fresh"}},
+		{"legacy", []string{"home", "fresh"}, []companion.YTPrepareRequest{legacy, mint, legacy}, []string{"home", "fresh", "fresh"}},
+		{"outage", []string{"", "home"}, []companion.YTPrepareRequest{legacy, legacy}, []string{"waa", "home"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := &app{posted: make(chan func()), yt: &ytApp{svc: &companionYTService{home: tc.home}}}
+			p := &companionYTPage{}
+			a.ytWeb.a = a
+			a.ytWeb.v = &ytSigningView{Page: func() ytSigningPage { return p }, Destroy: func() {}}
+			go func() {
+				for fn := range a.posted {
+					fn()
+				}
+			}()
+			defer close(a.posted)
+			defer a.call(a.ytWeb.destroy)
+			srv := companion.NewServer(companion.ServerConfig{StateDir: t.TempDir()}, a.companionHandlers())
+			if err := srv.Start(); err != nil {
+				t.Fatal(err)
+			}
+			defer srv.Close()
+			code, _ := srv.NewCode()
+			tv := companion.NewClient(filepath.Join(t.TempDir(), "pair.json"), "tv", "TV")
+			if _, err := tv.Pair(t.Context(), "127.0.0.1", srv.Port(), code); err != nil {
+				t.Fatal(err)
+			}
+			for i, req := range tc.reqs {
+				got, err := tv.YTPrepare(t.Context(), req)
+				if err != nil || string(got.PoToken) != tc.want[i] {
+					t.Fatalf("request %d signed with %q, want %q, err=%v", i, got.PoToken, tc.want[i], err)
+				}
+			}
+		})
 	}
 }
 
@@ -277,5 +372,53 @@ func TestCompanionExportIncludesProtectedTikTokCookies(t *testing.T) {
 	// Exporting to TV must never write plaintext cookies.json to desktop disk.
 	if _, err := os.Stat(plainPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("companion export created plaintext TikTok/cookies.json on disk: stat err = %v", err)
+	}
+}
+
+// Every Douyin account kept on the desktop goes with its export, each with
+// its own session's login, so a phone synced from it can switch between
+// them (#787). An account whose login ended stays behind.
+func TestCompanionExportIncludesEveryDouyinAccount(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", home)
+	root, err := os.UserConfigDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	accounts := dy.Accounts{Current: "", List: []dy.Account{
+		{Session: "", SecUID: "sec-a", Name: "Alice"},
+		{Session: "acc-2", SecUID: "sec-b", Name: "Bob", Avatar: "https://p.example/b.jpg"},
+		{Session: "acc-3", SecUID: "sec-c", Name: "Gone"},
+	}}
+	raw, _ := json.Marshal(accounts)
+	if err := os.MkdirAll(filepath.Join(root, "Douyin"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "Douyin", "accounts.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := douyinAccountCookies
+	douyinAccountCookies = func(session string) ([]dy.Cookie, error) {
+		if session == "acc-3" {
+			return []dy.Cookie{{Name: "ttwid", Value: "x"}}, nil
+		}
+		return []dy.Cookie{{Name: "sessionid", Value: "sess-" + session}}, nil
+	}
+	t.Cleanup(func() { douyinAccountCookies = old })
+
+	exp, err := companionExport(context.Background(), []string{companion.PartSessions})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logins []dy.SavedLogin
+	for _, f := range exp.Files {
+		if f.Path == "Douyin/"+dy.LoginsFile {
+			logins = dy.ParseLogins(f.Data)
+		}
+	}
+	if len(logins) != 2 || logins[0].SecUID != "sec-a" || dy.SessionOf(logins[0].Cookies) != "sess-" ||
+		logins[1].Name != "Bob" || logins[1].Avatar != "https://p.example/b.jpg" || dy.SessionOf(logins[1].Cookies) != "sess-acc-2" {
+		t.Fatalf("exported logins %+v", logins)
 	}
 }

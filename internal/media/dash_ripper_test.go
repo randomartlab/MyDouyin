@@ -308,6 +308,57 @@ func TestDASHAccelHedgesStraggler(t *testing.T) {
 	}
 }
 
+func TestDASHAccelSplitAudioWhileVideoIsSlow(t *testing.T) {
+	t.Parallel()
+	video, vi, vx := buildBigDASHVideo(1, 3<<20)
+	_, audio, _, _, ai, ax := buildSynthDASHFiles()
+	var slow atomic.Bool
+	unblock := make(chan struct{})
+	v, requests := accelHost(t, video, func(w http.ResponseWriter, r *http.Request) bool {
+		if slow.Load() {
+			select {
+			case <-unblock:
+			case <-r.Context().Done():
+			}
+		}
+		return false
+	})
+	a, _ := accelHost(t, audio, nil)
+	accel := NewDASHAccel(DASHAccelConfig{})
+	defer accel.Close()
+	p, err := newDASHPlan(t.Context(), v.Client(), &DASHSource{
+		Video:          DASHTrack{URLs: []string{v.URL}, InitRange: vi, IndexRange: vx},
+		Audio:          &DASHTrack{URLs: []string{a.URL}, InitRange: ai, IndexRange: ax},
+		ForceMuxedFMP4: true,
+		Accel:          accel,
+	}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := len(requests.list())
+	slow.Store(true)
+	done := make(chan int, 1)
+	go func() {
+		w := httptest.NewRecorder()
+		p.serve(t.Context(), w, httptest.NewRequest("GET", "/vseg_0.m4s", nil), "vseg_0.m4s")
+		done <- w.Code
+	}()
+	defer func() {
+		close(unblock)
+		if code := <-done; code != http.StatusOK {
+			t.Errorf("video returned HTTP %d", code)
+		}
+	}()
+	waitFor(t, "parallel video requests", func() bool { return len(requests.list())-before >= accelDefaultConns-1 })
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	w := httptest.NewRecorder()
+	p.serve(ctx, w, httptest.NewRequest("GET", "/audio.ts", nil), "audio.ts")
+	if w.Code != http.StatusOK || w.Body.Len() == 0 {
+		t.Fatalf("audio blocked behind %d video requests: HTTP %d", len(requests.list())-before, w.Code)
+	}
+}
+
 // After the player reads a video subsegment, the next ones are fetched
 // before it asks; asking then costs no request upstream. A seek drops what
 // was fetched behind it, and a closed accelerator fetches nothing ahead.
@@ -366,6 +417,43 @@ func TestDASHAccelFetchesAheadOfPlayer(t *testing.T) {
 	}
 }
 
+func TestDASHAccelSeekReleasesSlowPrefetch(t *testing.T) {
+	t.Parallel()
+	file, initR, idxR := buildBigDASHVideo(6, 32<<10)
+	_, idxEnd, _ := ParseByteRange(idxR)
+	segSize := (int64(len(file)) - idxEnd - 1) / 6
+	var waiting atomic.Bool
+	srv, _ := accelHost(t, file, func(w http.ResponseWriter, r *http.Request) bool {
+		var start int64
+		fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-", &start)
+		if start < idxEnd+1+segSize || start >= idxEnd+1+5*segSize {
+			return false
+		}
+		waiting.Store(true)
+		<-r.Context().Done()
+		return true
+	})
+	accel := NewDASHAccel(DASHAccelConfig{Conns: 1})
+	defer accel.Close()
+	p, err := newDASHPlan(t.Context(), srv.Client(), &DASHSource{
+		Video:          DASHTrack{URLs: []string{srv.URL}, InitRange: initR, IndexRange: idxR},
+		ForceMuxedFMP4: true,
+		Accel:          accel,
+	}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.muxedSegment(t.Context(), 0); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "prefetch after segment 0", waiting.Load)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if _, err := p.muxedSegment(ctx, 5); err != nil {
+		t.Fatalf("seek waited for skipped segments: %v", err)
+	}
+}
+
 // The player's requests never queue behind fetches ahead: those hold at
 // most half the connections, and a free one goes to the player first.
 func TestDASHAccelSlotsServePlayerFirst(t *testing.T) {
@@ -373,13 +461,13 @@ func TestDASHAccelSlotsServePlayerFirst(t *testing.T) {
 	s := &slotPool{free: 2, bgCap: 1}
 	var bg atomic.Bool
 	ctx := context.Background()
-	releaseBG, err := s.acquire(ctx, &bg)
+	releaseBG, err := s.acquire(ctx, &bg, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	waiting := make(chan struct{})
 	go func() {
-		release, err := s.acquire(ctx, &bg) // over bgCap: waits
+		release, err := s.acquire(ctx, &bg, false) // over bgCap: waits
 		if err == nil {
 			close(waiting)
 			release()
@@ -387,7 +475,7 @@ func TestDASHAccelSlotsServePlayerFirst(t *testing.T) {
 	}()
 	quick, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
-	releaseFG, err := s.acquire(quick, nil)
+	releaseFG, err := s.acquire(quick, nil, false)
 	if err != nil {
 		t.Fatalf("the player waited behind fetches ahead: %v", err)
 	}
@@ -446,5 +534,51 @@ func TestDASHAccelHTTPSBaseClientSpeaksHTTP11(t *testing.T) {
 	resp.Body.Close()
 	if resp.ProtoMajor != 2 {
 		t.Errorf("base client negotiated HTTP/%d after accel cloned it, want HTTP/2", resp.ProtoMajor)
+	}
+}
+
+func TestDASHAccelWarmRanking(t *testing.T) {
+	data := accelBlob(2<<20, 916)
+	var blocked atomic.Bool
+	fast, hits := accelHost(t, data, func(w http.ResponseWriter, r *http.Request) bool {
+		if blocked.Load() {
+			w.WriteHeader(http.StatusForbidden)
+			return true
+		}
+		return false
+	})
+	backup, fallback := accelHost(t, data, nil)
+	unknown, probes := accelHost(t, data, nil)
+	urls := []string{unknown.URL, backup.URL, fast.URL}
+	hosts := urlHosts(urls)
+	src := &ripSource{urls: urls, hosts: hosts}
+	cfg := DASHAccelConfig{Nodes: map[string]DASHNodeStat{hosts[2]: {Mbps: 0.5}, hosts[1]: {Mbps: 0.01}}}
+	a := NewDASHAccel(cfg)
+	defer a.Close()
+	read := func(a *DASHAccel) {
+		t.Helper()
+		var out bytes.Buffer
+		err := a.rip(t.Context(), src, 0, int64(len(data)-1), nil, func(b []byte) error { _, err := out.Write(b); return err })
+		if err != nil || !bytes.Equal(out.Bytes(), data) {
+			t.Fatalf("read %d bytes: %v", out.Len(), err)
+		}
+	}
+	read(a)
+	if len(hits.list()) == 0 || len(fallback.list()) != 0 || len(probes.list()) != 0 {
+		t.Fatal("warm start probed other hosts")
+	}
+	blocked.Store(true)
+	read(a)
+	if len(fallback.list()) == 0 || len(probes.list()) != 0 || !a.Stats().Nodes[0].Failed {
+		t.Fatal("failed host did not yield to ranked backup")
+	}
+	blocked.Store(false)
+	before := len(hits.list())
+	cfg.Preferred = hosts[1]
+	pinned := NewDASHAccel(cfg)
+	defer pinned.Close()
+	read(pinned)
+	if len(hits.list()) != before || len(probes.list()) != 0 {
+		t.Fatal("manual preference ignored")
 	}
 }

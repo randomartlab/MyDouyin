@@ -79,6 +79,49 @@ func PlayableStreams(pb Playback) []Stream {
 	return usable
 }
 
+// PreferredDefinition applies a saved resolution within the preferred codec.
+// A manual player choice goes straight to OrderedStreams instead.
+func PreferredDefinition(pb Playback, limit int, legacyHEVC bool) string {
+	if limit == 0 && !legacyHEVC {
+		return ""
+	}
+	streams := OrderedStreams(pb, "", true)
+	if len(streams) == 0 {
+		return ""
+	}
+	avc := isH264Codec(streams[0].Codec)
+	if limit == 0 {
+		if avc {
+			return ""
+		}
+		// Leave headroom for HEVC on pre-N TVs (#734, #735).
+		limit = 540
+	}
+	var best int
+	var definition string
+	for _, s := range streams {
+		if isH264Codec(s.Codec) != avc {
+			break
+		}
+		name := strings.TrimSpace(s.Definition)
+		if name == "" {
+			name = strings.TrimSpace(s.Quality)
+		}
+		resolution := leadingDigits(name)
+		if resolution == 0 {
+			resolution = min(s.Width, s.Height)
+		}
+		if name == "" || resolution <= 0 {
+			continue
+		}
+		// Prefer the highest at or below the limit, otherwise the smallest above it.
+		if best == 0 || (best > limit && resolution < best) || (resolution <= limit && resolution > best) {
+			best, definition = resolution, name
+		}
+	}
+	return definition
+}
+
 // OrderedStreams returns playable streams in preference order: the quality
 // match (if any) first, then the rest highest quality first with H.264
 // preferred when preferH264 is set. Each entry preserves its own mirror URLs

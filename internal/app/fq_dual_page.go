@@ -70,6 +70,7 @@ type fqBookBlock struct {
 	wordCount    int
 	lastLineEndX float32
 	lastLineMidY float32
+	imageH       float32 // the picture's height, for a picture's empty paragraph
 }
 
 type fqBookPage struct {
@@ -337,6 +338,17 @@ func buildFQBookLayout(rd *fqReaderState, nb fqNeighborInfo, geom fqDualGeometry
 	for i, p := range rd.trimmedParas {
 		if p == "" {
 			emptyH := fontSize * 0.5
+			var imgH float32
+			if im, ok := ch.Images[i]; ok {
+				_, imgH = fqReaderImageSize(im, textW, colH-paraGap)
+				// A picture a little too tall for what is left of the page
+				// shrinks to fit (a cover under its chapter title) rather
+				// than leave the page empty.
+				if left := remH - paraGap; imgH > left && left >= imgH*0.6 {
+					_, imgH = fqReaderImageSize(im, textW, left)
+				}
+				emptyH = imgH + paraGap
+			}
 			if remH < emptyH && len(curBlocks) > 0 {
 				flushProsePage()
 			}
@@ -349,6 +361,7 @@ func buildFQBookLayout(rd *fqReaderState, nb fqNeighborInfo, geom fqDualGeometry
 				paraIdx:    i,
 				firstSlice: true,
 				lastSlice:  true,
+				imageH:     imgH,
 			})
 			remH -= emptyH
 			continue
@@ -668,7 +681,7 @@ func (a *app) fqReaderSyncDualLayout(c *ui.Context, f *fqApp, rd *fqReaderState,
 	ttsBarOpen := a.fqTTSActiveForReader(f, rd)
 	geom := computeFQDualGeometry(bodyW, stageH, a.fqPageWidthValue(), bubblesAllowed, ttsBarOpen)
 
-	effectiveFont := rd.fontFamily
+	effectiveFont := a.fqBodyFont(rd)
 	if effectiveFont == "" {
 		if th := c.Theme(); th != nil {
 			effectiveFont = th.Font
@@ -833,6 +846,9 @@ func (a *app) fqReaderDualBody(c *ui.Context, f *fqApp, rd *fqReaderState, rp fq
 			rightIdx := leftIdx + 1
 
 			a.fqReaderDualLeaf(c, f, rd, rp, nb, layout, leftIdx, totalPages, false, fontSize, lineH)
+			if rd.chapter != ch || rd.bookLayout != layout {
+				return // a button on the left page (重新加载, 下一章) replaced the chapter; the next frame draws it
+			}
 			a.fqReaderDualSpine(c, rp, layout.spineGap)
 			if rightIdx < totalPages {
 				a.fqReaderDualLeaf(c, f, rd, rp, nb, layout, rightIdx, totalPages, true, fontSize, lineH)
@@ -877,7 +893,7 @@ func (a *app) fqReaderDualLeaf(c *ui.Context, f *fqApp, rd *fqReaderState, rp fq
 	selColor := rp.accent.Alpha(0.28)
 	highlightActive := rd.searchOpen && !rd.searchBookMode && len(rd.matches) > 0 && len(rd.paraMatchRange) == len(rd.trimmedParas)
 	ttsPara, ttsHighlighted := a.fqTTSHighlightPara(f, rd)
-	customFont := rd.fontFamily
+	customFont := a.fqBodyFont(rd)
 	shapeFont := fqFirstNonEmpty(customFont, layout.key.fontFamily)
 	selectable := !ch.FontUnmapped && !rd.autoRead.active && a.fqTapTurnValue() == fqTapTurnOff
 	indentOn := !rd.noIndent
@@ -933,6 +949,11 @@ func (a *app) fqReaderDualLeaf(c *ui.Context, f *fqApp, rd *fqReaderState, rp fq
 						row := ui.Box(c.Key(fmt.Sprintf("ps:%d:%d:%d", b.paraIdx, b.byteStart, bi))).
 							Padding(0, bubbleGutter, bottomPad, 0)
 						if p == "" {
+							if im, ok := ch.Images[b.paraIdx]; ok && b.imageH > 0 {
+								w, h := fqReaderImageSize(im, layout.textW, b.imageH)
+								row.Children(func() { a.fqReaderImage(c, f, rp, im, w, h) })
+								continue
+							}
 							row.Height(fontSize * 0.5)
 							continue
 						}
@@ -986,6 +1007,21 @@ func (a *app) fqReaderDualLeaf(c *ui.Context, f *fqApp, rd *fqReaderState, rp fq
 						}
 
 						row.Children(func() {
+							if offs := rd.inlineAt[b.paraIdx]; len(offs) > 0 {
+								shown, prefix := sliceText, 0
+								if sliceIndent {
+									shown, prefix = "\u3000\u3000"+sliceText, len("\u3000\u3000")
+								}
+								var at []int
+								var pics []fq.ChapterImage
+								for k, off := range offs {
+									if off >= sliceStart && off < sliceEnd && k < len(ch.InlineImages[b.paraIdx]) {
+										at = append(at, prefix+off-sliceStart)
+										pics = append(pics, ch.InlineImages[b.paraIdx][k])
+									}
+								}
+								a.fqReaderInlinePictures(c, f, shown, at, pics, ui.Font{Family: shapeFont, Size: fontSize, LineHeight: lineH}, layout.textW)
+							}
 							if isTTSPara || isCommentPara {
 								shown := sliceText
 								if sliceIndent {
@@ -1008,7 +1044,9 @@ func (a *app) fqReaderDualLeaf(c *ui.Context, f *fqApp, rd *fqReaderState, rp fq
 									}
 									stripH := min(max(fontSize+4, ln.Rect.H-3), fontSize*1.40)
 									stripTop := ln.Rect.Y + (ln.Rect.H-stripH)*0.5
-									ui.Box(c).Absolute().
+									// Absolute children paint over the flow; -1 keeps the
+									// strip under the glyphs and their selection hits.
+									ui.Box(c).Absolute().ZIndex(-1).
 										Left(startX - fqDualHighlightPadX).
 										Top(stripTop).
 										Width((endX - startX) + 2*fqDualHighlightPadX).
@@ -1058,8 +1096,8 @@ func (a *app) fqReaderDualHeader(c *ui.Context, rd *fqReaderState, rp fqReaderPa
 		}
 		if strings.TrimSpace(ch.Title) != "" {
 			t := rawText(c, ch.Title).FontSize(fontSize + 7).FontWeight(700).TextColor(rp.strong).LineHeight(1.32)
-			if rd.fontFamily != "" {
-				t.Font(rd.fontFamily)
+			if family := a.fqBodyFont(rd); family != "" {
+				t.Font(family)
 			}
 			if selectable {
 				t.Selectable().SelectionColor(selColor)
@@ -1092,16 +1130,7 @@ func (a *app) fqReaderDualHeader(c *ui.Context, rd *fqReaderState, rp fqReaderPa
 }
 
 func (a *app) fqReaderDualLockedCard(c *ui.Context, rd *fqReaderState, rp fqReaderPalette, ch *fq.ChapterContent) {
-	isPaid := ch.LockReason == fq.LockReasonPaid || ch.PaidPublication || ch.PaidStory
-	title := "试读结束"
-	if len(rd.trimmedParas) == 0 {
-		title = "受限章节"
-	}
-	body := "默认阅读通道暂不可用，当前已回退网页试读；可点击重新加载，或登录 SVIP 网页账号 / 配置外部解析"
-	if isPaid {
-		title = "付费章节"
-		body = "当前为付费章节，仅支持阅读已授权内容"
-	}
+	title, body, isPaid := a.fqLockedCopy(rd, ch)
 	ui.Column(c.Key("fq-rd-locked")).Padding(14, 16).Gap(9).Radius(12).AlignItems(ui.Center).
 		Background(rp.chrome).Border(1, rp.accent.Alpha(0.28)).Children(func() {
 		ui.Box(c).Size(32, 32).Radius(16).Center().Background(rp.accent.Alpha(0.12)).Children(func() {
@@ -1110,17 +1139,7 @@ func (a *app) fqReaderDualLockedCard(c *ui.Context, rd *fqReaderState, rp fqRead
 		ui.Text(c, tl(title)).FontSize(14).FontWeight(700).TextColor(rp.strong)
 		ui.Text(c, tl(body)).FontSize(12).LineHeight(1.48).TextColor(rp.muted).TextAlign(ui.Center).MaxWidth(420)
 		ui.Row(c).Gap(8).Justify(ui.Center).AlignItems(ui.Center).Wrap().Children(func() {
-			if fqReaderPrimaryBtn(c.Key("fq-rd-lock-login"), rp, iconUser, "登录网页账号").HandleInput(fqShieldPointer).Clicked() {
-				a.fqOpenAuthDialog()
-			}
-			if !isPaid {
-				if fqReaderOutlineBtn(c.Key("fq-rd-lock-src"), rp, iconLayers, "配置外部解析 / 书源").HandleInput(fqShieldPointer).Clicked() {
-					a.fqOpenSourcesDialog()
-				}
-			}
-			if fqReaderOutlineBtn(c.Key("fq-rd-lock-reload"), rp, nil, "重新加载").HandleInput(fqShieldPointer).Clicked() {
-				a.fqOpenChapterAt(rd.sourceID, rd.bookID, rd.itemID, rd.order, -1, false, true)
-			}
+			a.fqLockedActions(c, rd, rp, isPaid)
 		})
 	})
 }

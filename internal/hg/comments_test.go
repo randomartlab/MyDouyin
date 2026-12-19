@@ -169,6 +169,55 @@ func TestCommentListAndRepliesParsing(t *testing.T) {
 	}
 }
 
+func TestCommentErrors(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		status int
+		body   string
+		kind   ErrorKind
+		want   string
+	}{
+		{"forbidden", 403, "private", ErrKindAnonymousLimited, "需要验证或登录"},
+		{"rate limit", 429, "private", ErrKindRateLimited, "请求过于频繁"},
+		{"server error", 503, "private", ErrKindOther, "评论服务请求失败（HTTP 503）"},
+		{"rejected", 200, `{"code":-42,"message":"private"}`, ErrKindOther, "评论服务拒绝了请求（错误码 -42）"},
+		{"invalid JSON", 200, `<html>private</html>`, ErrKindOther, "评论服务返回的数据格式异常"},
+		{"trailing data", 200, `{"code":0,"data":{}}private`, ErrKindOther, "评论服务返回的数据格式异常"},
+		{"missing code", 200, `{"msg":"private"}`, ErrKindOther, "评论服务返回的数据格式异常"},
+		{"missing data", 200, `{"code":0}`, ErrKindOther, "评论服务返回的数据格式异常"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tt.status)
+				_, _ = w.Write([]byte(tt.body))
+			}))
+			defer srv.Close()
+			c := &Client{commentClient: srv.Client(), commentOrigin: srv.URL}
+			_, commentErr := c.ListSeriesComments(t.Context(), "7100000000000101", "")
+			_, replyErr := c.ListSeriesReplies(t.Context(), "7100000000000101", "7600000000000001001", "")
+			for api, err := range map[string]error{"comments": commentErr, "replies": replyErr} {
+				info := ClassifyError(err)
+				if info.Kind != tt.kind || !strings.Contains(info.Message, tt.want) {
+					t.Errorf("%s: expected kind %v and %q, got kind %v", api, tt.kind, tt.want, info.Kind)
+				}
+				if err != nil && (strings.Contains(err.Error(), "private") || strings.Contains(err.Error(), srv.URL)) {
+					t.Errorf("%s: error disclosed response or URL", api)
+				}
+			}
+		})
+	}
+}
+
+func TestCommentCancellationHidesRequestURL(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	c := &Client{commentOrigin: "https://example.invalid"}
+	_, err := c.ListSeriesComments(ctx, "7100000000000101", "")
+	if err == nil || ClassifyError(err).Message != "请求已取消" || strings.Contains(err.Error(), c.commentOrigin) {
+		t.Fatal("expected cancellation without the signed request URL")
+	}
+}
+
 func TestLiveHongguoComments(t *testing.T) {
 	if os.Getenv("HG_LIVE_COMMENTS") != "1" {
 		t.Skip("set HG_LIVE_COMMENTS=1 to run live Hongguo comment API verification")

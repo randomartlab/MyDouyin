@@ -598,3 +598,38 @@ func TestCommentComposeMentionLoadingErrorAndEmptyStates(t *testing.T) {
 		t.Fatalf("expected empty mentionable state, got: %q", tt.Texts())
 	}
 }
+
+// The @ picker finds a friend by the remark the user gave them or by their
+// nickname, lists them by the remark, and @s them by the nickname, the name
+// Douyin links (#830).
+func TestCommentMentionByRemark(t *testing.T) {
+	t.Parallel()
+	a := withRoots(&app{
+		pages:    []*page{stub("推荐", 1)},
+		signedIn: true,
+		posted:   make(chan func(), 16),
+		shareFriends: []dy.Sharee{
+			{ID: "sec-wang", UID: "103", Name: "老王", Nickname: "wang_88"},
+			{ID: "sec-ming", UID: "101", Name: "小明", Nickname: "小明"},
+		},
+	})
+	sh := &sheet{v: dy.Video{ID: "vid-m2"}, done: true}
+	a.sheet = sh
+	tt := newTester(a)
+	tt.Frame()
+	if err := tt.Click("评论内容"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type("@wang")
+	tt.Frame()
+	if !tt.HasText("老王") || tt.HasText("小明") || tt.HasText("wang_88") {
+		t.Fatalf("searching @wang lists %q", tt.Texts())
+	}
+	if err := tt.Click("@老王"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if got := sh.draft.buf.String(); got != "@wang_88 " || len(sh.draft.mention.selected) != 1 || sh.draft.mention.selected[0].Nickname != "wang_88" {
+		t.Fatalf("picking 老王: draft %q, mentions %+v", got, sh.draft.mention.selected)
+	}
+}

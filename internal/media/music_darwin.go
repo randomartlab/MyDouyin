@@ -1,3 +1,5 @@
+//go:build darwin && !ios
+
 package media
 
 import (
@@ -75,6 +77,9 @@ func openMusic(ctx context.Context, url string, opts StreamOptions, start, end t
 		// Pause after AVPlayerItem reaches ReadyToPlay (it stayed muted during load).
 		l.Pause()
 	}
+	// openAsset muted the load; paused now, the music sounds once played, as
+	// on Linux and Windows.
+	l.SetMuted(false)
 	if loop {
 		if dur := l.Duration(); dur > 0 {
 			if m.start >= dur {
@@ -214,8 +219,12 @@ func (m *Music) Err() error {
 	return m.err
 }
 
-// Close stops the music and lets AVPlayer go.
+// Close stops the music and lets AVPlayer go. A nil Music has nothing to
+// close.
 func (m *Music) Close() {
+	if m == nil {
+		return
+	}
 	m.closeOnce.Do(func() {
 		close(m.stop)
 		<-m.done

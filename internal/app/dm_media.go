@@ -28,13 +28,21 @@ type dmItem struct {
 	sticker string
 }
 type dmStickerPage struct {
+	accountGen              int
 	items                   []dy.DMSticker
 	loading, failed, loaded bool
 	next                    int64
+	auto                    autoPager
 }
 
-func (a *app) loadDMStickers(d *dms, tab dy.StickerTab) {
-	page := &d.stickers[tab]
+func (a *app) savedStickers() *dmStickerPage {
+	if a.favoriteStickers == nil || a.favoriteStickers.accountGen != a.acctGen {
+		a.favoriteStickers = &dmStickerPage{accountGen: a.acctGen}
+	}
+	return a.favoriteStickers
+}
+
+func (a *app) loadDMStickers(page *dmStickerPage, tab dy.StickerTab) {
 	if page.loading {
 		return
 	}
@@ -73,9 +81,6 @@ func (a *app) dmEmojiPicker(c *ui.Context, d *dms, id string, wrap, smile, input
 				})
 				if b.Clicked() {
 					d.tab = tab
-					if tab != 0 && !d.stickers[tab].loaded {
-						a.loadDMStickers(d, tab)
-					}
 				}
 			}
 		})
@@ -93,55 +98,68 @@ func (a *app) dmEmojiPicker(c *ui.Context, d *dms, id string, wrap, smile, input
 				return
 			}
 			page := &d.stickers[d.tab]
-			ui.Scroll(c.Key(d.tab)).Fill().Gap(4).Children(func() {
-				for row := 0; row*5 < len(page.items); row++ {
-					items := page.items[row*5 : min(row*5+5, len(page.items))]
-					ui.Row(c.Key(row)).Gap(4).Children(func() {
-						for i, item := range items {
-							label := item.Name
-							if label == "" {
-								label = fmt.Sprintf("%s %d", tl("表情包"), row*5+i+1)
-							}
-							b := ui.ButtonBase(c.Key(i)).Size(59, 59).Radius(7).Center().Label(rawStr(label))
-							if b.Hovered() {
-								b.Background(pal.hover)
-							}
-							b.Children(func() {
-								u := item.Preview()
-								bmp := a.img.getSized(u, commentPicEdge)
-								if bmp != nil {
-									ui.Image(c, bmp).Size(52, 52).Fit(ui.Contain)
-								} else {
-									ui.Text(c, rawStr(label)).FontSize(11).TextColor(pal.muted).MaxLines(2)
-								}
-							})
-							if b.Clicked() {
-								d.addDMItems(id, []dmItem{{file: item.Attachment(), sticker: item.Preview()}})
-								d.emojiOpen = false
-								c.Invalidate()
-							}
-						}
-					})
-				}
-				ui.Row(c).Justify(ui.Center).Gap(6).Padding(8).Children(func() {
-					switch {
-					case page.loading:
-						ui.Spinner(c).TextColor(pal.accent)
-					case page.failed:
-						ui.Text(c, tl("暂时加载不到表情")).FontSize(12).TextColor(pal.muted)
-						if ui.Button(c, tl("重试")).Clicked() {
-							a.loadDMStickers(d, d.tab)
-						}
-					case page.next != 0:
-						if ui.Button(c, tl("加载更多")).Clicked() {
-							a.loadDMStickers(d, d.tab)
-						}
-					case len(page.items) == 0:
-						ui.Text(c, tl("还没有收藏表情包")).FontSize(12).TextColor(pal.muted)
-					}
-				})
+			if d.tab == dy.Favorites {
+				page = a.savedStickers()
+			}
+			a.stickerGrid(c, page, d.tab, func(item dy.DMSticker) {
+				d.addDMItems(id, []dmItem{{file: item.Attachment(), sticker: item.Preview()}})
+				d.emojiOpen = false
 			})
 		})
+	})
+}
+
+func (a *app) stickerGrid(c *ui.Context, page *dmStickerPage, tab dy.StickerTab, pick func(dy.DMSticker)) {
+	if !page.loaded && !page.failed {
+		a.loadDMStickers(page, tab)
+	}
+	ui.Scroll(c.Key(tab)).Fill().Gap(4).Children(func() {
+		for row := 0; row*5 < len(page.items); row++ {
+			items := page.items[row*5 : min(row*5+5, len(page.items))]
+			ui.Row(c.Key(row)).Gap(4).Children(func() {
+				for i, item := range items {
+					label := item.Name
+					if label == "" {
+						label = fmt.Sprintf("%s %d", tl("表情包"), row*5+i+1)
+					}
+					b := ui.ButtonBase(c.Key(i)).Size(59, 59).Radius(7).Center().Label(rawStr(label))
+					if b.Hovered() {
+						b.Background(pal.hover)
+					}
+					b.Children(func() {
+						u := item.Preview()
+						bmp := a.img.getSized(u, commentPicEdge)
+						if bmp != nil {
+							ui.Image(c, bmp).Size(52, 52).Fit(ui.Contain)
+						} else {
+							ui.Text(c, rawStr(label)).FontSize(11).TextColor(pal.muted).MaxLines(2)
+						}
+					})
+					if b.Clicked() {
+						pick(item)
+						c.Invalidate()
+					}
+				}
+			})
+		}
+		foot := ui.Row(c.Key("foot")).Justify(ui.Center).Gap(6).Padding(8).Children(func() {
+			switch {
+			case page.loading:
+				ui.Spinner(c).TextColor(pal.accent)
+			case page.failed:
+				ui.Text(c, tl("暂时加载不到表情")).FontSize(12).TextColor(pal.muted)
+				if ui.Button(c, tl("重试")).Clicked() {
+					a.loadDMStickers(page, tab)
+				}
+			case page.next != 0:
+				if ui.Button(c, tl("加载更多")).Clicked() {
+					a.loadDMStickers(page, tab)
+				}
+			case len(page.items) == 0:
+				ui.Text(c, tl("还没有收藏表情包")).FontSize(12).TextColor(pal.muted)
+			}
+		})
+		page.auto.load(c, foot, len(page.items), page.next != 0 && !page.loading && !page.failed, func() { a.loadDMStickers(page, tab) })
 	})
 }
 

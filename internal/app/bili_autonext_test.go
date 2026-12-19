@@ -20,6 +20,7 @@ func TestBiliAutoNext(t *testing.T) {
 				a, tt, _ := newBiliTestApp(t, svc)
 				a.switchMode(modeBili)
 				a.autoNext = !auto
+				a.biliAutoNext = !auto // B 站 has its own 连播 (#949)
 				player := func() *biliPlayer { return a.bili.player }
 				firstCID, nextCID := first.CID, next.CID
 				switch source {
@@ -61,6 +62,7 @@ func TestBiliAutoNext(t *testing.T) {
 				}
 				waitPlaying(firstCID)
 				a.autoNext = auto
+				a.biliAutoNext = auto // B 站 has its own 连播 (#949)
 				bp := player()
 				vp := bp.pl.vp.(*fakeHGVideoPlayer)
 				finish := func() {

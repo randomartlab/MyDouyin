@@ -38,6 +38,8 @@ var allowedFanqieCookies = map[string]bool{
 	"passport_csrf_token_default": true,
 	// secsdk CSRF session cookie issued by HEAD /ttwid/check/.
 	"csrf_session_id": true,
+	// App/passport request token used alongside login cookies (e.g. streamtts).
+	"ttreq": true,
 }
 
 var authSessionCookies = map[string]bool{

@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -37,21 +38,25 @@ func SupportsAV1Hardware() bool { return false }
 func SABRSupportsAV1() bool { return av1Hardware() }
 
 var av1Hardware = sync.OnceValue(func() bool {
-	var ok bool
-	runInMTA(func() {
-		ok = mfDecoderInstalled(mfVideoFormatAV1) && d3d11DecodeProfile(d3d11DecoderProfileAV1Profile0)
-	})
-	return ok
+	return probeHardware(mfVideoFormatAV1, d3d11DecoderProfileAV1Profile0)
 })
 
 var hevcHardware = sync.OnceValue(func() bool {
+	return probeHardware(mfVideoFormatHEVC, d3d11DecoderProfileHEVCMain, d3d11DecoderProfileHEVCMain10)
+})
+
+func probeHardware(subtype mfGUID, profiles ...mfGUID) bool {
+	finish := playback.beginJob()
+	if finish == nil {
+		return false
+	}
+	defer finish()
 	var ok bool
 	runInMTA(func() {
-		ok = mfDecoderInstalled(mfVideoFormatHEVC) &&
-			(d3d11DecodeProfile(d3d11DecoderProfileHEVCMain) || d3d11DecodeProfile(d3d11DecoderProfileHEVCMain10))
+		ok = mfDecoderInstalled(subtype) && slices.ContainsFunc(profiles, d3d11DecodeProfile)
 	})
 	return ok
-})
+}
 
 var (
 	dllD3D11              = syscall.NewLazyDLL("d3d11.dll")

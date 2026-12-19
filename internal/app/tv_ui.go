@@ -25,12 +25,17 @@ func (a *app) tvView(c *ui.Context) {
 
 	_, winH := a.roomSize(c)
 	playing := a.tvPlaying() || a.tvLivePlaying()
-	ui.Box(c.Key("tv-root")).Fill().Children(func() {
+	root := ui.Box(c.Key("tv-root")).Fill()
+	if tp := t.player; tp != nil && a.tvPlaying() {
+		a.coverMenu(root, t.img, tp.vod.CoverURL, "MyTV", tp.vod.Title, tp.vod.ID)
+	}
+	root.Children(func() {
 		a.mainVideo.background(c, pal.bg)
 		if a.theater && playing {
 			ui.Row(c.Key("tv-theater-row")).Fill().AlignItems(ui.Stretch).Children(func() {
 				a.tvPlayerView(c, t)
 			})
+			a.tvDock(c, t, winH) // at the left edge (#890)
 			a.tvCompanionDialogOverlay(c, t)
 			a.tvPanLoginOverlay(c, t)
 			return
@@ -747,7 +752,7 @@ func (a *app) tvDiagBanner(c *ui.Context, t *tvApp) {
 		msg = fmt.Sprintf("有 %d 个安卓站点（JAR / 脚本，type 3）暂时用不了，装好安卓源引擎就能用", d.SkippedType3)
 	}
 	winW, _ := a.roomSize(c)
-	inset := rrPageInset(winW)
+	inset := pageMargin(winW - a.pageLeft())
 	ui.Row(c.Key("tv-diag")).Margin(8, inset+barGutter, 0, inset).Padding(8, 8, 8, 14).Gap(10).Radius(12).AlignItems(ui.Center).
 		Background(pal.accent.Alpha(0.08)).Border(1, pal.accent.Alpha(0.24)).Children(func() {
 		ui.Icon(c, iconInfo).Size(15, 15).TextColor(pal.accent)
@@ -768,7 +773,7 @@ func (a *app) tvDiagBanner(c *ui.Context, t *tvApp) {
 
 func (a *app) tvVodView(c *ui.Context, t *tvApp) {
 	winW, _ := a.roomSize(c)
-	inset := rrPageInset(winW)
+	inset := pageMargin(winW - a.pageLeft())
 	if len(t.sites()) == 0 {
 		a.tvEmpty(c, "这个订阅没有桌面端可用的点播站点", "可以去「直播」看看，或在片源管理里换一个仓库")
 		return
@@ -900,7 +905,7 @@ func (a *app) tvEmpty(c *ui.Context, title, desc string) {
 // wheel moves it between frames.
 func (a *app) tvVodGrid(c *ui.Context, t *tvApp, key string, l *tvVodList, list *ui.ListState, emptyText string, onMore, onRetry func()) {
 	winW, _ := a.roomSize(c)
-	inset := rrPageInset(winW)
+	inset := pageMargin(winW - a.pageLeft())
 	if l.err != "" && len(l.items) == 0 {
 		ui.Column(c.Key("tv-grid-err:"+key)).Padding(18, inset+barGutter, 32, inset).Gap(10).AlignItems(ui.Center).Children(func() {
 			a.rrErrorBanner(c, "tv-"+key, l.err, onRetry)
@@ -925,7 +930,7 @@ func (a *app) tvVodGrid(c *ui.Context, t *tvApp, key string, l *tvVodList, list 
 		})
 		return
 	}
-	cols := rrPosterCols(winW, inset)
+	cols := a.rrPosterCols(winW, inset)
 	nRows := (len(l.items) + cols - 1) / cols
 	list.KeepOffset = true
 	list.Key = func(row int) any {
@@ -996,7 +1001,7 @@ func (a *app) tvVodCardBody(c *ui.Context, t *tvApp, v tvbox.Vod, siteBadge bool
 
 func (a *app) tvSearchView(c *ui.Context, t *tvApp, s *tvSearchState) {
 	winW, _ := a.roomSize(c)
-	inset := rrPageInset(winW)
+	inset := pageMargin(winW - a.pageLeft())
 	hits := s.allHits()
 	n := 0
 	for _, h := range hits {
@@ -1072,8 +1077,8 @@ func (a *app) tvNoSources(c *ui.Context, title, desc string) {
 func (a *app) tvMergedGrid(c *ui.Context, t *tvApp, s *tvSearchState) {
 	ms := s.merged()
 	winW, _ := a.roomSize(c)
-	inset := rrPageInset(winW)
-	cols := rrPosterCols(winW, inset)
+	inset := pageMargin(winW - a.pageLeft())
+	cols := a.rrPosterCols(winW, inset)
 	nRows := (len(ms) + cols - 1) / cols
 	s.list.KeepOffset = true
 	a.registerBackToTopList(&s.list)
@@ -1175,7 +1180,7 @@ func (a *app) tvPosterButton(c *ui.Context, t *tvApp, p tvPoster, onClick func()
 			ui.Text(c, tl(p.meta)).FontSize(11.5).TextColor(pal.faint).SingleLine()
 		}
 	})
-	// A long press or a right click searches every source for the title; the
+	// A long press searches every source for the title; the
 	// click that ends a long press opens nothing.
 	clicked := btn.Clicked()
 	id := p.title + "\x00" + p.cover
@@ -1201,7 +1206,16 @@ func (a *app) tvPosterButton(c *ui.Context, t *tvApp, p tvPoster, onClick func()
 	if clicked {
 		onClick()
 	}
-	if btn.RightClicked() {
+	if strings.TrimSpace(p.cover) != "" {
+		btn.ContextMenu(func(m *ui.Menu) {
+			if m.Item(tl("搜索同名影片")).Chosen() {
+				a.tvSearch(p.title)
+			}
+			if m.Item(tl("下载封面")).Chosen() {
+				a.downloadCover(p.cover, "MyTV", p.title, "", t.img.fetch)
+			}
+		})
+	} else if btn.RightClicked() {
 		a.tvSearch(p.title)
 	}
 }
@@ -1220,8 +1234,8 @@ var tvViolet = ui.Hex("#7c5cff")
 // tvVodGridMixed is tvVodGrid for search, its cards tagged with their site.
 func (a *app) tvVodGridMixed(c *ui.Context, t *tvApp, l *tvVodList, list *ui.ListState) {
 	winW, _ := a.roomSize(c)
-	inset := rrPageInset(winW)
-	cols := rrPosterCols(winW, inset)
+	inset := pageMargin(winW - a.pageLeft())
+	cols := a.rrPosterCols(winW, inset)
 	nRows := (len(l.items) + cols - 1) / cols
 	list.KeepOffset = true
 	a.registerBackToTopList(list)
@@ -1266,7 +1280,7 @@ func tvDiscoverSource(src string) string {
 
 func (a *app) tvDiscoverView(c *ui.Context, t *tvApp) {
 	winW, _ := a.roomSize(c)
-	inset := rrPageInset(winW)
+	inset := pageMargin(winW - a.pageLeft())
 	if !t.hasSources() && !t.discHintGone {
 		ui.Row(c.Key("tv-disc-hint")).Margin(8, inset+barGutter, 0, inset).Padding(7, 8, 7, 14).Gap(10).Radius(12).AlignItems(ui.Center).
 			Background(pal.accent.Alpha(0.08)).Border(1, pal.accent.Alpha(0.24)).Children(func() {
@@ -1310,7 +1324,7 @@ func (a *app) tvDiscoverView(c *ui.Context, t *tvApp) {
 		})
 	}
 	items := t.discItems
-	cols := rrPosterCols(winW, inset)
+	cols := a.rrPosterCols(winW, inset)
 	nRows := (len(items) + cols - 1) / cols
 	t.discList.KeepOffset = true
 	a.registerBackToTopList(&t.discList)
@@ -1407,7 +1421,7 @@ func (a *app) tvSearchHistory(c *ui.Context, t *tvApp, skip string) {
 
 func (a *app) tvRemoteView(c *ui.Context, t *tvApp) {
 	winW, _ := a.roomSize(c)
-	inset := rrPageInset(winW)
+	inset := pageMargin(winW - a.pageLeft())
 	lib, ok := t.remoteLib()
 	if !ok {
 		ui.Column(c.Key("tv-remote-empty")).Grow(1).Center().Padding(32).Children(func() {
@@ -1627,6 +1641,21 @@ func (a *app) tvChannelRows(c *ui.Context, row func(string, string, func())) {
 			a.settingsOpen = false
 			a.tvOpenSubDialog()
 		}
+	})
+	row("自定义弹幕源", "弹弹play 兼容服务地址或 XML / JSON 直链，留空清除", func() {
+		if !t.dmSourceEdited {
+			t.dmSourceDraft = t.state.DanmakuSource
+		}
+		ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+			field, in := tvFieldOpts(c, "tv-dm-source", &t.dmSourceDraft, &t.dmSourceBox, "弹幕源地址", false)
+			field.Width(186)
+			if in.Changed() {
+				t.dmSourceEdited = true
+			}
+			if ui.Button(c.Key("tv-dm-save"), tl("保存弹幕源")).Clicked() || in.Submitted() {
+				a.tvSaveDanmakuSource(t)
+			}
+		})
 	})
 	row("MyTV 去除插播广告", "跳过点播视频里插入的几秒广告，下一集起生效", func() {
 		on := t.state.AdsFiltered()
@@ -1908,7 +1937,7 @@ func (a *app) tvLiveView(c *ui.Context, t *tvApp) {
 		return
 	}
 	winW, _ := a.roomSize(c)
-	inset := rrPageInset(winW)
+	inset := pageMargin(winW - a.pageLeft())
 	if len(t.loaded.Lives) > 1 {
 		ui.ScrollHorizontal(c.Key("tv-live-srcs")).Height(38+barGutter).Padding(6, inset+barGutter, barGutter, inset).Gap(16).AlignItems(ui.Center).Children(func() {
 			for i, src := range t.loaded.Lives {
@@ -1943,7 +1972,7 @@ func (a *app) tvLiveView(c *ui.Context, t *tvApp) {
 		tvField(c, "tv-live-filter", &t.liveFilter, &t.liveFilterBx, "筛选频道").Width(180).Shrink(0)
 	})
 	chs := t.liveChannels()
-	cols := max(2, min(6, int((winW-contentLeft-inset*2-barGutter+12)/(220+12))))
+	cols := max(2, min(6, int((winW-a.pageLeft()-inset*2-barGutter+12)/(220+12))))
 	nRows := (len(chs) + cols - 1) / cols
 	t.liveList.KeepOffset = true
 	a.registerBackToTopList(&t.liveList)
@@ -1993,8 +2022,8 @@ func (a *app) tvLiveView(c *ui.Context, t *tvApp) {
 
 func (a *app) tvMineView(c *ui.Context, t *tvApp) {
 	winW, _ := a.roomSize(c)
-	inset := rrPageInset(winW)
-	cols := rrPosterCols(winW, inset)
+	inset := pageMargin(winW - a.pageLeft())
+	cols := a.rrPosterCols(winW, inset)
 	var hist []tvbox.HistoryEntry
 	var favs []tvbox.FavoriteEntry
 	if t.store != nil {
@@ -2076,6 +2105,7 @@ func (a *app) tvHistoryCard(c *ui.Context, t *tvApp, h tvbox.HistoryEntry) ui.El
 	wrap := ui.Column(c).AlignItems(ui.Stretch).Gap(6)
 	wrap.Children(func() {
 		btn := ui.ButtonBase(c.Key("open")).Column().AlignItems(ui.Stretch).Gap(8).FocusRing(false).Label(tl("继续观看 " + h.Title))
+		a.coverMenu(btn, t.img, h.CoverURL, "MyTV", h.Title, "")
 		hovered := btn.Hovered()
 		btn.Children(func() {
 			ui.Box(c).AspectRatio(2.0/3.0).Radius(10).Clip().Background(pal.well).

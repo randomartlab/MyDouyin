@@ -43,7 +43,7 @@ const (
 type fragCutter struct {
 	p *flvPlan
 
-	base    int64 // ms the stream's times are less: the first frame's; -1 before it
+	base    int64 // source DTS minus output DTS in ms, possibly negative after a clock reset
 	last    int64 // ms: the latest video DTS out, on the timeline
 	lastDur int64 // ms: the latest video frame's duration
 	broken  bool  // the frames that come next are a new connection's
@@ -80,7 +80,7 @@ func newFragCutter(p *flvPlan) *fragCutter {
 }
 
 func (c *fragCutter) add(f flvFrame, d frameReader) (bool, error) {
-	if c.base < 0 {
+	if c.seq == 0 && c.base < 0 {
 		c.base = f.dts
 	}
 	if c.broken {
@@ -95,9 +95,11 @@ func (c *fragCutter) add(f flvFrame, d frameReader) (bool, error) {
 			return false, nil
 		}
 		if t <= c.last || t > c.last+fragClockJump {
-			c.base = f.dts - (c.last + c.lastDur)
+			step := max(c.lastDur, 33)
+			c.base = f.dts - (c.last + step)
 		}
 		c.broken, c.disc = false, true
+		c.apos = -1
 	}
 	t, pts := f.dts-c.base, f.pts-c.base
 	if !f.video {
@@ -106,6 +108,21 @@ func (c *fragCutter) add(f flvFrame, d frameReader) (bool, error) {
 	}
 	if c.cur == nil && !f.key {
 		return false, nil // nothing decodes before a keyframe
+	}
+	ended := false
+	if c.cur != nil && (t < c.last-fragReplay || t > c.last+fragClockJump) {
+		// A splicer can restart the clock without closing the connection.
+		endT := c.last + max(c.lastDur, 33)
+		c.close(endT)
+		ended = true
+		c.last, c.apos = endT, -1
+		if !f.key {
+			c.broken = true
+			return ended, nil
+		}
+		c.base = f.dts - endT
+		c.disc = true
+		t, pts = f.dts-c.base, f.pts-c.base
 	}
 	if c.cur != nil {
 		if t <= c.last { // a DTS that does not go on: keep the timeline going
@@ -116,7 +133,6 @@ func (c *fragCutter) add(f flvFrame, d frameReader) (bool, error) {
 		v := c.cur.v
 		v[len(v)-1].Dur = uint32((t - c.last) * 90)
 	}
-	ended := false
 	if c.cur != nil && (f.key || t-c.cur.start >= fragTarget) {
 		c.close(t)
 		ended = true
@@ -150,8 +166,12 @@ func (c *fragCutter) addAudio(t int64, data []byte, d frameReader) {
 	if c.apos >= 0 {
 		gap, jump := pos-c.apos, fragClockJump*c.rate/1000
 		switch {
-		case gap > jump || gap < -jump: // a clock not the video's
-			return
+		case gap > jump || gap < -jump:
+			// Only start a new audio timeline at a fragment boundary.
+			if len(c.cur.a) != 0 || pos < 0 {
+				return
+			}
+			c.apos = pos
 		case gap < -2*spf: // ahead of its time: let it catch up
 			return
 		case gap > 2*spf: // frames lost: the one before lasts up to this
@@ -274,7 +294,7 @@ func (p *flvPlan) addFrag(s flvSeg) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.segs = append(p.segs, s)
-	drop := len(p.segs) - fragWindow
+	drop := len(p.segs) - p.fragWindowCap()
 	if !p.started {
 		start := p.startSeq
 		if start < 0 {

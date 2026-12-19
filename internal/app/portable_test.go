@@ -10,11 +10,16 @@ import (
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
+
+	"douyin/internal/plugin"
 )
 
 func TestPortablePathsBootstrapAndRedirects(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-	t.Setenv("WEBVIEW2_USER_DATA_FOLDER", "")
+	external := t.TempDir()
+	t.Setenv("WEBVIEW2_USER_DATA_FOLDER", external)
+	defer mygo.App.SetName(mygo.App.Name())
+	mygo.App.SetName("MyDouyin")
 
 	exeDir := t.TempDir()
 	if resolved, err := filepath.EvalSymlinks(exeDir); err == nil {
@@ -44,11 +49,17 @@ func TestPortablePathsBootstrapAndRedirects(t *testing.T) {
 		setPaths[name] = path
 	}
 
+	wantData := filepath.Join(exeDir, portableDataDirName)
+	if got := detectSourceWebViewDir(portablePaths{dataDir: wantData}, ""); got != external {
+		t.Fatalf("migration source before redirect = %q, want %q", got, external)
+	}
+	legacy := filepath.Join(wantData, "WebView2", "EBWebView", "Default")
+	writeTestFile(t, filepath.Join(legacy, "Network", "Cookies"), "old-login")
+	writeTestFile(t, filepath.Join(legacy, "Local Storage", "leveldb", "000005.ldb"), "local-data")
 	st := initPortablePaths()
 	if !st.active {
 		t.Fatalf("expected portable mode active, got %+v", st)
 	}
-	wantData := filepath.Join(exeDir, portableDataDirName)
 	if st.dataDir != wantData {
 		t.Fatalf("dataDir = %q, want %q", st.dataDir, wantData)
 	}
@@ -67,8 +78,21 @@ func TestPortablePathsBootstrapAndRedirects(t *testing.T) {
 	if setPaths[mygo.PathLogs] != filepath.Join(wantData, "logs") {
 		t.Fatalf("PathLogs = %q", setPaths[mygo.PathLogs])
 	}
-	if got := os.Getenv("WEBVIEW2_USER_DATA_FOLDER"); got != filepath.Join(wantData, "WebView2") {
-		t.Fatalf("WEBVIEW2_USER_DATA_FOLDER = %q", got)
+	if _, set := os.LookupEnv("WEBVIEW2_USER_DATA_FOLDER"); set {
+		t.Fatal("portable mode retained the global WebView2 override")
+	}
+	dst := filepath.Join(wantData, "cache", "MyDouyin", "WebView2", "EBWebView", "Default")
+	cookies := filepath.Join(dst, "Network", "Cookies")
+	if got, err := os.ReadFile(cookies); err != nil || string(got) != "old-login" {
+		t.Fatalf("migrated cookies = %q, err=%v", got, err)
+	}
+	if got, err := os.ReadFile(filepath.Join(dst, "Local Storage", "leveldb", "000005.ldb")); err != nil || string(got) != "local-data" {
+		t.Fatalf("migrated local storage = %q, err=%v", got, err)
+	}
+	writeTestFile(t, cookies, "new-login")
+	initPortablePaths()
+	if got, err := os.ReadFile(cookies); err != nil || string(got) != "new-login" {
+		t.Fatalf("cookies after restart = %q, err=%v", got, err)
 	}
 }
 
@@ -161,7 +185,6 @@ func TestDevProfileIsolationDoesNotModifyReleaseConfig(t *testing.T) {
 	t.Setenv("LocalAppData", filepath.Join(home, "LocalAppData"))
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))
 	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, "cache"))
-	t.Setenv("WEBVIEW2_USER_DATA_FOLDER", "")
 	t.Setenv("MYGO_DEV", "")
 
 	baseConfig, err := os.UserConfigDir()
@@ -212,10 +235,13 @@ func TestDevProfileIsolationDoesNotModifyReleaseConfig(t *testing.T) {
 	portableState.Store(nil)
 	devProfileState.Store(nil)
 
-	initRuntimePaths()
-
 	wantCfgRoot := filepath.Join(baseConfig, devProfileDirName)
 	wantCacheRoot := filepath.Join(baseCache, devProfileDirName)
+	legacy := filepath.Join(wantCacheRoot, "WebView2")
+	writeTestFile(t, filepath.Join(legacy, "Local State"), "dev-state")
+	t.Setenv("WEBVIEW2_USER_DATA_FOLDER", legacy)
+	initRuntimePaths()
+
 	wantSettings := filepath.Join(wantCfgRoot, "Douyin", "settings.json")
 	if got := settingsFile(); got != wantSettings {
 		t.Fatalf("settingsFile() = %q, want %q", got, wantSettings)
@@ -232,8 +258,12 @@ func TestDevProfileIsolationDoesNotModifyReleaseConfig(t *testing.T) {
 	if setPaths[mygo.PathLogs] != filepath.Join(wantCfgRoot, "logs") {
 		t.Fatalf("PathLogs = %q", setPaths[mygo.PathLogs])
 	}
-	if got := os.Getenv("WEBVIEW2_USER_DATA_FOLDER"); got != filepath.Join(wantCacheRoot, "WebView2") {
-		t.Fatalf("WEBVIEW2_USER_DATA_FOLDER = %q", got)
+	if _, set := os.LookupEnv("WEBVIEW2_USER_DATA_FOLDER"); set {
+		t.Fatal("dev profile retained the global WebView2 override")
+	}
+	state := filepath.Join(wantCacheRoot, mygo.App.Name(), "WebView2", "Local State")
+	if got, err := os.ReadFile(state); err != nil || string(got) != "dev-state" {
+		t.Fatalf("migrated dev state = %q, err=%v", got, err)
 	}
 
 	// Idempotent re-init does not nest Douyin-dev/Douyin-dev.
@@ -587,7 +617,7 @@ func TestPortablePhase2StartupMigrationWebViewAndIdempotency(t *testing.T) {
 		t.Fatalf("late settings update not migrated: %q, err=%v", gotSettings, err)
 	}
 
-	dstWV := filepath.Join(dataDir, "WebView2")
+	dstWV := filepath.Join(dataDir, "cache", mygo.App.Name(), "WebView2")
 	for rel, want := range map[string]string{
 		"Local State":                              `{"os_crypt":{"encrypted_key":"abc"}}`,
 		"Default/Network/Cookies":                  "sqlite-cookies-data",
@@ -759,7 +789,7 @@ func TestPortableModeRowDisplaysDataDirAndOpensFolder(t *testing.T) {
 
 	defSettings := settingsFile()
 	defDir := filepath.Dir(defSettings)
-	a := withRoots(&app{pages: []*page{stub("推荐", 1)}})
+	a := withRoots(&app{pages: []*page{stub("推荐", 1)}, posted: make(chan func(), 8)})
 	a.loadSettings(defSettings)
 	a.setVolume(0.73, false)
 
@@ -814,6 +844,7 @@ func TestPortableModeRowDisplaysDataDirAndOpensFolder(t *testing.T) {
 	if err := tt.Click("便携数据模式开关"); err != nil {
 		t.Fatalf("click portable switch: %v", err)
 	}
+	drainPostedUntil(t, a, 5*time.Second, func() bool { return !a.portableSwitch.busy }) // the copy runs off the UI thread (#995)
 	tt.Frame()
 
 	wantPortableData := filepath.Join(exeDir, portableDataDirName)
@@ -911,5 +942,42 @@ func TestReleaseSanitizesInheritedDevProfileEnv(t *testing.T) {
 	}
 	if got, want := settingsFile(), filepath.Join(wantConfig, "Douyin", "settings.json"); got != want {
 		t.Fatalf("release settingsFile() = %q, want %q", got, want)
+	}
+}
+
+// A dev build's `plugin install` lands in Douyin-dev, where that build's
+// window loads plugins from, and leaves the release profile alone.
+func TestDevBuildCLIInstallsIntoDevProfile(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("AppData", filepath.Join(home, "AppData"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, "cache"))
+	t.Setenv("MYGO_DEV", "1")
+	origPortable, origDev, origSet := portableState.Load(), devProfileState.Load(), portableSetMygoPath
+	t.Cleanup(func() {
+		portableState.Store(origPortable)
+		devProfileState.Store(origDev)
+		portableSetMygoPath = origSet
+	})
+	portableState.Store(nil)
+	devProfileState.Store(nil)
+	portableSetMygoPath = func(mygo.PathName, string) {} // the WebKit store stays where the other tests' is
+
+	src, err := filepath.Abs("../plugin/builtin/xhs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	InitRuntimePaths() // as main does before RunCLI
+	var out, errOut strings.Builder
+	if code, handled := RunCLI([]string{"plugin", "install", src}, &out, &errOut); !handled || code != 0 {
+		t.Fatalf("plugin install: handled %v code %d: %s%s", handled, code, out.String(), errOut.String())
+	}
+	base, _ := os.UserConfigDir()
+	if _, err := os.Stat(filepath.Join(plugin.DefaultPluginsDir(filepath.Join(base, devProfileDirName)), "xhs", "manifest.json")); err != nil {
+		t.Fatalf("not installed in the dev profile: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(plugin.DefaultPluginsDir(base), "xhs")); !os.IsNotExist(err) {
+		t.Fatalf("installed into the release profile too (%v)", err)
 	}
 }

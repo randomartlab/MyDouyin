@@ -222,8 +222,9 @@ if PATH="$fake_bin:$PATH" MYDOUYIN_REPO="$repo" MOCK_PUB_LOG="$pub_log" \
   exit 1
 fi
 
-# 8. R2 SigV4 pruning across release, companion, tvbox, and plugins scopes preserves
-#    sibling root alma-go-* objects, active manifests, and deletes superseded versions.
+# 8. R2 SigV4 pruning across desktop, mobile, companion, tvbox, and plugins scopes
+#    preserves sibling root alma-go-* objects, active manifests, and proves zero
+#    cross-track clobbering between desktop and mobile (APK + iOS IPA).
 cat >"$tmp/prune_check.go" <<'GO'
 //go:build ignore
 
@@ -259,15 +260,18 @@ func main() {
 		"mydouyin/mydouyin-0.3.1-to-0.3.2-darwin-arm64.delta": []byte("old-delta"),
 		"mydouyin/mydouyin-0.3.2-darwin-arm64.tar.gz":         []byte("old-tar"),
 		"mydouyin/mydouyin-setup-0.3.2-amd64.exe":             []byte("old-setup"),
-		"mydouyin/mydouyin-tv-0.3.2-universal.apk":            []byte("old-apk"),
 		"mydouyin/mydouyin_0.3.2_amd64.deb":                   []byte("old-deb"),
 		"mydouyin/mydouyin-0.3.2-to-0.3.3-darwin-arm64.delta": []byte("cur-delta"),
 		"mydouyin/mydouyin-0.3.3-darwin-arm64.tar.gz":         []byte("cur-tar"),
 		"mydouyin/mydouyin-setup-0.3.3-amd64.exe":             []byte("cur-setup"),
-		"mydouyin/mydouyin-tv-0.3.3-universal.apk":            []byte("cur-apk"),
-		"mydouyin/mydouyin-tv-api22-0.3.3-arm64-v8a.apk":      []byte("cur-apk22"),
 		"mydouyin/mydouyin_0.3.3_amd64.deb":                   []byte("cur-deb"),
 		"mydouyin/mydouyin-0.3.3-1.x86_64.rpm":                []byte("cur-rpm"),
+		"mydouyin/mydouyin-tv-0.3.2-universal.apk":            []byte("old-apk"),
+		"mydouyin/mydouyin-tv-api22-0.3.2-arm64-v8a.apk":      []byte("old-apk22"),
+		"mydouyin/mydouyin-ios-0.3.2-unsigned.ipa":            []byte("old-ipa"),
+		"mydouyin/mydouyin-tv-0.4.0-universal.apk":            []byte("cur-apk"),
+		"mydouyin/mydouyin-tv-api22-0.4.0-arm64-v8a.apk":      []byte("cur-apk22"),
+		"mydouyin/mydouyin-ios-0.4.0-unsigned.ipa":            []byte("cur-ipa"),
 		"mydouyin/update-darwin-arm64.json": []byte(`{
   "version": "0.3.3",
   "url": "https://dl.example.invalid/mydouyin/mydouyin-0.3.3-darwin-arm64.tar.gz",
@@ -277,6 +281,11 @@ func main() {
 			strings.Repeat("1", 64) + "  install.sh",
 			strings.Repeat("2", 64) + "  mydouyin-0.3.2-darwin-arm64.tar.gz",
 			strings.Repeat("3", 64) + "  mydouyin-0.3.3-darwin-arm64.tar.gz",
+			strings.Repeat("4", 64) + "  mydouyin-tv-0.3.2-universal.apk",
+			strings.Repeat("5", 64) + "  mydouyin-ios-0.3.2-unsigned.ipa",
+			strings.Repeat("6", 64) + "  mydouyin-tv-0.4.0-universal.apk",
+			strings.Repeat("7", 64) + "  mydouyin-tv-api22-0.4.0-arm64-v8a.apk",
+			strings.Repeat("8", 64) + "  mydouyin-ios-0.4.0-unsigned.ipa",
 		}, "\n") + "\n"),
 		"mydouyin/mydouyin-companion-0.3.2-linux-amd64.tar.gz": []byte("old-comp"),
 		"mydouyin/mydouyin-companion-0.3.3-linux-amd64.tar.gz": []byte("cur-comp"),
@@ -365,38 +374,174 @@ func main() {
 		panic(err)
 	}
 
-	run := func(args ...string) {
+	execPrune := func(args ...string) (string, error) {
 		cmd := exec.Command(pruneBin, append([]string{"-config", cfgPath}, args...)...)
 		cmd.Env = append(os.Environ(), "AWS_ACCESS_KEY_ID=test-ak", "AWS_SECRET_ACCESS_KEY=test-sk", "ALMAGO_R2_ENV="+filepath.Join(workDir, "no.env"))
 		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+	run := func(args ...string) string {
+		out, err := execPrune(args...)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "prune %v failed: %v\n%s\n", args, err, out)
 			os.Exit(1)
 		}
+		return out
 	}
 
+	// Explicit -scope mobile must error when mobile-latest.json is absent.
+	if out, err := execPrune("-scope", "mobile"); err == nil {
+		fmt.Fprintf(os.Stderr, "expected -scope mobile to fail without mobile-latest.json, got: %s\n", out)
+		os.Exit(1)
+	}
+
+	// -scope all -dry-run must skip absent mobile-latest.json cleanly without mutating store.
 	before := len(store)
-	run("-scope", "all", "-dry-run")
+	dryOut := run("-scope", "all", "-dry-run")
 	if len(store) != before {
 		fmt.Fprintf(os.Stderr, "dry-run mutated store: %d -> %d\n", before, len(store))
 		os.Exit(1)
 	}
+	if !strings.Contains(dryOut, "mobile") || !strings.Contains(dryOut, "skipped") {
+		fmt.Fprintf(os.Stderr, "expected -scope all without mobile-latest.json to log skip, got:\n%s\n", dryOut)
+		os.Exit(1)
+	}
 
-	run("-scope", "all")
-
+	// (a) -scope desktop deletes old desktop 0.3.2 while preserving mobile 0.4.0 APKs,
+	//     mydouyin-ios-0.4.0-unsigned.ipa, and ALL mobile lines in SHA256SUMS.
+	run("-scope", "desktop", "-version", "0.3.3")
 	for _, gone := range []string{
 		"mydouyin/mydouyin-0.3.1-to-0.3.2-darwin-arm64.delta",
 		"mydouyin/mydouyin-0.3.2-darwin-arm64.tar.gz",
 		"mydouyin/mydouyin-setup-0.3.2-amd64.exe",
-		"mydouyin/mydouyin-tv-0.3.2-universal.apk",
 		"mydouyin/mydouyin_0.3.2_amd64.deb",
+	} {
+		if _, ok := store[gone]; ok {
+			fmt.Fprintf(os.Stderr, "[desktop] expected %s to be deleted\n", gone)
+			os.Exit(1)
+		}
+	}
+	for _, kept := range []string{
+		"mydouyin/mydouyin-0.3.2-to-0.3.3-darwin-arm64.delta",
+		"mydouyin/mydouyin-0.3.3-darwin-arm64.tar.gz",
+		"mydouyin/mydouyin-setup-0.3.3-amd64.exe",
+		"mydouyin/mydouyin_0.3.3_amd64.deb",
+		"mydouyin/mydouyin-0.3.3-1.x86_64.rpm",
+		"mydouyin/mydouyin-tv-0.3.2-universal.apk",
+		"mydouyin/mydouyin-tv-api22-0.3.2-arm64-v8a.apk",
+		"mydouyin/mydouyin-ios-0.3.2-unsigned.ipa",
+		"mydouyin/mydouyin-tv-0.4.0-universal.apk",
+		"mydouyin/mydouyin-tv-api22-0.4.0-arm64-v8a.apk",
+		"mydouyin/mydouyin-ios-0.4.0-unsigned.ipa",
+	} {
+		if _, ok := store[kept]; !ok {
+			fmt.Fprintf(os.Stderr, "[desktop] protected key deleted: %s\n", kept)
+			os.Exit(1)
+		}
+	}
+	sumsAfterDesktop := string(store["mydouyin/SHA256SUMS"])
+	if strings.Contains(sumsAfterDesktop, "0.3.2-darwin-arm64.tar.gz") {
+		fmt.Fprintf(os.Stderr, "[desktop] stale desktop line remained in SHA256SUMS:\n%s\n", sumsAfterDesktop)
+		os.Exit(1)
+	}
+	for _, wantLine := range []string{
+		"install.sh",
+		"mydouyin-0.3.3-darwin-arm64.tar.gz",
+		"mydouyin-tv-0.3.2-universal.apk",
+		"mydouyin-ios-0.3.2-unsigned.ipa",
+		"mydouyin-tv-0.4.0-universal.apk",
+		"mydouyin-tv-api22-0.4.0-arm64-v8a.apk",
+		"mydouyin-ios-0.4.0-unsigned.ipa",
+	} {
+		if !strings.Contains(sumsAfterDesktop, wantLine) {
+			fmt.Fprintf(os.Stderr, "[desktop] SHA256SUMS lost %s:\n%s\n", wantLine, sumsAfterDesktop)
+			os.Exit(1)
+		}
+	}
+
+	// Backward-compatible -scope release alias also preserves mobile.
+	run("-scope", "release", "-version", "0.3.3")
+	if _, ok := store["mydouyin/mydouyin-ios-0.4.0-unsigned.ipa"]; !ok {
+		fmt.Fprintf(os.Stderr, "[release alias] deleted mobile IPA\n")
+		os.Exit(1)
+	}
+
+	// (b) Add mobile-latest.json (0.4.0) plus a decoy old desktop 0.3.1 archive & sum line,
+	//     then run -scope mobile: deletes ONLY old mobile 0.3.2 APKs/IPA + their SHA256SUMS
+	//     lines, while preserving ALL desktop archives and desktop SHA256SUMS lines.
+	mu.Lock()
+	store["mydouyin/mobile-latest.json"] = []byte(`{
+  "version": "0.4.0",
+  "notes": "Mobile 0.4.0",
+  "assets": {
+    "mydouyin-tv-0.4.0-universal.apk": {"sha256": "` + strings.Repeat("6", 64) + `"},
+    "mydouyin-tv-api22-0.4.0-arm64-v8a.apk": {"sha256": "` + strings.Repeat("7", 64) + `"},
+    "mydouyin-ios-0.4.0-unsigned.ipa": {"sha256": "` + strings.Repeat("8", 64) + `"}
+  }
+}`)
+	store["mydouyin/mydouyin-0.3.1-darwin-arm64.tar.gz"] = []byte("decoy-old-desktop")
+	store["mydouyin/SHA256SUMS"] = append(store["mydouyin/SHA256SUMS"], []byte(strings.Repeat("9", 64)+"  mydouyin-0.3.1-darwin-arm64.tar.gz\n")...)
+	mu.Unlock()
+
+	run("-scope", "mobile", "-version", "0.4.0")
+	for _, gone := range []string{
+		"mydouyin/mydouyin-tv-0.3.2-universal.apk",
+		"mydouyin/mydouyin-tv-api22-0.3.2-arm64-v8a.apk",
+		"mydouyin/mydouyin-ios-0.3.2-unsigned.ipa",
+	} {
+		if _, ok := store[gone]; ok {
+			fmt.Fprintf(os.Stderr, "[mobile] expected %s to be deleted\n", gone)
+			os.Exit(1)
+		}
+	}
+	for _, kept := range []string{
+		"mydouyin/mydouyin-tv-0.4.0-universal.apk",
+		"mydouyin/mydouyin-tv-api22-0.4.0-arm64-v8a.apk",
+		"mydouyin/mydouyin-ios-0.4.0-unsigned.ipa",
+		"mydouyin/mydouyin-0.3.3-darwin-arm64.tar.gz",
+		"mydouyin/mydouyin-setup-0.3.3-amd64.exe",
+		"mydouyin/mydouyin-0.3.1-darwin-arm64.tar.gz",
+	} {
+		if _, ok := store[kept]; !ok {
+			fmt.Fprintf(os.Stderr, "[mobile] protected key deleted: %s\n", kept)
+			os.Exit(1)
+		}
+	}
+	sumsAfterMobile := string(store["mydouyin/SHA256SUMS"])
+	for _, stale := range []string{
+		"mydouyin-tv-0.3.2-universal.apk",
+		"mydouyin-ios-0.3.2-unsigned.ipa",
+	} {
+		if strings.Contains(sumsAfterMobile, stale) {
+			fmt.Fprintf(os.Stderr, "[mobile] stale mobile line %s remained in SHA256SUMS:\n%s\n", stale, sumsAfterMobile)
+			os.Exit(1)
+		}
+	}
+	for _, wantLine := range []string{
+		"install.sh",
+		"mydouyin-0.3.3-darwin-arm64.tar.gz",
+		"mydouyin-0.3.1-darwin-arm64.tar.gz",
+		"mydouyin-tv-0.4.0-universal.apk",
+		"mydouyin-tv-api22-0.4.0-arm64-v8a.apk",
+		"mydouyin-ios-0.4.0-unsigned.ipa",
+	} {
+		if !strings.Contains(sumsAfterMobile, wantLine) {
+			fmt.Fprintf(os.Stderr, "[mobile] SHA256SUMS lost %s:\n%s\n", wantLine, sumsAfterMobile)
+			os.Exit(1)
+		}
+	}
+
+	// Full -scope all prunes decoy old desktop, companion, tvbox, and plugins while keeping current desktop + mobile.
+	run("-scope", "all")
+	for _, gone := range []string{
+		"mydouyin/mydouyin-0.3.1-darwin-arm64.tar.gz",
 		"mydouyin/mydouyin-companion-0.3.2-linux-amd64.tar.gz",
 		"mydouyin/tvbox-engine-1.3.2-jvm.zip",
 		"mydouyin/tvbox-engine-1.3.2-source.tar.gz",
 		"mydouyin/plugins/dist/radio-0.1.0.mdp",
 	} {
 		if _, ok := store[gone]; ok {
-			fmt.Fprintf(os.Stderr, "expected %s to be deleted\n", gone)
+			fmt.Fprintf(os.Stderr, "[all] expected %s to be deleted\n", gone)
 			os.Exit(1)
 		}
 	}
@@ -406,10 +551,11 @@ func main() {
 		"mydouyin/mydouyin-0.3.2-to-0.3.3-darwin-arm64.delta",
 		"mydouyin/mydouyin-0.3.3-darwin-arm64.tar.gz",
 		"mydouyin/mydouyin-setup-0.3.3-amd64.exe",
-		"mydouyin/mydouyin-tv-0.3.3-universal.apk",
-		"mydouyin/mydouyin-tv-api22-0.3.3-arm64-v8a.apk",
 		"mydouyin/mydouyin_0.3.3_amd64.deb",
 		"mydouyin/mydouyin-0.3.3-1.x86_64.rpm",
+		"mydouyin/mydouyin-tv-0.4.0-universal.apk",
+		"mydouyin/mydouyin-tv-api22-0.4.0-arm64-v8a.apk",
+		"mydouyin/mydouyin-ios-0.4.0-unsigned.ipa",
 		"mydouyin/mydouyin-companion-0.3.3-linux-amd64.tar.gz",
 		"mydouyin/tvbox-engine-1.3.3-jvm.zip",
 		"mydouyin/tvbox-engine-1.3.3-source.tar.gz",
@@ -418,17 +564,329 @@ func main() {
 		"mydouyin/plugins/plugins/radio/icon.png",
 	} {
 		if _, ok := store[kept]; !ok {
-			fmt.Fprintf(os.Stderr, "protected key deleted: %s (have=%v)\n", kept, slices.Sorted(maps.Keys(store)))
+			fmt.Fprintf(os.Stderr, "[all] protected key deleted: %s (have=%v)\n", kept, slices.Sorted(maps.Keys(store)))
 			os.Exit(1)
 		}
-	}
-	if strings.Contains(string(store["mydouyin/SHA256SUMS"]), "0.3.2-darwin-arm64.tar.gz") {
-		fmt.Fprintf(os.Stderr, "stale line remained in SHA256SUMS: %s\n", store["mydouyin/SHA256SUMS"])
-		os.Exit(1)
 	}
 }
 GO
 go build -o "$tmp/prune-r2" "$script_dir/prune-r2.go"
 go run "$tmp/prune_check.go" "$tmp/prune-r2" "$tmp"
+
+# 9. merge-sha256sums.py cleanly replaces only the target track and preserves the other track.
+merge_script="$script_dir/merge-sha256sums.py"
+merge_dir="$tmp/merge-test"
+mkdir -p "$merge_dir"
+cat >"$merge_dir/existing" <<'EOF'
+1111111111111111111111111111111111111111111111111111111111111111  install.sh
+2222222222222222222222222222222222222222222222222222222222222222  mydouyin-0.3.18-darwin-arm64.tar.gz
+3333333333333333333333333333333333333333333333333333333333333333  mydouyin-setup-0.3.18-amd64.exe
+4444444444444444444444444444444444444444444444444444444444444444  mydouyin_0.3.18_amd64.deb
+5555555555555555555555555555555555555555555555555555555555555555  mydouyin-tv-0.4.0-arm64-v8a.apk
+6666666666666666666666666666666666666666666666666666666666666666  mydouyin-tv-api22-0.4.0-universal.apk
+7777777777777777777777777777777777777777777777777777777777777777  mydouyin-ios-0.4.0-unsigned.ipa
+8888888888888888888888888888888888888888888888888888888888888888  mydouyin-companion-0.3.18-linux-amd64.tar.gz
+EOF
+cat >"$merge_dir/new-desktop" <<'EOF'
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  mydouyin-0.3.19-darwin-arm64.tar.gz
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  mydouyin-setup-0.3.19-amd64.exe
+EOF
+python3 "$merge_script" --track desktop --existing "$merge_dir/existing" --new "$merge_dir/new-desktop" --out "$merge_dir/after-desktop"
+
+cat >"$merge_dir/new-mobile" <<'EOF'
+cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc  mydouyin-tv-0.4.1-arm64-v8a.apk
+dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd  mydouyin-ios-0.4.1-unsigned.ipa
+EOF
+python3 "$merge_script" --track mobile --existing "$merge_dir/after-desktop" --new "$merge_dir/new-mobile" --out "$merge_dir/after-mobile"
+
+python3 - "$merge_dir/after-desktop" "$merge_dir/after-mobile" <<'PY'
+import sys
+
+def parse(path):
+    lines = open(path, encoding="utf-8").read().splitlines()
+    names = [l.split("  ", 1)[1] for l in lines]
+    assert names == sorted(names), f"not sorted deterministically: {names}"
+    return dict(reversed(l.split("  ", 1)) for l in lines)
+
+d = parse(sys.argv[1])
+assert set(d) == {
+    "install.sh",
+    "mydouyin-0.3.19-darwin-arm64.tar.gz",
+    "mydouyin-setup-0.3.19-amd64.exe",
+    "mydouyin-tv-0.4.0-arm64-v8a.apk",
+    "mydouyin-tv-api22-0.4.0-universal.apk",
+    "mydouyin-ios-0.4.0-unsigned.ipa",
+    "mydouyin-companion-0.3.18-linux-amd64.tar.gz",
+}, d
+
+m = parse(sys.argv[2])
+assert set(m) == {
+    "install.sh",
+    "mydouyin-0.3.19-darwin-arm64.tar.gz",
+    "mydouyin-setup-0.3.19-amd64.exe",
+    "mydouyin-tv-0.4.1-arm64-v8a.apk",
+    "mydouyin-ios-0.4.1-unsigned.ipa",
+    "mydouyin-companion-0.3.18-linux-amd64.tar.gz",
+}, m
+PY
+
+# 10. publish-release.sh with EXISTING_SHA256SUMS_FILE containing mobile APK/IPA lines
+#     preserves those mobile lines in the uploaded R2 SHA256SUMS.
+desk_pub_rel="$tmp/release-desktop-merge-0.2.99"
+mkdir -p "$desk_pub_rel"
+printf 'desk-archive\n' >"$desk_pub_rel/mydouyin-0.2.99-darwin-arm64.tar.gz"
+printf '{"version":"0.2.99"}\n' >"$desk_pub_rel/update-darwin-arm64.json"
+printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  mydouyin-0.2.99-darwin-arm64.tar.gz\n' >"$desk_pub_rel/SHA256SUMS"
+
+existing_r2_sums="$tmp/existing-r2-sha256sums"
+cat >"$existing_r2_sums" <<'EOF'
+1111111111111111111111111111111111111111111111111111111111111111  install.sh
+2222222222222222222222222222222222222222222222222222222222222222  mydouyin-0.2.98-darwin-arm64.tar.gz
+5555555555555555555555555555555555555555555555555555555555555555  mydouyin-tv-0.4.0-arm64-v8a.apk
+6666666666666666666666666666666666666666666666666666666666666666  mydouyin-tv-api22-0.4.0-universal.apk
+7777777777777777777777777777777777777777777777777777777777777777  mydouyin-ios-0.4.0-unsigned.ipa
+EOF
+
+capture_dir="$tmp/r2-capture"
+mkdir -p "$capture_dir"
+cat >"$fake_bin/wrangler" <<'EOF'
+#!/bin/bash
+set -euo pipefail
+[[ $1 == "whoami" ]] && exit 0
+sleep 0.05
+if [[ ${MOCK_WRANGLER_FAIL:-0} == 1 && "$*" == *"part2"* ]]; then
+  exit 1
+fi
+key=""
+file=""
+prev=""
+for arg in "$@"; do
+  if [[ $prev == "put" ]]; then
+    key=$arg
+  elif [[ $prev == "--file" ]]; then
+    file=$arg
+  fi
+  prev=$arg
+done
+if [[ -n ${MOCK_CAPTURE_DIR:-} && -n $file && -f $file ]]; then
+  cp "$file" "$MOCK_CAPTURE_DIR/$(basename "$key")"
+fi
+ts=$(python3 -c 'import time; print(f"{time.time():.6f}")')
+printf '%s %s\n' "$ts" "$*" >>"$MOCK_PUB_LOG"
+EOF
+chmod +x "$fake_bin/wrangler"
+
+: >"$pub_log"
+PATH="$fake_bin:$PATH" MYDOUYIN_REPO="$repo" MOCK_PUB_LOG="$pub_log" \
+  MOCK_CAPTURE_DIR="$capture_dir" EXISTING_SHA256SUMS_FILE="$existing_r2_sums" \
+  "$publish_script" --r2-only --no-site --no-prune --jobs 4 "$desk_pub_rel" >/dev/null
+
+python3 - "$capture_dir/SHA256SUMS" "$desk_pub_rel/SHA256SUMS" <<'PY'
+import sys
+
+uploaded = open(sys.argv[1], encoding="utf-8").read()
+local = open(sys.argv[2], encoding="utf-8").read()
+assert "mydouyin-0.2.99-darwin-arm64.tar.gz" in uploaded, uploaded
+assert "mydouyin-0.2.98-darwin-arm64.tar.gz" not in uploaded, uploaded
+assert "install.sh" in uploaded, uploaded
+assert "mydouyin-tv-0.4.0-arm64-v8a.apk" in uploaded, uploaded
+assert "mydouyin-tv-api22-0.4.0-universal.apk" in uploaded, uploaded
+assert "mydouyin-ios-0.4.0-unsigned.ipa" in uploaded, uploaded
+# Local release dir SHA256SUMS must remain untouched for GitHub release.
+assert "mydouyin-tv-0.4.0-arm64-v8a.apk" not in local, local
+PY
+
+# 11. release-mobile.sh with mocked build-android-tv.sh, build-ios-ipa.sh, wrangler, gh
+#     generates valid mobile-latest.json, uploads immutable before mutable, merges SHA256SUMS,
+#     and calls GitHub with --latest=false on both mobile-v<ver> and mobile-latest.
+mob_repo="$tmp/mobile-repo"
+mkdir -p "$mob_repo/scripts"
+cat >"$mob_repo/mygo.json" <<'EOF'
+{
+  "name": "MyDouyin",
+  "version": "0.3.19",
+  "updates": {}
+}
+EOF
+printf '0.4.0\n' >"$mob_repo/mobile-version.txt"
+cat >"$mob_repo/CHANGELOG.md" <<'EOF'
+# Changelog
+
+## [mobile-v0.4.0]
+- Decoupled mobile release track
+- Added unsigned iOS IPA build
+
+## 0.3.19
+- Desktop release notes
+EOF
+
+cat >"$mob_repo/scripts/build-android-tv.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+api22=0
+ver=""
+rel_dir=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --api22) api22=1 ;;
+    --skip-core) ;;
+    --version) ver=$2; shift ;;
+    --release-dir) rel_dir=$2; shift ;;
+    release|debug) ;;
+    *) echo "unexpected mock android arg: $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+pfx="mydouyin-tv"
+[[ $api22 -eq 1 ]] && pfx="mydouyin-tv-api22"
+mkdir -p "$rel_dir/android-tv"
+for abi in arm64-v8a armeabi-v7a universal; do
+  printf 'mock-%s-%s-%s\n' "$pfx" "$ver" "$abi" >"$rel_dir/android-tv/${pfx}-${ver}-${abi}.apk"
+done
+EOF
+cat >"$mob_repo/scripts/build-ios-ipa.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+ver=""
+rel_dir=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --skip-core) ;;
+    --version) ver=$2; shift ;;
+    --release-dir) rel_dir=$2; shift ;;
+    *) echo "unexpected mock ios arg: $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+mkdir -p "$rel_dir/ios"
+printf 'mock-ios-ipa-%s\n' "$ver" >"$rel_dir/ios/mydouyin-ios-${ver}-unsigned.ipa"
+EOF
+chmod +x "$mob_repo/scripts/build-android-tv.sh" "$mob_repo/scripts/build-ios-ipa.sh"
+
+mob_gh_bin="$tmp/mob-gh-bin"
+mkdir -p "$mob_gh_bin"
+cat >"$mob_gh_bin/gh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ $1 == "release" && $2 == "view" ]]; then
+  # Simulate mobile-v0.4.0 not existing yet, while rolling mobile-latest already exists.
+  if [[ $3 == "mobile-latest" ]]; then
+    exit 0
+  fi
+  exit 1
+fi
+printf 'GH %s\n' "$*" >>"$MOCK_PUB_LOG"
+EOF
+chmod +x "$mob_gh_bin/gh"
+
+mob_existing_sums="$tmp/mob-existing-sums"
+cat >"$mob_existing_sums" <<'EOF'
+1111111111111111111111111111111111111111111111111111111111111111  install.sh
+2222222222222222222222222222222222222222222222222222222222222222  mydouyin-0.3.19-darwin-arm64.tar.gz
+3333333333333333333333333333333333333333333333333333333333333333  mydouyin-tv-0.3.19-universal.apk
+EOF
+
+mob_capture="$tmp/mob-r2-capture"
+mob_out="$tmp/mob-out"
+mob_log="$tmp/mob-pub.log"
+mkdir -p "$mob_capture"
+: >"$mob_log"
+
+PATH="$mob_gh_bin:$fake_bin:$PATH" MYDOUYIN_REPO="$mob_repo" \
+  MOCK_PUB_LOG="$mob_log" MOCK_CAPTURE_DIR="$mob_capture" \
+  EXISTING_SHA256SUMS_FILE="$mob_existing_sums" \
+  "$script_dir/release-mobile.sh" --out "$mob_out" --no-prune --jobs 4 >/dev/null
+
+python3 - "$mob_out" "$mob_log" "$mob_capture" <<'PY'
+import hashlib
+import json
+import os
+import pathlib
+import sys
+
+mob_out = pathlib.Path(sys.argv[1])
+lines = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8").splitlines()
+capture = pathlib.Path(sys.argv[3])
+
+manifest = json.loads((mob_out / "mobile-latest.json").read_text(encoding="utf-8"))
+assert manifest["version"] == "0.4.0", manifest
+assert manifest["notes"] == "- Decoupled mobile release track\n- Added unsigned iOS IPA build", manifest["notes"]
+
+want_assets = {
+    "mydouyin-tv-0.4.0-arm64-v8a.apk",
+    "mydouyin-tv-0.4.0-armeabi-v7a.apk",
+    "mydouyin-tv-0.4.0-universal.apk",
+    "mydouyin-tv-api22-0.4.0-arm64-v8a.apk",
+    "mydouyin-tv-api22-0.4.0-armeabi-v7a.apk",
+    "mydouyin-tv-api22-0.4.0-universal.apk",
+    "mydouyin-ios-0.4.0-unsigned.ipa",
+}
+assert set(manifest["assets"].keys()) == want_assets, manifest["assets"]
+for name, info in manifest["assets"].items():
+    sub = "ios" if name.endswith(".ipa") else "android-tv"
+    digest = hashlib.sha256((mob_out / sub / name).read_bytes()).hexdigest()
+    assert info["sha256"] == digest, (name, info, digest)
+
+imm = [l for l in lines if "immutable" in l]
+mut = [l for l in lines if "no-cache" in l]
+assert len(imm) == 7, imm
+assert len(mut) == 2, mut
+imm_ts = [float(l.split()[0]) for l in imm]
+mut_ts = [float(l.split()[0]) for l in mut]
+assert max(imm_ts) <= min(mut_ts), f"immutable {max(imm_ts)} finished after mutable {min(mut_ts)}"
+
+mut_keys = {l.split()[4] for l in mut}
+assert mut_keys == {
+    "almago-releases/mydouyin/mobile-latest.json",
+    "almago-releases/mydouyin/SHA256SUMS",
+}, mut_keys
+
+# Uploaded R2 SHA256SUMS must preserve desktop 0.3.19 + install.sh and drop old mobile 0.3.19.
+r2_sums = (capture / "SHA256SUMS").read_text(encoding="utf-8")
+assert "mydouyin-0.3.19-darwin-arm64.tar.gz" in r2_sums, r2_sums
+assert "install.sh" in r2_sums, r2_sums
+assert "mydouyin-tv-0.3.19-universal.apk" not in r2_sums, r2_sums
+for name in want_assets:
+    assert name in r2_sums, (name, r2_sums)
+
+gh_lines = [l for l in lines if l.startswith("GH ")]
+v_create = [l for l in gh_lines if "release create mobile-v0.4.0" in l]
+assert len(v_create) == 1, gh_lines
+assert "--latest=false" in v_create[0], v_create[0]
+assert "mobile-latest.json" in v_create[0] and "SHA256SUMS" in v_create[0], v_create[0]
+for name in want_assets:
+    assert name in v_create[0], (name, v_create[0])
+
+latest_upload = [l for l in gh_lines if "release upload mobile-latest" in l]
+latest_edit = [l for l in gh_lines if "release edit mobile-latest" in l]
+assert len(latest_upload) == 1 and "--clobber" in latest_upload[0], gh_lines
+assert "mobile-latest.json" in latest_upload[0] and "SHA256SUMS" in latest_upload[0], latest_upload[0]
+for name in want_assets:
+    assert name in latest_upload[0], (name, latest_upload[0])
+assert len(latest_edit) == 1 and "--latest=false" in latest_edit[0], gh_lines
+PY
+
+# 12. Partial mobile release (--only ios) preserves live Android APKs in mobile-latest.json and SHA256SUMS.
+ios_only_out="$tmp/mobile-ios-only"
+ios_only_log="$tmp/mobile-ios-only.log"
+: >"$ios_only_log"
+PATH="$fake_bin:$PATH" MYDOUYIN_REPO="$mob_repo" MOCK_PUB_LOG="$ios_only_log" \
+  EXISTING_MOBILE_MANIFEST_FILE="$mob_out/mobile-latest.json" \
+  EXISTING_SHA256SUMS_FILE="$mob_existing_sums" \
+  BUILD_ANDROID_TV_SCRIPT="$mob_repo/scripts/build-android-tv.sh" \
+  BUILD_IOS_IPA_SCRIPT="$mob_repo/scripts/build-ios-ipa.sh" \
+  R2_PRUNE=0 \
+  "$script_dir/release-mobile.sh" --only ios --version 0.4.1 --no-upload --out "$ios_only_out" >/dev/null
+python3 - "$ios_only_out/mobile-latest.json" "$ios_only_out/SHA256SUMS" <<'PY'
+import json, pathlib, sys
+m = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+sums = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8")
+assert m["version"] == "0.4.1", m
+assert "mydouyin-ios-0.4.1-unsigned.ipa" in m["assets"], m["assets"]
+assert "mydouyin-tv-0.4.0-arm64-v8a.apk" in m["assets"], m["assets"]
+assert "mydouyin-tv-api22-0.4.0-universal.apk" in m["assets"], m["assets"]
+assert "mydouyin-ios-0.4.0-unsigned.ipa" not in m["assets"], m["assets"]
+assert "mydouyin-tv-0.4.0-arm64-v8a.apk" in sums and "mydouyin-ios-0.4.1-unsigned.ipa" in sums, sums
+PY
 
 echo "PASS: test-build-release.sh"

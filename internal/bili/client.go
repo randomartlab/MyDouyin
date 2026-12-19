@@ -68,6 +68,7 @@ type Client struct {
 	webURL      string
 
 	mu        sync.RWMutex
+	pgcConds  map[int][]PGCFilterGroup
 	buvid3    string
 	buvid4    string
 	session   Session
@@ -248,9 +249,15 @@ func (e apiEnvelope) errText() string {
 type apiError struct {
 	Code    int
 	Message string
+	// Voucher marks Bilibili's risk-control challenge: code 0 whose data is
+	// only {"v_voucher": "voucher_..."} instead of the requested payload.
+	Voucher bool
 }
 
 func (e *apiError) Error() string {
+	if e.Voucher {
+		return "触发B站风控验证（v_voucher），请稍后重试"
+	}
 	switch e.Code {
 	case riskCodeRateLimit:
 		return "当前网络请求过于频繁（B站限流 -412），请稍候再试"
@@ -274,8 +281,15 @@ func (e *apiError) Error() string {
 
 func (c *Client) doRawJSON(ctx context.Context, endpoint string, query map[string]string, referer, cookie string, dst any) error {
 	u := endpoint
-	if len(query) > 0 {
+	if query["w_rid"] != "" {
 		u += "?" + wbiEncodeQuery(query)
+	} else if len(query) > 0 {
+		// WBI strips parentheses, including the upper bound of PGC year ranges.
+		values := make(url.Values, len(query))
+		for k, v := range query {
+			values.Set(k, v)
+		}
+		u += "?" + values.Encode()
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
@@ -355,6 +369,12 @@ func (c *Client) getAPIAtWithCookie(ctx context.Context, host, path string, para
 			}
 			return nil, -1, err
 		}
+		if env.Code == 0 && isVoucherChallenge(env.Data) {
+			if attempt < 2 {
+				continue
+			}
+			return nil, riskCodeBlocked, &apiError{Code: riskCodeBlocked, Voucher: true}
+		}
 		if env.Code == 0 {
 			return env.Data, 0, nil
 		}
@@ -371,6 +391,29 @@ func (c *Client) getAPIAtWithCookie(ctx context.Context, host, path string, para
 		return env.Data, env.Code, &apiError{Code: env.Code, Message: env.errText()}
 	}
 	return nil, riskCodeRateLimit, &apiError{Code: riskCodeRateLimit}
+}
+
+// isVoucherChallenge reports whether data is exactly {"v_voucher": "..."}.
+func isVoucherChallenge(data json.RawMessage) bool {
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(data, &obj) != nil || len(obj) != 1 {
+		return false
+	}
+	var v string
+	return json.Unmarshal(obj["v_voucher"], &v) == nil && v != ""
+}
+
+// searchType calls /x/web-interface/wbi/search/type. When the device cookie
+// keeps drawing a v_voucher challenge, it retries once without cookies: search
+// is public, and anonymous requests are not challenged.
+func (c *Client) searchType(ctx context.Context, params map[string]string) (json.RawMessage, error) {
+	const path = "/x/web-interface/wbi/search/type"
+	data, _, err := c.getAPI(ctx, path, params, true, searchReferer)
+	var ae *apiError
+	if errors.As(err, &ae) && ae.Voucher {
+		data, _, err = c.getAPIAtWithCookie(ctx, c.baseURL, path, params, true, searchReferer, "")
+	}
+	return data, err
 }
 
 // postAPI sends an authenticated x-www-form-urlencoded POST request to a
@@ -547,7 +590,7 @@ func (c *Client) Popular(ctx context.Context, page int) ([]Video, bool, error) {
 	return out, !payload.NoMore && len(out) > 0, nil
 }
 
-// Ranking fetches Bilibili's partition ranking list (/x/web-interface/ranking/v2).
+// Ranking sends the web channel's tid (RankCategories.ID) as rid, or 0 for 全站.
 func (c *Client) Ranking(ctx context.Context, rid int) ([]Video, error) {
 	params := map[string]string{
 		"rid":  itoa(rid),
@@ -576,6 +619,11 @@ func (c *Client) Ranking(ctx context.Context, rid int) ([]Video, error) {
 
 // Search queries Bilibili videos by keyword.
 func (c *Client) Search(ctx context.Context, keyword string, page int) ([]Video, bool, error) {
+	return c.SearchWithOrder(ctx, keyword, page, SearchDefault)
+}
+
+// SearchWithOrder asks Bilibili to sort the full result set before paging.
+func (c *Client) SearchWithOrder(ctx context.Context, keyword string, page int, order SearchOrder) ([]Video, bool, error) {
 	keyword = strings.TrimSpace(keyword)
 	if keyword == "" {
 		return nil, false, nil
@@ -585,10 +633,11 @@ func (c *Client) Search(ctx context.Context, keyword string, page int) ([]Video,
 	}
 	params := map[string]string{
 		"search_type": "video",
+		"order":       string(order),
 		"keyword":     keyword,
 		"page":        itoa(page),
 	}
-	data, _, err := c.getAPI(ctx, "/x/web-interface/wbi/search/type", params, true, searchReferer)
+	data, err := c.searchType(ctx, params)
 	if err != nil {
 		return nil, false, err
 	}
@@ -747,6 +796,7 @@ func (c *Client) VideoDetail(ctx context.Context, bvid string) (VideoDetail, err
 	}
 	var payload struct {
 		rawVideo
+		rawEpisodeLink
 		Pages []struct {
 			CID       int64  `json:"cid"`
 			Page      int    `json:"page"`
@@ -782,6 +832,7 @@ func (c *Client) VideoDetail(ctx context.Context, bvid string) (VideoDetail, err
 		UpowerPreview: bool(payload.UpowerPreview),
 		UpowerPlay:    bool(payload.UpowerPlay),
 	}
+	detail.EPID = payload.episodeID()
 	for i, pg := range payload.Pages {
 		idx := pg.Page
 		if idx <= 0 {
@@ -1228,27 +1279,28 @@ func (c *Client) parsePlayURLPayload(data json.RawMessage, bvid string, cid int6
 		preferH264 := c.cfg.PreferH264 || !media.SupportsHEVCHardware()
 		allowAV1 := !c.cfg.PreferH264 && media.SupportsAV1Hardware()
 		aTracks := usable(payload.Dash.Audio)
-		// Windows' muxed fMP4 bridge carries only AAC; AVPlayer plays Dolby and
-		// FLAC in the fMP4 HLS the proxy serves.
-		if runtime.GOOS != "windows" {
-			if d := payload.Dash.Dolby; d != nil {
-				aTracks = append(aTracks, usable(d.Audio)...)
-			}
-			if f := payload.Dash.Flac; f != nil && f.Audio != nil {
-				aTracks = append(aTracks, usable([]rawDashItem{*f.Audio})...)
-			}
+		if d := payload.Dash.Dolby; d != nil {
+			aTracks = append(aTracks, usable(d.Audio)...)
+		}
+		if f := payload.Dash.Flac; f != nil && f.Audio != nil {
+			aTracks = append(aTracks, usable([]rawDashItem{*f.Audio})...)
 		}
 		ranked := rankDASHVideoTracks(vTracks, qn, preferH264, allowAV1)
 		if len(ranked) > 0 {
-			var selA *DASHMedia
-			if a, ok := selectDASHAudio(aTracks); ok {
-				cp := a
-				selA = &cp
-			}
 			selV := ranked[0]
-			pb.DASH = &DASHStream{Video: selV, Audio: selA}
+			pb.DASH = &DASHStream{Video: selV}
 			for _, fb := range ranked[1:] {
-				pb.FallbackDASH = append(pb.FallbackDASH, &DASHStream{Video: fb, Audio: selA})
+				pb.FallbackDASH = append(pb.FallbackDASH, &DASHStream{Video: fb})
+			}
+			pb.AudioTracks = rankDASHAudioTracks(aTracks)
+			for _, t := range pb.AudioTracks {
+				pb.AcceptAudioQualities = append(pb.AcceptAudioQualities, QualityOption{QN: t.ID, Label: AudioQualityLabel(t.ID, t.Codecs)})
+			}
+			// Windows' muxed fMP4 bridge only carries AAC.
+			if runtime.GOOS == "windows" {
+				pb = pb.WithAudio(0, AudioTier192K)
+			} else {
+				pb = pb.WithAudio(0, AudioTierHighest)
 			}
 			pb.Quality = selV.ID
 			pb.QualityLabel = QualityLabel(selV.ID)
@@ -1333,9 +1385,10 @@ func dashCodecRank(t DASHMedia, targetQN int, preferH264 bool) int {
 			return 10
 		}
 	}
-	// macOS Apple Silicon: prefer hvc1/avc1 ahead of hev1 (which can fail
-	// strict Apple HLS fMP4 validation on some 4K/HDR streams) and AV1.
-	if targetQN >= 120 {
+	// macOS Apple Silicon (4K+) and iOS (all tiers): prefer hvc1 ahead of avc1
+	// and hev1. On iOS, hvc1 halves mobile bandwidth and avoids AVPlayer's green
+	// macroblock decode bug on some Bilibili High@L5.1 vertical avc1 streams.
+	if targetQN >= 120 || runtime.GOOS == "ios" {
 		switch cid {
 		case 12:
 			if isHev1 {
@@ -1540,42 +1593,129 @@ func selectDASHVideo(tracks []DASHMedia, wantQN int, preferH264, allowAV1 bool) 
 	return best, found
 }
 
-// selectDASHAudio prefers Dolby (E-AC-3, Atmos among it) over Hi-Res FLAC over
-// AAC (30280 > 30232 > 30216). The caller offers Dolby and FLAC only where the
-// player carries them.
-func selectDASHAudio(tracks []DASHMedia) (DASHMedia, bool) {
-	if len(tracks) == 0 {
-		return DASHMedia{}, false
-	}
-	rank := func(t DASHMedia) int {
-		low := strings.ToLower(t.Codecs)
-		isAAC := strings.HasPrefix(low, "mp4a") || t.ID == 30280 || t.ID == 30232 || t.ID == 30216
-		score := 0
-		switch {
-		case strings.HasPrefix(low, "ec-3"), strings.HasPrefix(low, "ac-3"), t.ID == 30250:
-			score += 3000
-		case strings.HasPrefix(low, "flac"), t.ID == 30251:
-			score += 2000
-		case isAAC:
-			score += 1000
-		}
-		switch t.ID {
-		case 30280:
-			score += 300
-		case 30232:
-			score += 200
-		case 30216:
-			score += 100
-		}
-		return score
-	}
-	best := tracks[0]
-	for _, t := range tracks[1:] {
-		if rank(t) > rank(best) || (rank(t) == rank(best) && t.Bandwidth > best.Bandwidth) {
-			best = t
+const (
+	AudioTierHighest = ""
+	AudioTierFLAC    = "flac"
+	AudioTier192K    = "192k"
+	AudioTier132K    = "132k"
+	AudioTier64K     = "64k"
+)
+
+// Ordered best first. Bilibili's track IDs don't increase with quality.
+var audioTiers = [...]struct {
+	tier  string
+	id    int
+	label string
+}{
+	{AudioTierHighest, 30250, "杜比全景声"},
+	{AudioTierFLAC, 30251, "Hi-Res 无损"},
+	{AudioTier192K, 30280, "高音质 192K"},
+	{AudioTier132K, 30232, "标准 132K"},
+	{AudioTier64K, 30216, "流畅 64K"},
+}
+
+func ValidAudioTier(v string) bool {
+	for _, t := range audioTiers {
+		if t.tier == v {
+			return true
 		}
 	}
-	return best, true
+	return false
+}
+
+func NormalizeAudioTier(v string) string {
+	v = strings.ToLower(strings.TrimSpace(v))
+	if ValidAudioTier(v) {
+		return v
+	}
+	return AudioTierHighest
+}
+
+func audioRank(id int, codecs string) int {
+	low := strings.ToLower(codecs)
+	switch {
+	case strings.HasPrefix(low, "ec-3"), strings.HasPrefix(low, "ac-3"):
+		id = 30250
+	case strings.HasPrefix(low, "flac"):
+		id = 30251
+	}
+	for i, t := range audioTiers {
+		if t.id == id {
+			return i
+		}
+	}
+	return len(audioTiers)
+}
+
+func AudioQualityLabel(id int, codecs string) string {
+	if i := audioRank(id, codecs); i < len(audioTiers) {
+		return audioTiers[i].label
+	}
+	if codecs != "" {
+		return codecs
+	}
+	return itoa(id)
+}
+
+func rankDASHAudioTracks(tracks []DASHMedia) []DASHMedia {
+	best := make(map[int]DASHMedia, len(tracks))
+	for _, t := range tracks {
+		if prev, ok := best[t.ID]; !ok || t.Bandwidth > prev.Bandwidth {
+			best[t.ID] = t
+		}
+	}
+	out := tracks[:0]
+	for _, t := range best {
+		out = append(out, t)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		a, b := out[i], out[j]
+		ra, rb := audioRank(a.ID, a.Codecs), audioRank(b.ID, b.Codecs)
+		if ra == rb {
+			return a.Bandwidth > b.Bandwidth
+		}
+		return ra < rb
+	})
+	return out
+}
+
+// WithAudio applies the user's explicit choice ahead of the default ceiling.
+// Keep video fallbacks independent of the original playback.
+func (pb Playback) WithAudio(wantAudioQN int, maxTier string) Playback {
+	if len(pb.AudioTracks) == 0 || pb.DASH == nil {
+		return pb
+	}
+	limit := audioRank(wantAudioQN, "")
+	if wantAudioQN <= 0 {
+		tier := NormalizeAudioTier(maxTier)
+		for i, t := range audioTiers {
+			if t.tier == tier {
+				limit = i
+				break
+			}
+		}
+	}
+	chosen := pb.AudioTracks[0]
+	best := audioRank(chosen.ID, chosen.Codecs)
+	for _, t := range pb.AudioTracks {
+		if wantAudioQN > 0 && t.ID == wantAudioQN {
+			chosen = t
+			break
+		}
+		rank := audioRank(t.ID, t.Codecs)
+		if (best < limit && rank > best) || (rank >= limit && rank < best) {
+			chosen, best = t, rank
+		}
+	}
+	pb.AudioQuality, pb.AudioQualityLabel = chosen.ID, AudioQualityLabel(chosen.ID, chosen.Codecs)
+	pb.DASH = &DASHStream{Video: pb.DASH.Video, Audio: &chosen}
+	pb.FallbackDASH = slices.Clone(pb.FallbackDASH)
+	for i, fb := range pb.FallbackDASH {
+		if fb != nil {
+			pb.FallbackDASH[i] = &DASHStream{Video: fb.Video, Audio: &chosen}
+		}
+	}
+	return pb
 }
 
 // Danmaku concurrently fetches 6-minute protobuf danmaku segments from
@@ -1690,7 +1830,11 @@ func decodeDanmakuSegment(resp *http.Response) ([]Danmaku, error) {
 // Comments fetches read-only video comments via /x/v2/reply/wbi/main.
 // sortMode: 3 = hot (default), 2 = latest.
 func (c *Client) Comments(ctx context.Context, aid int64, offset string, sortMode int) (CommentPage, error) {
-	if aid <= 0 {
+	return c.CommentsByType(ctx, 1, aid, offset, sortMode)
+}
+
+func (c *Client) CommentsByType(ctx context.Context, commentType int, oid int64, offset string, sortMode int) (CommentPage, error) {
+	if commentType <= 0 || oid <= 0 {
 		return CommentPage{}, nil
 	}
 	if sortMode != 2 && sortMode != 3 {
@@ -1700,8 +1844,8 @@ func (c *Client) Comments(ctx context.Context, aid int64, offset string, sortMod
 		Offset string `json:"offset"`
 	}{Offset: offset})
 	params := map[string]string{
-		"type":           "1",
-		"oid":            strconv.FormatInt(aid, 10),
+		"type":           itoa(commentType),
+		"oid":            strconv.FormatInt(oid, 10),
 		"mode":           itoa(sortMode),
 		"pagination_str": string(pagObj),
 		"plat":           "1",
@@ -1750,15 +1894,19 @@ func (c *Client) Comments(ctx context.Context, aid int64, offset string, sortMod
 
 // Replies fetches sub-replies under a root comment via /x/v2/reply/reply.
 func (c *Client) Replies(ctx context.Context, aid, rootRPID int64, page int) (CommentPage, error) {
-	if aid <= 0 || rootRPID <= 0 {
+	return c.RepliesByType(ctx, 1, aid, rootRPID, page)
+}
+
+func (c *Client) RepliesByType(ctx context.Context, commentType int, oid, rootRPID int64, page int) (CommentPage, error) {
+	if commentType <= 0 || oid <= 0 || rootRPID <= 0 {
 		return CommentPage{}, nil
 	}
 	if page < 1 {
 		page = 1
 	}
 	params := map[string]string{
-		"type": "1",
-		"oid":  strconv.FormatInt(aid, 10),
+		"type": itoa(commentType),
+		"oid":  strconv.FormatInt(oid, 10),
 		"root": strconv.FormatInt(rootRPID, 10),
 		"pn":   itoa(page),
 		"ps":   "20",
@@ -2019,7 +2167,10 @@ type rawReply struct {
 	Content struct {
 		Message string `json:"message"`
 		Emote   map[string]struct {
-			URL string `json:"url"`
+			URL  string `json:"url"`
+			Meta struct {
+				Size int `json:"size"`
+			} `json:"meta"`
 		} `json:"emote"`
 		Members []struct {
 			MID   flexInt64 `json:"mid"`
@@ -2068,10 +2219,14 @@ func (r rawReply) toComment() Comment {
 			mentions[name] = int64(m.MID)
 		}
 	}
-	emotes := make(map[string]string, len(r.Content.Emote))
+	type parsedEmote struct {
+		url  string
+		size int
+	}
+	emotes := make(map[string]parsedEmote, len(r.Content.Emote))
 	for name, e := range r.Content.Emote {
 		if e.URL != "" {
-			emotes[name] = NormalizeImageURL(e.URL)
+			emotes[name] = parsedEmote{url: NormalizeImageURL(e.URL), size: e.Meta.Size}
 		}
 	}
 	jumps := make(map[string]CommentSegment, len(r.Content.JumpURL))
@@ -2087,7 +2242,15 @@ func (r rawReply) toComment() Comment {
 	msg := strings.TrimSpace(r.Content.Message)
 	c.ReplyTo, c.ReplyToMID, msg = cutReplyTo(msg, mentions)
 	c.Content = msg
-	c.Segments = commentSegments(msg, emotes, mentions, jumps)
+	emoteURLs := make(map[string]string, len(emotes))
+	emoteSizes := make(map[string]int, len(emotes))
+	for name, pe := range emotes {
+		emoteURLs[name] = pe.url
+		if pe.size > 0 {
+			emoteSizes[name] = pe.size
+		}
+	}
+	c.Segments = commentSegments(msg, emoteURLs, emoteSizes, mentions, jumps)
 	for _, p := range r.Content.Pictures {
 		if p.Src != "" {
 			c.Pictures = append(c.Pictures, CommentPicture{URL: NormalizeImageURL(p.Src), Width: int(p.Width), Height: int(p.Height)})
@@ -2128,7 +2291,7 @@ func cutReplyTo(msg string, mentions map[string]int64) (string, int64, string) {
 // commentSegments splits msg into its text, the emotes it names, the
 // users it mentions and the words Bilibili links (jumps: to its search, a
 // video or a page), or returns nil when it has none.
-func commentSegments(msg string, emotes map[string]string, mentions map[string]int64, jumps map[string]CommentSegment) []CommentSegment {
+func commentSegments(msg string, emotes map[string]string, emoteSizes map[string]int, mentions map[string]int64, jumps map[string]CommentSegment) []CommentSegment {
 	var segs []CommentSegment
 	text := 0
 	for i := 0; i < len(msg); {
@@ -2143,8 +2306,9 @@ func commentSegments(msg string, emotes map[string]string, mentions map[string]i
 		case n > 0:
 		case msg[i] == '[':
 			if j := strings.IndexByte(msg[i:], ']'); j > 0 {
-				if u := emotes[msg[i:i+j+1]]; u != "" {
-					seg, n = CommentSegment{Kind: SegmentEmote, Text: msg[i : i+j+1], URL: u}, j+1
+				token := msg[i : i+j+1]
+				if u := emotes[token]; u != "" {
+					seg, n = CommentSegment{Kind: SegmentEmote, Text: token, URL: u, Size: emoteSizes[token]}, j+1
 				}
 			}
 		case msg[i] == '@':

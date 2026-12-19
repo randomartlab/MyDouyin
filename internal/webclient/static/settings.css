@@ -1,0 +1,103 @@
+.preferences {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 24rem), 1fr));
+  gap: 1rem;
+  max-inline-size: 68rem;
+  margin-block: 1rem;
+  padding: 0;
+}
+
+.preferences.accounts-list {
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 20rem), 1fr));
+  max-inline-size: none;
+}
+
+.preferences .panel,
+.pref-dialog {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+  padding: clamp(1rem, 2vw, 1.5rem);
+}
+
+:is(.preferences, .pref-dialog) h2 {
+  font-size: 1.15rem;
+  margin: 0;
+}
+
+:is(.preferences, .pref-dialog) p {
+  line-height: 1.6;
+  margin-block: .65rem 1rem;
+}
+
+:is(.preferences, .pref-dialog) :is(p, ul, .row):empty {
+  display: none;
+}
+
+.preferences,
+.preferences ul {
+  list-style: none;
+  padding-inline-start: 0;
+}
+
+.preferences li.row {
+  padding-block: .75rem;
+  border-block-start: 1px solid var(--line);
+}
+
+.preferences li.row span,
+.pref-dialog h2 {
+  flex: 1;
+}
+
+.preferences form ~ :not(:empty) {
+  margin-block-start: .75rem;
+}
+
+.pref-field {
+  display: grid;
+  gap: .4rem;
+  margin-block: 1rem;
+}
+
+.pref-field label {
+  font-size: .9rem;
+}
+
+.pref-field input {
+  min-inline-size: 0;
+  inline-size: 100%;
+  font-size: max(1rem, 1em);
+  min-block-size: 3rem;
+  background: var(--bg);
+}
+
+.pref-field input:user-invalid {
+  border-color: var(--accent);
+}
+
+.pref-dialog {
+  inline-size: min(25rem, 92vw);
+  color: var(--text);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 1.25rem;
+}
+
+.pref-dialog::backdrop {
+  background: rgb(0 0 0 / 60%);
+}
+
+.pref-dialog img:not([hidden]) {
+  display: block;
+  inline-size: min(100%, 16rem);
+  margin: 1rem auto;
+  padding: .5rem;
+  border-radius: .5rem;
+  background: white;
+}
+
+@media (pointer: coarse) {
+  :is(.preferences, .pref-dialog) button {
+    min-block-size: 3rem;
+  }
+}

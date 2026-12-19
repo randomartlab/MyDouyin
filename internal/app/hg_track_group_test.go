@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -138,6 +139,22 @@ func TestHGSeasonGroupingRules(t *testing.T) {
 		}
 	})
 
+	t.Run("a shared album or matching season label confirms a gap", func(t *testing.T) {
+		for _, tc := range []struct{ album, label string }{{"album", ""}, {"", "第6季"}, {"", ""}} {
+			groups := hgGroupReservations([]hgReservation{
+				{Series: hg.Series{ID: "s6", Title: "苍途问道6", AlbumID: tc.album}, SeasonLabel: tc.label},
+				{Series: hg.Series{ID: "s1", Title: "苍途问道", AlbumID: tc.album}},
+			})
+			if tc.album == "" && tc.label == "" {
+				if len(groups) != 2 {
+					t.Fatal("an isolated number was treated as a season")
+				}
+			} else if len(groups) != 1 || groups[0].Primary.SeasonNum != 6 || groups[0].Members[0].SeasonNum != 1 {
+				t.Fatalf("%+v: %+v", tc, groups)
+			}
+		}
+	})
+
 	t.Run("single entry with explicit season stays ungrouped", func(t *testing.T) {
 		rGroups := hgGroupReservations([]hgReservation{{
 			Series:      hg.Series{ID: "2002", Title: "逆袭千金"},
@@ -150,17 +167,45 @@ func TestHGSeasonGroupingRules(t *testing.T) {
 	})
 }
 
-func TestHGDistributeMasonryBalancesHeights(t *testing.T) {
-	t.Parallel()
-	// Item 0 is tall (e.g. expanded 10-season card); items 1..5 are short.
-	// Subsequent short items should pack into columns 1 and 2 instead of stacking on column 0.
-	heights := []float32{800, 260, 260, 260, 260, 260}
-	buckets := hgDistributeMasonry(len(heights), 3, 14, func(i int) float32 { return heights[i] })
-	if len(buckets[0]) != 1 || buckets[0][0] != 0 {
-		t.Fatalf("tall card column 0 = %v, want [0] only", buckets[0])
+func TestHGTrackBareSeasonsAcrossTabsAndLayouts(t *testing.T) {
+	a, tt := newHGTestApp(t, &stubHGService{})
+	a.switchMode(modeHongguo)
+	for i, title := range []string{"《天道余途： 苍途问道》", "天道余途:苍途问道2", "天道余途：苍途问道3", "天道余途 : 苍途问道4", "天道余途： 苍途问道5", "《天道余途： 苍途问道6》", "天道余途： 苍途问道2026"} {
+		s := hg.Series{ID: fmt.Sprint(i + 1), Title: title}
+		if _, err := a.hg.hist.ToggleFavorite(s); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.hg.hist.RecordProgress(s, hg.Episode{ID: s.ID, Index: 1}, time.Second); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.hg.res.Reserve(hg.ReservationEntry{SeriesID: s.ID, Title: title}, time.Now()); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if len(buckets[1]) < 2 || len(buckets[2]) < 2 {
-		t.Fatalf("shorter columns did not pack remaining cards: %v", buckets)
+	a.hgSelectRoot(hgRootTrack)
+	tt.Frame()
+	click := func(label string) {
+		t.Helper()
+		if err := tt.Click(label); err != nil {
+			t.Fatalf("%v: %q", err, tt.Texts())
+		}
+		tt.Frame()
+	}
+	for _, tab := range []string{"我的追剧 (7)", "最近观看 (7)", "我的预约 (7)"} {
+		click(tab)
+		for _, layout := range []string{"列表", "瀑布流"} {
+			click(layout)
+			if !tt.HasText("共 6 季") || !tt.HasText("天道余途： 苍途问道2026") {
+				t.Fatalf("%s %s: %q", tab, layout, tt.Texts())
+			}
+			click("展开 6 季")
+			for i := 1; i <= 6; i++ {
+				if !tt.HasText(fmt.Sprintf("第%d季", i)) {
+					t.Fatalf("%s %s: missing season %d: %q", tab, layout, i, tt.Texts())
+				}
+			}
+			click("收起")
+		}
 	}
 }
 
@@ -475,6 +520,92 @@ func TestHGTrackWaterfallToggleDenseAndPersistence(t *testing.T) {
 	}
 }
 
+func TestHGTrackWaterfallAlignedRows(t *testing.T) {
+	a, tt := newHGTestApp(t, &stubHGService{})
+	a.switchMode(modeHongguo)
+	a.setHGTrackWaterfall(true)
+	const cols = 9
+	var titles [2 * cols]string
+	for i := range titles {
+		title := fmt.Sprintf("短剧%02d", i)
+		if i%3 == 1 {
+			title += "春风又绿江南岸明月何时照我还"
+		}
+		titles[i] = title
+	}
+	now := time.Now()
+	for i := len(titles) - 1; i >= 0; i-- {
+		s := hg.Series{ID: fmt.Sprintf("aligned-%02d", i), Title: titles[i], EpisodeCount: 30}
+		if i%4 == 2 {
+			s.EpisodeCount = 0
+		}
+		if _, err := a.hg.hist.ToggleFavorite(s); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.hg.hist.RecordProgress(s, hg.Episode{ID: s.ID + "-ep", Index: 2}, 12*time.Second); err != nil {
+			t.Fatal(err)
+		}
+		entry := hg.ReservationEntry{SeriesID: s.ID, Title: s.Title}
+		if i%2 == 0 {
+			entry.ExpectedText = "下周上线"
+		}
+		if err := a.hg.res.Reserve(entry, now.Add(-time.Duration(i)*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a.hg.trackRev++
+	a.hg.resRev++
+	a.hgSelectRoot(hgRootTrack)
+	tt.Frame()
+	for tab, label := range []string{"追剧", "最近观看", "我的预约"} {
+		if tab > 0 {
+			if err := tt.Click(fmt.Sprintf("%s (%d)", label, len(titles))); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, dense := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/dense=%t", label, dense), func(t *testing.T) {
+				a.hgDenseGrid = dense
+				tt.SetSize(onOff(dense, 1520, 2080), 1200)
+				tt.Frame()
+				var covers [2 * cols]ui.Rect
+				for i, title := range titles {
+					r, ok := tt.Find(title)
+					if !ok {
+						t.Fatalf("missing %q", title)
+					}
+					covers[i] = r
+				}
+				img := tt.Image()
+				gap := onOff(dense, 10, 14)
+				secondY := int(math.Round(float64(covers[cols].Y)))
+				var bottom int
+				for col, top := range covers[:cols] {
+					below := covers[cols+col]
+					if top.Y != covers[0].Y || below.Y != covers[cols].Y || below.X != top.X || (col > 0 && top.X <= covers[col-1].X) {
+						t.Fatalf("column %d: covers %+v / %+v, want aligned rows at y=%v and %v", col, top, below, covers[0].Y, covers[cols].Y)
+					}
+					// Find the painted bottom edge above the second cover using the gutter color.
+					x := int(top.X + top.W/2)
+					y := secondY - gap/2
+					for y > int(top.Y+top.H) && img.RGBAAt(x, y) == img.RGBAAt(int(top.X)-gap/2, y) {
+						y--
+					}
+					if col == 0 {
+						bottom = y
+						// The cover starts one pixel inside the next card's border.
+						if got := secondY - bottom - 2; got < gap-1 || got > gap+1 {
+							t.Fatalf("row gap = %d, want %d", got, gap)
+						}
+					} else if y != bottom {
+						t.Fatalf("column %d: painted bottom y=%d, want %d", col, y, bottom)
+					}
+				}
+			})
+		}
+	}
+}
+
 // #570: Large track and reservation collections in waterfall mode must be
 // virtualized so scrolling builds only a bounded window of cards per frame.
 func TestHGTrackWaterfallVirtualizesLargeCollections(t *testing.T) {
@@ -523,19 +654,8 @@ func TestHGTrackWaterfallVirtualizesLargeCollections(t *testing.T) {
 	if tt.HasText("海量追剧项-0001") {
 		t.Fatalf("oldest track waterfall card (1) should not be built while scrolled to top")
 	}
-	if len(a.hg.trackCache.trackWFSlabs) < 20 {
-		t.Fatalf("expected many cached masonry slabs, got %d", len(a.hg.trackCache.trackWFSlabs))
-	}
 
-	// Verify slab slice is reused across steady frames (no per-frame masonry recompute).
-	firstSlabPtr := &a.hg.trackCache.trackWFSlabs[0]
-	tt.Frame()
-	if &a.hg.trackCache.trackWFSlabs[0] != firstSlabPtr {
-		t.Fatalf("track waterfall slabs rebuilt unnecessarily on unchanged frame")
-	}
-
-	// Scroll to the last slab: bottom cards materialize and top cards are dropped.
-	a.hg.trackWaterfallList.ScrollTo(len(a.hg.trackCache.trackWFSlabs)-1, ui.Start)
+	a.hg.trackWaterfallList.ScrollToEnd()
 	tt.Frame()
 	if !tt.HasText("海量追剧项-0001") {
 		t.Fatalf("oldest track waterfall card (1) should appear after scrolling to bottom")
@@ -561,9 +681,9 @@ func TestHGTrackWaterfallVirtualizesLargeCollections(t *testing.T) {
 	if tt.HasText(fmt.Sprintf("海量预约项-%04d", total)) {
 		t.Fatalf("last reservation waterfall card (%d) should not be built while scrolled to top", total)
 	}
-	resSlabPtr := &a.hg.trackCache.resWFSlabs[0]
+	a.hg.resWaterfallList.ScrollToEnd()
 	tt.Frame()
-	if &a.hg.trackCache.resWFSlabs[0] != resSlabPtr {
-		t.Fatalf("reservation waterfall slabs rebuilt unnecessarily on unchanged frame")
+	if !tt.HasText(fmt.Sprintf("海量预约项-%04d", total)) || tt.HasText("海量预约项-0001") {
+		t.Fatal("expected only the tail of the reservation waterfall after scrolling to bottom")
 	}
 }

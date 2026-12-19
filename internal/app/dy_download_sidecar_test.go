@@ -12,7 +12,6 @@ import (
 
 	"douyin/internal/dy"
 	"douyin/internal/hg"
-	"douyin/internal/media"
 )
 
 func TestFormatDanmakuASSTimestampsColorsEscapingAndOrientation(t *testing.T) {
@@ -253,13 +252,9 @@ func TestDanmakuSidecarFormatsOrientationAndASSFallbackPlayback(t *testing.T) {
 		t.Fatalf("parsed[2] mismatch: %+v", parsed[2])
 	}
 
-	// Built-in offline playback of an ASS-only non-Bili video opens the Bili player with .ass danmaku loaded.
+	// A Douyin download with its danmaku saved as .ass alone opens in Douyin's
+	// player, not the Bili one, the .ass its bullet comments.
 	a, tt, _ := newBiliTestApp(t, &stubBiliService{})
-	opened := ""
-	a.openBiliStream = func(_ context.Context, rawURL string, _ media.StreamOptions, _ bool) (players, error) {
-		opened = rawURL
-		return players{}, nil
-	}
 	a.playDownloadedFile(&dyDownloadJob{
 		Platform:  platformDouyin,
 		ID:        "dy-ass-only-1",
@@ -267,11 +262,15 @@ func TestDanmakuSidecarFormatsOrientationAndASSFallbackPlayback(t *testing.T) {
 		Dst:       assOnlyVideo,
 		Completed: true,
 	})
-	waitUntil(t, a, tt, "ass-only local video opened", func() bool {
-		return opened != "" && a.bili != nil && a.bili.player != nil
-	})
-	if len(a.bili.player.danmaku) != 3 || a.bili.player.danmaku[0].Text != "带逗号, 的滚动弹幕" {
-		t.Fatalf("offline player failed to load .ass fallback danmaku: %+v", a.bili.player.danmaku)
+	if a.mode != modeDouyin || a.bili != nil && a.bili.player != nil || a.cur().list[0].v.ID != localIDPrefix+assOnlyVideo {
+		t.Fatalf("opened in mode %v, bili player %v", a.mode, a.bili != nil && a.bili.player != nil)
+	}
+	s := a.cur().list[0]
+	s.v.Duration = 10 * time.Second // the fake file has no stream to tell it
+	waitUntil(t, a, tt, "ass-only sidecars read", func() bool { return a.localSidecars(s) != nil })
+	a.loadDanmaku(s, 0)
+	if len(s.danmaku) != 3 || s.danmaku[0].Text != "带逗号, 的滚动弹幕" {
+		t.Fatalf("Douyin's player failed to load .ass fallback danmaku: %+v", s.danmaku)
 	}
 
 	// Douyin vertical vs landscape orientation + Hongguo vertical orientation.
@@ -455,4 +454,44 @@ func TestSettingsDownloadDanmakuFormatAndBatchConvertXMLToASS(t *testing.T) {
 	waitUntil(t, a, tt, "empty dir toast shown", func() bool {
 		return !a.dl.convertingASS && tt.HasText("当前下载目录没有待转换的 XML 弹幕")
 	})
+}
+
+// A local video plays in Douyin's player with what was saved beside it: the
+// .srt over the picture and the .xml's bullet comments, 32 seconds at a time
+// as Douyin's own; 弹幕 toggles them, with no field to send one.
+func TestLocalVideoSidecarsInDouyinPlayer(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	dir := t.TempDir()
+	video := filepath.Join(dir, "clip.mp4")
+	if err := os.WriteFile(video, []byte("fake-mp4"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeDanmakuSidecars(video, 0, []danmakuXMLEntry{
+		{At: time.Second, Mode: 1, Color: 0xFFFFFF, Text: "开头的弹幕"},
+		{At: 40 * time.Second, Mode: 1, Color: 0xFFFFFF, Text: "后面的弹幕"},
+	}, danmakuFormatXML, true)
+	writeSRTSidecar(video, "zh", []subtitleSRTCue{{From: 0, To: 5 * time.Second, Text: "本地字幕第一句"}})
+
+	p := stub("clip", 1)
+	s := p.list[0]
+	s.v = dy.Video{ID: localIDPrefix + video, Duration: time.Minute}
+	ready(t, s)
+	a := withRoots(&app{pages: []*page{p}, posted: make(chan func(), 64)})
+	tt := newTester(a)
+	tt.Frame()
+	waitUntil(t, a, tt, "the subtitle over the picture", func() bool { return tt.HasText("本地字幕第一句") })
+	if _, ok := tt.Find("弹幕"); !ok {
+		t.Fatalf("no 弹幕 toggle: %q", tt.Texts())
+	}
+	if _, ok := tt.Find("弹幕内容"); ok {
+		t.Fatal("a local video offers to send bullet comments")
+	}
+	a.loadDanmaku(s, 0)
+	if len(s.danmaku) != 1 || s.danmaku[0].Text != "开头的弹幕" {
+		t.Fatalf("first 32s: %+v", s.danmaku)
+	}
+	a.loadDanmaku(s, 30*time.Second)
+	if n := len(s.danmaku); n == 0 || s.danmaku[n-1].Text != "后面的弹幕" {
+		t.Fatalf("next 32s: %+v", s.danmaku)
+	}
 }

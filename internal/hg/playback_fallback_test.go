@@ -201,6 +201,50 @@ func dynamicLegacyAnswer(t *testing.T) string {
 	return mustJSON(t, map[string]any{"code": 0, "data": map[string]any{"video_model": model}})
 }
 
+func TestPlaybackMixedVideoLists(t *testing.T) {
+	const regular = `{"main_url":"https://cdn.example/regular.mp4","codec_type":"bytevc1"}`
+	const unsupported = `{"main_url":"https://cdn.example/unsupported.mp4","codec_type":"bytevc2"}`
+	t.Run("broken alternative preserves codec negotiation", func(t *testing.T) {
+		for _, dynamic := range []string{`"invalid"`, `{"dynamic_video_list":[{}]}`} {
+			body := `{"video_list":[` + unsupported + `],"dynamic_video":` + dynamic + `,"fallback_api":"https://cdn.example/retry"}`
+			pb, fallback, err := parseVideoModel([]byte(body), 0, pugcEpisode)
+			if err != nil || UnsupportedCodec(pb) != "bytevc2" || fallback != "https://cdn.example/retry" {
+				t.Fatalf("lost the regular stream or its fallback API, err=%v", err)
+			}
+		}
+	})
+	for _, tc := range []struct {
+		name, list string
+		wantDash   bool
+	}{
+		{"placeholder", `[{}]`, true},
+		{"invalid URL", `[{"main_url":"invalid"}]`, true},
+		{"unsupported codec", `[` + unsupported + `]`, true},
+		{"playable regular stream", `[` + unsupported + `,` + regular + `]`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := strings.Replace(dynamicLegacyAnswer(t), `"video_list":[]`, `"video_list":`+tc.list, 1)
+			pb, err := parseFallbackPlayback([]byte(raw), "", pugcEpisode)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stream, _ := SelectStream(pb, "", false)
+			if !tc.wantDash {
+				if stream.URL != "https://cdn.example/regular.mp4" || stream.Dash || pb.AudioURL != "" || pb.Protected {
+					t.Fatal("playable regular stream replaced or mixed with dynamic tracks")
+				}
+				return
+			}
+			if !HasDecodableStream(pb) || len(pb.Streams) != 1 || !stream.Dash || stream.URL != "https://cdn.example/v-720.mp4" || !pb.Protected {
+				t.Fatal("expected the decodable dynamic video with its own protection metadata")
+			}
+			if pb.AudioURL != "https://cdn.example/a.m4a" || pb.AudioBackupURL != "https://cdn.example/a-b.m4a" || pb.AudioInitRange != "0-599" || pb.AudioIndexRange != "600-899" {
+				t.Fatal("missing dynamic audio or segment ranges")
+			}
+		})
+	}
+}
+
 func TestResolvePlaybackFallsBackForNonComicContent(t *testing.T) {
 	ctx := context.Background()
 

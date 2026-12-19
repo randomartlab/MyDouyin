@@ -2,12 +2,33 @@ package bili
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"sync"
 	"testing"
 )
+
+func TestMovieArchiveEpisode(t *testing.T) {
+	for _, tc := range []struct {
+		fields string
+		want   int64
+	}{
+		{`"jump_url":"//www.bilibili.com/bangumi/play/ep8709645?theme=movie"`, 8709645},
+		{`"ep_id":"8709645"`, 8709645},
+		{`"jump_url":"//www.bilibili.com/video/BV1gnCizmEBU"`, 0},
+		{`"redirect_url":"/bangumi/play/epinvalid"`, 0},
+	} {
+		var item rawDynamicItem
+		if err := json.Unmarshal([]byte(`{"modules":{"module_dynamic":{"major":{"type":"MAJOR_TYPE_ARCHIVE","archive":{"bvid":"BV1gnCizmEBU",`+tc.fields+`}}}}}`), &item); err != nil {
+			t.Fatal(err)
+		}
+		if v, ok := item.card(false); !ok || v.EPID != tc.want || v.BVID != "BV1gnCizmEBU" {
+			t.Errorf("%s: got %q ep%d, want ep%d", tc.fields, v.BVID, v.EPID, tc.want)
+		}
+	}
+}
 
 // 关注动态 (#280): 综合 holds videos, picture posts and forwards, 视频 the
 // videos only, either of one followed UP; the side panel lists the UPs.
@@ -110,7 +131,7 @@ func TestDynamicFeedKindsUploaderAndUpList(t *testing.T) {
 	}
 }
 
-func TestDynamicFeedIncludeTextAndRichPostMetadata(t *testing.T) {
+func TestBiliDynamicFeedIncludeTextAndRichPostMetadata(t *testing.T) {
 	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -118,7 +139,7 @@ func TestDynamicFeedIncludeTextAndRichPostMetadata(t *testing.T) {
 			w.Write([]byte(`{"code":0,"data":{"b_3":"B3","b_4":"B4"}}`))
 		case "/x/polymer/web-dynamic/v1/feed/all":
 			w.Write([]byte(`{"code":0,"data":{"has_more":false,"offset":"","items":[
-				{"id_str":"20","type":"DYNAMIC_TYPE_DRAW","modules":{"module_author":{"mid":99,"name":"影视飓风","face":"//i0.hdslb.com/up.jpg","pub_time":"2小时前"},
+				{"id_str":"20","type":"DYNAMIC_TYPE_DRAW","basic":{"comment_type":11,"comment_id_str":"998877665544332211"},"modules":{"module_author":{"mid":99,"name":"影视飓风","face":"//i0.hdslb.com/up.jpg","pub_time":"2小时前"},
 					"module_dynamic":{"topic":{"name":"摄影"},"major":{"type":"MAJOR_TYPE_OPUS","opus":{"title":"开箱报告","summary":{"text":"第一行\n第二行"},"pics":[{"url":"http://i0.hdslb.com/p1.jpg"},{"url":"//i0.hdslb.com/p2.jpg"}]}}}}},
 				{"id_str":"21","type":"DYNAMIC_TYPE_WORD","modules":{"module_author":{"mid":100,"name":"文字君","pub_ts":1735000200},
 					"module_dynamic":{"desc":{"text":"纯文字第一行\n纯文字第二行"},"major":null}}},
@@ -150,6 +171,9 @@ func TestDynamicFeedIncludeTextAndRichPostMetadata(t *testing.T) {
 	if draw.Dynamic == nil || draw.Dynamic.Kind != "draw" || draw.Dynamic.Title != "开箱报告" || draw.Dynamic.Text != "第一行\n第二行" || draw.Dynamic.Topic != "摄影" {
 		t.Fatalf("draw dynamic = %+v", draw.Dynamic)
 	}
+	if draw.Dynamic.CommentType != 11 || draw.Dynamic.CommentOID != 998877665544332211 {
+		t.Fatalf("album comment target = %+v", draw.Dynamic)
+	}
 	if len(draw.Dynamic.Pictures) != 2 || draw.Dynamic.Pictures[0] != "https://i0.hdslb.com/p1.jpg" || draw.Dynamic.Pictures[1] != "https://i0.hdslb.com/p2.jpg" {
 		t.Fatalf("draw pictures = %+v", draw.Dynamic.Pictures)
 	}
@@ -161,7 +185,100 @@ func TestDynamicFeedIncludeTextAndRichPostMetadata(t *testing.T) {
 	if fwd.Owner.Name != "转发者" || fwd.TName != "转发" || fwd.Cover != "https://i0.hdslb.com/orig1.jpg" || fwd.Dynamic == nil {
 		t.Fatalf("forward item = %+v", fwd)
 	}
+	if word.Dynamic.CommentType != 17 || word.Dynamic.CommentOID != 21 || fwd.Dynamic.CommentType != 17 || fwd.Dynamic.CommentOID != 22 {
+		t.Fatalf("word and forward threads = %+v, %+v", word.Dynamic, fwd.Dynamic)
+	}
 	if fwd.Dynamic.Kind != "forward" || fwd.Dynamic.ForwardText != "说得太好了" || fwd.Dynamic.OrigAuthor.Name != "原作者" || fwd.Dynamic.OrigText != "原动态正文" || len(fwd.Dynamic.OrigPictures) != 1 {
 		t.Fatalf("forward post = %+v", fwd.Dynamic)
+	}
+}
+
+func TestBiliSpacePostCommentTargets(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/x/frontend/finger/spi":
+			w.Write([]byte(`{"code":0,"data":{"b_3":"B3","b_4":"B4"}}`))
+		case "/x/polymer/web-dynamic/v1/feed/space":
+			if r.FormValue("host_mid") != "123" {
+				t.Error("missing space mid")
+			}
+			w.Write([]byte(`{"code":0,"data":{"items":[
+				{"id_str":"1","type":"DYNAMIC_TYPE_DRAW","modules":{"module_dynamic":{"major":{"draw":{"id":41,"items":[{"src":"//i0.hdslb.com/1.jpg"}]}}}}},
+				{"id_str":"2","type":"DYNAMIC_TYPE_ARTICLE","modules":{"module_dynamic":{"major":{"article":{"cvid":"42","title":"专栏"}}}}},
+				{"id_str":"3","type":"DYNAMIC_TYPE_WORD","basic":{"comment_type":12,"comment_id_str":"43"},"modules":{"module_dynamic":{"desc":{"text":"正文"}}}}
+			]}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	c := New(Config{BaseURL: srv.URL, HTTPClient: srv.Client()})
+	pg, err := c.DynamicVideos(t.Context(), DynamicQuery{Space: true, MID: 123, All: true, IncludeText: true})
+	if err != nil || len(pg.Items) != 3 {
+		t.Fatalf("space = %+v, %v", pg, err)
+	}
+	for i, kind := range []int{11, 12, 12} {
+		if p := pg.Items[i].Dynamic; p == nil || p.CommentType != kind || p.CommentOID != int64(i+41) {
+			t.Fatalf("post %d target = %+v", i, p)
+		}
+	}
+}
+
+func TestBiliDynamicCommentRequests(t *testing.T) {
+	const oid = 998877665544332211
+	calls := make(chan string, 4)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/x/frontend/finger/spi":
+			w.Write([]byte(`{"code":0,"data":{"b_3":"B3","b_4":"B4"}}`))
+			return
+		case "/x/web-interface/nav":
+			w.Write([]byte(`{"code":0,"data":{"wbi_img":{"img_url":"https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png","sub_url":"https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png"}}}`))
+			return
+		case "/x/v2/reply/wbi/main":
+			if r.FormValue("mode") != "2" || r.FormValue("pagination_str") != `{"offset":"next"}` {
+				t.Error("wrong sort or pagination")
+			}
+		case "/x/v2/reply/reply":
+			if r.FormValue("root") != "5" || r.FormValue("pn") != "2" {
+				t.Error("wrong replies page")
+			}
+		case "/x/v2/reply/add":
+			if r.PostFormValue("root") != "5" || r.PostFormValue("parent") != "6" || r.PostFormValue("message") != "赞" {
+				t.Error("wrong reply parent or content")
+			}
+		case "/x/v2/reply/action":
+			if r.PostFormValue("rpid") != "6" || r.PostFormValue("action") != "1" {
+				t.Error("wrong like")
+			}
+		default:
+			http.NotFound(w, r)
+			return
+		}
+		if r.FormValue("type") != "11" || r.FormValue("oid") != "998877665544332211" {
+			t.Errorf("wrong target for %s", r.URL.Path)
+		}
+		calls <- r.URL.Path
+		w.Write([]byte(`{"code":0,"data":{}}`))
+	}))
+	defer srv.Close()
+	c := New(Config{BaseURL: srv.URL, HTTPClient: srv.Client()})
+	c.SetSession(Session{SESSDATA: "s", BiliJCT: "j", DedeUserID: "77"})
+	var read DynamicCommentService = c
+	var write DynamicCommentInteractions = c
+	if _, err := read.CommentsByType(t.Context(), 11, oid, "next", 2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := read.RepliesByType(t.Context(), 11, oid, 5, 2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := write.PostCommentByType(t.Context(), 11, oid, 5, 6, "赞"); err != nil {
+		t.Fatal(err)
+	}
+	if err := write.LikeCommentByType(t.Context(), 11, oid, 6, true); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 4 {
+		t.Fatalf("saw %d comment requests", len(calls))
 	}
 }

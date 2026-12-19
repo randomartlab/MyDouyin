@@ -50,11 +50,14 @@ func TestAdminPluginsCRUDVerifyAccountsAndCompanionSync(t *testing.T) {
 	var listResp struct {
 		Plugins []PluginView `json:"plugins"`
 	}
-	if err := json.Unmarshal(raw, &listResp); err != nil || len(listResp.Plugins) != 1 {
+	if err := json.Unmarshal(raw, &listResp); err != nil || len(listResp.Plugins) != 2 {
 		t.Fatalf("initial plugins = %+v, err=%v", listResp.Plugins, err)
 	}
 	if got := listResp.Plugins[0]; got.ID != "dongpian" || !got.Builtin || got.Group != plugin.GroupVODDrama || got.AccentColor != "#6366F1" {
 		t.Fatalf("unexpected builtin dongpian view: %+v", got)
+	}
+	if got := listResp.Plugins[1]; got.ID != "weread" || !got.Builtin || !slices.Contains(got.Capabilities, "reader") {
+		t.Fatalf("unexpected builtin weread view: %+v", got)
 	}
 
 	// 2. POST /admin/api/plugins installs an external CapCookieAuth plugin (novavod).
@@ -200,7 +203,7 @@ func TestAdminPluginsCRUDVerifyAccountsAndCompanionSync(t *testing.T) {
 	}
 
 	resp, raw = doAdminReq(t, nil, http.MethodGet, srv.AdminURL()+"/admin/api/plugins", authHdr, nil)
-	if resp.StatusCode != http.StatusOK || json.Unmarshal(raw, &listResp) != nil || len(listResp.Plugins) != 1 {
+	if resp.StatusCode != http.StatusOK || json.Unmarshal(raw, &listResp) != nil || len(listResp.Plugins) != 2 {
 		t.Fatalf("plugins after delete = %+v", listResp.Plugins)
 	}
 }

@@ -229,6 +229,23 @@ class ReaderPaginationAndZonesTest {
     }
 
     @Test
+    fun phonePageTurnHasThreeColumnsAndResistanceOnlyAtTheBookEnds() {
+        assertEquals(ReaderTapZone.PREV, classifyPhoneReaderTap(299f, 1000f))
+        assertEquals(ReaderTapZone.MENU, classifyPhoneReaderTap(300f, 1000f))
+        assertEquals(ReaderTapZone.MENU, classifyPhoneReaderTap(700f, 1000f))
+        assertEquals(ReaderTapZone.NEXT, classifyPhoneReaderTap(701f, 1000f))
+        assertEquals(-100f, readerDragOffset(-100f, true), 0.01f)
+        assertEquals(-22f, readerDragOffset(-100f, false), 0.01f)
+        assertEquals(22f, readerDragOffset(100f, false), 0.01f)
+        assertEquals(false, commitReaderDrag(-100f, -350f, 400f, 350f))
+        assertEquals(true, commitReaderDrag(-101f, 0f, 400f, 350f))
+        assertEquals(true, commitReaderDrag(25f, 351f, 400f, 350f))
+        assertEquals(false, commitReaderDrag(25f, -351f, 400f, 350f))
+        assertEquals(4000L, autoTurnDelayMs(1, ReaderAutoScrollSpeed.FAST.charsPerMinute))
+        assertEquals(30000L, autoTurnDelayMs(250, ReaderAutoScrollSpeed.MEDIUM.charsPerMinute))
+    }
+
+    @Test
     fun lShapedTapZonesPartitionAllNineRegionsInPortraitAndLandscape() {
         val viewports = listOf(
             1216f to 2640f, // Portrait ColorOS phone (#481)

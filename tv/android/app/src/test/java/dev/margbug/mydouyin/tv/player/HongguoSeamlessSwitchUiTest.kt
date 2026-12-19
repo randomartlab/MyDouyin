@@ -30,6 +30,8 @@ import dev.margbug.mydouyin.tv.core.Mode
 import dev.margbug.mydouyin.tv.core.PlayActions
 import dev.margbug.mydouyin.tv.core.PlayRequest
 import dev.margbug.mydouyin.tv.core.PlaySession
+import dev.margbug.mydouyin.tv.remote.KeyInput
+import dev.margbug.mydouyin.tv.remote.RemoteKey
 import dev.margbug.mydouyin.tv.remote.UiIntent
 import dev.margbug.mydouyin.tv.ui.AppRoot
 import dev.margbug.mydouyin.tv.ui.AppViewModel
@@ -351,6 +353,9 @@ class HongguoSeamlessSwitchUiTest {
         composeRule.runOnIdle { vm.playback.onFirstFrameRendered() }
         composeRule.waitForIdle()
         composeRule.onNodeWithTag(SHORT_STAGE_COVER_TAG).assertDoesNotExist()
+        // Hongguo's info panel, with the episode indicator, waits for ← (#886).
+        composeRule.runOnIdle { vm.onKey(KeyInput(RemoteKey.LEFT)) }
+        composeRule.waitForIdle()
         composeRule.onNodeWithText("第 1 / 3 集").assertExists()
 
         // In-series Episode 2 handoff on TV: no cover flash, episode indicator updates immediately.

@@ -7,6 +7,7 @@ import (
 	"go/token"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -312,6 +313,31 @@ func TestPRTemplateMatchesCI(t *testing.T) {
 	}
 }
 
+// TestPRCheckMatchesAndroidSDK ensures pr-check.yml runs Android JVM unit
+// tests and installs the exact compileSdk platform declared in build.gradle.kts.
+func TestPRCheckMatchesAndroidSDK(t *testing.T) {
+	ciRaw, err := os.ReadFile(filepath.Join(".github", "workflows", "pr-check.yml"))
+	if err != nil {
+		t.Fatalf("read pr-check.yml: %v", err)
+	}
+	gradleRaw, err := os.ReadFile(filepath.Join("tv", "android", "app", "build.gradle.kts"))
+	if err != nil {
+		t.Fatalf("read tv/android/app/build.gradle.kts: %v", err)
+	}
+	ci := string(ciRaw)
+	if !strings.Contains(ci, "testDebugUnitTest") {
+		t.Error("pr-check.yml missing Android JVM unit test command `testDebugUnitTest`")
+	}
+	m := regexp.MustCompile(`version\s*=\s*release\((\d+)\)\s*\{\s*minorApiLevel\s*=\s*(\d+)\s*\}`).FindStringSubmatch(string(gradleRaw))
+	if len(m) != 3 {
+		t.Fatal("could not parse compileSdk release/minorApiLevel from tv/android/app/build.gradle.kts")
+	}
+	wantPlatform := "platforms;android-" + m[1] + "." + m[2]
+	if !strings.Contains(ci, wantPlatform) {
+		t.Errorf("pr-check.yml missing Android SDK platform %q matching build.gradle.kts", wantPlatform)
+	}
+}
+
 // TestNoCommittedAgentSkillTooling prevents local agent skill installations
 // (e.g. `npx skills add` dumping .agents/skills and skills-lock.json) from
 // polluting the repository.
@@ -369,17 +395,390 @@ func TestIssueTemplatesMatchTriageWorkflow(t *testing.T) {
 	}
 
 	for _, wantLabel := range []string{
+		"stale-version",
 		"platform:android",
 		"platform:android-tv",
+		"platform:ios",
 		"mode:live",
 		"mode:ximalaya",
 		"mode:plugin",
 		"area:window",
+		"lane:isolated-mode",
+		"lane:media-win",
+		"lane:android-tv",
+		"lane:feature",
 	} {
 		if !strings.Contains(triage, `"`+wantLabel+`"`) {
 			t.Errorf("issue-triage.yml missing label definition %q", wantLabel)
 		}
 	}
+}
+
+// TestIssueTriageScriptBehavior executes the actual JS embedded in
+// .github/workflows/issue-triage.yml against mock GitHub API calls to verify
+// stale-version detection, diagnostics gating, and lane routing.
+func TestIssueTriageScriptBehavior(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed; skipping JS execution test for issue-triage.yml")
+	}
+	raw, err := os.ReadFile(filepath.Join(".github", "workflows", "issue-triage.yml"))
+	if err != nil {
+		t.Fatalf("read issue-triage.yml: %v", err)
+	}
+	scriptBlock := extractWorkflowScript(t, string(raw))
+
+	runner := `
+const fs = require("fs");
+const scriptCode = fs.readFileSync(process.argv[2], "utf8");
+const runScript = new Function("github", "context", "return (async () => {\n" + scriptCode + "\n})();");
+
+const releases = [
+  {
+    tag_name: "v0.3.12",
+    html_url: "https://github.com/margbug01/MyDouyin/releases/tag/v0.3.12",
+    draft: false,
+    prerelease: false,
+    body: "- 修复 Windows 直播选流与回环卡死\n- 修复红果封面 HEIF 解码\n- 修复抖音关注入口",
+  },
+  {
+    tag_name: "v0.3.11",
+    html_url: "https://github.com/margbug01/MyDouyin/releases/tag/v0.3.11",
+    draft: false,
+    prerelease: false,
+    body: "- 修复 Windows B站音画不同步问题",
+  },
+  {
+    tag_name: "v0.3.13-rc.1",
+    html_url: "https://github.com/margbug01/MyDouyin/releases/tag/v0.3.13-rc.1",
+    draft: false,
+    prerelease: true,
+    body: "- prerelease ignored",
+  },
+];
+
+async function execCase(tc) {
+  const added = [];
+  const removed = [];
+  const createdComments = [];
+  const updatedComments = [];
+  const github = {
+    paginate: async (fn, params) => fn(params),
+    rest: {
+      repos: {
+        listReleases: async () => ({ data: releases }),
+      },
+      issues: {
+        getLabel: async () => ({}),
+        createLabel: async () => ({}),
+        addLabels: async ({ labels }) => { added.push(...labels); },
+        removeLabel: async ({ name }) => { removed.push(name); },
+        listComments: async () => tc.comments || [],
+        createComment: async ({ body }) => { createdComments.push(body); },
+        updateComment: async ({ body }) => { updatedComments.push(body); },
+      },
+    },
+  };
+  const context = {
+    repo: { owner: "margbug01", repo: "MyDouyin" },
+    payload: {
+      issue: {
+        number: tc.number || 700,
+        title: tc.title,
+        body: tc.body,
+        author_association: tc.assoc || "NONE",
+        labels: (tc.labels || []).map(name => ({ name })),
+      },
+    },
+  };
+  await runScript(github, context);
+  return { added, removed, createdComments, updatedComments };
+}
+
+(async () => {
+  const cases = JSON.parse(fs.readFileSync(process.argv[3], "utf8"));
+  const out = {};
+  for (const tc of cases) {
+    out[tc.name] = await execCase(tc);
+  }
+  process.stdout.write(JSON.stringify(out));
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+`
+	type triageComment struct {
+		ID   int    `json:"id"`
+		Body string `json:"body"`
+	}
+	type triageCase struct {
+		Name     string          `json:"name"`
+		Title    string          `json:"title"`
+		Body     string          `json:"body"`
+		Labels   []string        `json:"labels,omitempty"`
+		Assoc    string          `json:"assoc,omitempty"`
+		Comments []triageComment `json:"comments,omitempty"`
+	}
+
+	validDiag := "```text\n版本：0.3.12\n系统：Windows 11 24H2 (windows/amd64)\n显卡：RTX 4060\n--- 最近日志\ndouyin: start 0.3.12\n```"
+	cases := []triageCase{
+		{
+			Name:  "stale_win_media_with_diag",
+			Title: "B站播放一分钟后音画不同步",
+			Body: "### 应用版本\n0.3.10\n### 系统\nWindows 10 / 11\n### 出问题的模式\n哔哩哔哩（MyBili）\n" +
+				"### 复现步骤\n1. 打开 B 站视频\n2. 连续播放 90 秒\n### 实际发生了什么\n声音落后画面 1 秒\n### 诊断信息\n" + validDiag,
+		},
+		{
+			Name:   "edited_to_latest_clears_stale",
+			Title:  "B站播放一分钟后音画不同步",
+			Labels: []string{"bug", "stale-version", "platform:windows", "mode:bili", "lane:media-win"},
+			Body: "### 应用版本\n0.3.12\n### 系统\nWindows 10 / 11\n### 出问题的模式\n哔哩哔哩（MyBili）\n" +
+				"### 复现步骤\n1. 打开 B 站视频\n2. 连续播放 90 秒\n### 实际发生了什么\n声音落后画面 1 秒\n### 诊断信息\n" + validDiag,
+			Comments: []triageComment{{ID: 1, Body: "<!-- mydouyin-issue-triage -->\n旧版提醒"}},
+		},
+		{
+			Name:  "missing_diag_empty_fence",
+			Title: "Windows 播放红果短剧一直黑屏转圈",
+			Body: "### 应用版本\n0.3.12\n### 系统\nWindows 10 / 11\n### 出问题的模式\n红果短剧（MyHongguo）\n" +
+				"### 复现步骤\n1. 切到红果\n2. 点任意剧集播放\n### 实际发生了什么\n一直黑屏转圈不加载，本地没找到 app.log\n### 诊断信息\n```text\n\n```",
+		},
+		{
+			Name:  "launch_failure_exempt_from_inapp_diag",
+			Title: "Windows 安装 0.3.12 后双击打不开软件",
+			Body: "### 应用版本\n0.3.12\n### 系统\nWindows 10 / 11\n### 出问题的模式\n不分模式（窗口、设置、更新、快捷键等）\n" +
+				"### 复现步骤\n1. 安装 0.3.12\n2. 双击桌面图标\n### 实际发生了什么\n双击无反应，软件打不开\n### 诊断信息\n```text\n\n```",
+		},
+		{
+			Name:  "isolated_mode_with_source_analysis",
+			Title: "抖音评论区的楼中楼加载不出来了",
+			Body: "### 应用版本\n0.3.12\n### 系统\nWindows 10 / 11\n### 出问题的模式\n抖音（MyDouyin）\n" +
+				"### 复现步骤\n1. 打开抖音任意视频评论区\n2. 点击展开楼中楼回复\n### 实际发生了什么\n楼中楼回复列表一直空白无法加载\n" +
+				"### 源码分析（选填）\n定位到 internal/dy/client.go:1280 返回 cursor 未透传导致楼中楼分页请求失败。",
+		},
+		{
+			Name:  "android_tv_screenshot_and_device_passes",
+			Title: "当贝盒子播放红果短剧闪退",
+			Body: "### 应用版本\n0.3.12\n### 系统\nAndroid TV\n### 系统版本和硬件\n当贝 B3，Android 9\n### 出问题的模式\n红果短剧（MyHongguo）\n" +
+				"### 复现步骤\n1. 电视打开红果\n2. 点选剧集播放\n### 实际发生了什么\n直接闪退，拍照截图如下 ![crash](https://example.com/a.png)\n### 诊断信息\n```text\n\n```",
+		},
+		{
+			Name:  "feature_lane_isolated",
+			Title: "手机端能否添加复制评论功能",
+			Body: "### 系统\nAndroid（手机 / 平板）\n### 涉及的模式\n不分模式（窗口、设置、更新、快捷键等）\n" +
+				"### 什么场景下需要它\n手机端想复制热门评论\n### 希望它怎么工作\n长按评论弹出复制菜单",
+		},
+		{
+			Name:   "manual_lane_preserved_on_edit",
+			Title:  "抖音评论区的楼中楼加载不出来了",
+			Labels: []string{"bug", "lane:media-win"},
+			Body: "### 应用版本\n0.3.12\n### 系统\nWindows 10 / 11\n### 出问题的模式\n抖音（MyDouyin）\n" +
+				"### 复现步骤\n1. 打开抖音评论区\n2. 展开楼中楼\n### 实际发生了什么\n点击展开后无内容\n### 诊断信息\n" + validDiag,
+		},
+	}
+
+	dir := t.TempDir()
+	scriptPath := filepath.Join(dir, "triage.js")
+	casesPath := filepath.Join(dir, "cases.json")
+	runnerPath := filepath.Join(dir, "runner.js")
+	if err := os.WriteFile(scriptPath, []byte(scriptBlock), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	casesJSON, err := json.Marshal(cases)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(casesPath, casesJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(runnerPath, []byte(runner), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := exec.Command(nodeBin, runnerPath, scriptPath, casesPath).CombinedOutput()
+	if err != nil {
+		t.Fatalf("node triage execution failed: %v\n%s", err, out)
+	}
+	type triageResult struct {
+		Added           []string `json:"added"`
+		Removed         []string `json:"removed"`
+		CreatedComments []string `json:"createdComments"`
+		UpdatedComments []string `json:"updatedComments"`
+	}
+	var got map[string]triageResult
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("parse triage output: %v\n%s", err, out)
+	}
+
+	r := got["stale_win_media_with_diag"]
+	if !slices.Contains(r.Added, "stale-version") || !slices.Contains(r.Added, "lane:media-win") {
+		t.Errorf("stale_win_media_with_diag added = %v, want stale-version and lane:media-win", r.Added)
+	}
+	if slices.Contains(r.Added, "needs-info") {
+		t.Errorf("stale_win_media_with_diag unexpectedly added needs-info: %v", r.Added)
+	}
+	if len(r.CreatedComments) != 1 || !strings.Contains(r.CreatedComments[0], "v0.3.12") || !strings.Contains(r.CreatedComments[0], "B站音画不同步") {
+		t.Errorf("stale_win_media_with_diag comment = %q, want latest tag v0.3.12 and filtered highlight", r.CreatedComments)
+	}
+
+	r = got["edited_to_latest_clears_stale"]
+	if !slices.Contains(r.Removed, "stale-version") {
+		t.Errorf("edited_to_latest_clears_stale removed = %v, want stale-version", r.Removed)
+	}
+	if len(r.UpdatedComments) != 1 || !strings.Contains(r.UpdatedComments[0], "已通过") {
+		t.Errorf("edited_to_latest_clears_stale updatedComments = %q", r.UpdatedComments)
+	}
+
+	r = got["missing_diag_empty_fence"]
+	if !slices.Contains(r.Added, "needs-info") || !slices.Contains(r.Added, "lane:media-win") {
+		t.Errorf("missing_diag_empty_fence added = %v, want needs-info and lane:media-win", r.Added)
+	}
+	if len(r.CreatedComments) != 1 || !strings.Contains(r.CreatedComments[0], "诊断信息") {
+		t.Errorf("missing_diag_empty_fence comment = %q, want diagnostics prompt", r.CreatedComments)
+	}
+
+	r = got["launch_failure_exempt_from_inapp_diag"]
+	if slices.Contains(r.Added, "needs-info") {
+		t.Errorf("launch_failure_exempt_from_inapp_diag should not demand in-app diagnostics: %v", r.Added)
+	}
+
+	r = got["isolated_mode_with_source_analysis"]
+	if !slices.Contains(r.Added, "lane:isolated-mode") || slices.Contains(r.Added, "needs-info") {
+		t.Errorf("isolated_mode_with_source_analysis added = %v, want lane:isolated-mode without needs-info", r.Added)
+	}
+
+	r = got["android_tv_screenshot_and_device_passes"]
+	if !slices.Contains(r.Added, "lane:android-tv") || slices.Contains(r.Added, "needs-info") {
+		t.Errorf("android_tv_screenshot_and_device_passes added = %v, want lane:android-tv without needs-info", r.Added)
+	}
+
+	r = got["feature_lane_isolated"]
+	if !slices.Contains(r.Added, "lane:feature") || slices.Contains(r.Added, "needs-info") || slices.Contains(r.Added, "stale-version") {
+		t.Errorf("feature_lane_isolated added = %v, want lane:feature only", r.Added)
+	}
+
+	r = got["manual_lane_preserved_on_edit"]
+	for _, lbl := range r.Added {
+		if strings.HasPrefix(lbl, "lane:") {
+			t.Errorf("manual_lane_preserved_on_edit added extra lane %q when lane:media-win already existed", lbl)
+		}
+	}
+
+	t.Run("ios_and_ops_labels", func(t *testing.T) {
+		opsCases := []triageCase{
+			{
+				Name:  "ios_platform_field",
+				Title: "抖音播放视频画面卡顿",
+				Body: "### 应用版本\n0.3.12\n### 系统\niOS\n### 系统版本和硬件\niPhone 16 Pro, iOS 18.2\n### 出问题的模式\n抖音（MyDouyin）\n" +
+					"### 复现步骤\n1. 打开抖音推荐页\n2. 连续滑 5 条视频\n### 实际发生了什么\n播放卡顿，截图如下 ![shot](https://example.com/ios.png)\n### 诊断信息\n```text\n\n```",
+			},
+			{
+				Name:  "ios_iphone_title_no_android_false_positive",
+				Title: "iPhone 手机端打开红果闪退",
+				Body: "### 应用版本\n0.3.12\n### 系统\n其他\n### 系统版本和硬件\niPhone 15, iOS 18.1\n### 出问题的模式\n红果短剧（MyHongguo）\n" +
+					"### 复现步骤\n1. 打开红果\n2. 点击播放\n### 实际发生了什么\n直接闪退 ![crash](https://example.com/iphone.png)\n### 诊断信息\n```text\n\n```",
+			},
+			{
+				Name:  "ios_ipad_keyword",
+				Title: "iPad 横屏切竖屏导航栏错位",
+				Body: "### 应用版本\n0.3.12\n### 系统\n其他\n### 出问题的模式\n抖音（MyDouyin）\n" +
+					"### 复现步骤\n1. 打开应用\n2. 旋转屏幕\n### 实际发生了什么\n导航栏重叠",
+			},
+			{
+				Name:   "ops_labels_preserved_on_edit",
+				Title:  "Windows 抖音评论加载失败",
+				Labels: []string{"bug", "bot:working", "fixed-in-main", "needs-info", "stale-version", "platform:windows", "mode:douyin"},
+				Body: "### 应用版本\n0.3.12\n### 系统\nWindows 10 / 11\n### 出问题的模式\n抖音（MyDouyin）\n" +
+					"### 复现步骤\n1. 打开评论区\n2. 往下滑动\n### 实际发生了什么\n评论区加载失败\n### 诊断信息\n" + validDiag,
+			},
+		}
+		opsCasesPath := filepath.Join(t.TempDir(), "ops_cases.json")
+		opsCasesJSON, err := json.Marshal(opsCases)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(opsCasesPath, opsCasesJSON, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		opsOut, err := exec.Command(nodeBin, runnerPath, scriptPath, opsCasesPath).CombinedOutput()
+		if err != nil {
+			t.Fatalf("node ops triage execution failed: %v\n%s", err, opsOut)
+		}
+		var opsGot map[string]triageResult
+		if err := json.Unmarshal(opsOut, &opsGot); err != nil {
+			t.Fatalf("parse ops triage output: %v\n%s", err, opsOut)
+		}
+
+		res := opsGot["ios_platform_field"]
+		if !slices.Contains(res.Added, "platform:ios") {
+			t.Errorf("ios_platform_field added = %v, want platform:ios", res.Added)
+		}
+		if slices.Contains(res.Added, "platform:android") || slices.Contains(res.Added, "lane:android-tv") || slices.Contains(res.Added, "needs-info") {
+			t.Errorf("ios_platform_field unexpected labels in %v", res.Added)
+		}
+
+		res = opsGot["ios_iphone_title_no_android_false_positive"]
+		if !slices.Contains(res.Added, "platform:ios") {
+			t.Errorf("ios_iphone_title_no_android_false_positive added = %v, want platform:ios", res.Added)
+		}
+		if slices.Contains(res.Added, "platform:android") || slices.Contains(res.Added, "needs-info") {
+			t.Errorf("ios_iphone_title_no_android_false_positive unexpected labels in %v", res.Added)
+		}
+
+		res = opsGot["ios_ipad_keyword"]
+		if !slices.Contains(res.Added, "platform:ios") || slices.Contains(res.Added, "platform:android") {
+			t.Errorf("ios_ipad_keyword added = %v, want platform:ios without platform:android", res.Added)
+		}
+
+		res = opsGot["ops_labels_preserved_on_edit"]
+		if slices.Contains(res.Removed, "bot:working") || slices.Contains(res.Removed, "fixed-in-main") {
+			t.Errorf("ops_labels_preserved_on_edit stripped ops labels: removed=%v", res.Removed)
+		}
+		if slices.Contains(res.Added, "bot:working") || slices.Contains(res.Added, "fixed-in-main") {
+			t.Errorf("ops_labels_preserved_on_edit re-added existing ops labels: added=%v", res.Added)
+		}
+		if !slices.Contains(res.Removed, "needs-info") || !slices.Contains(res.Removed, "stale-version") {
+			t.Errorf("ops_labels_preserved_on_edit removed = %v, want needs-info and stale-version cleared", res.Removed)
+		}
+	})
+}
+
+func extractWorkflowScript(t *testing.T, yamlText string) string {
+	t.Helper()
+	lines := strings.Split(yamlText, "\n")
+	start := -1
+	scriptIndent := 0
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "script: |" {
+			start = i + 1
+			scriptIndent = len(line) - len(strings.TrimLeft(line, " "))
+			break
+		}
+	}
+	if start < 0 {
+		t.Fatal("could not locate `script: |` in issue-triage.yml")
+	}
+	var out []string
+	bodyIndent := -1
+	for _, line := range lines[start:] {
+		if strings.TrimSpace(line) == "" {
+			out = append(out, "")
+			continue
+		}
+		indent := len(line) - len(strings.TrimLeft(line, " "))
+		if indent <= scriptIndent {
+			break
+		}
+		if bodyIndent < 0 {
+			bodyIndent = indent
+		}
+		if len(line) >= bodyIndent {
+			out = append(out, line[bodyIndent:])
+		} else {
+			out = append(out, strings.TrimLeft(line, " "))
+		}
+	}
+	return strings.Join(out, "\n")
 }
 
 func TestNoCommittedAgentSkillTooling(t *testing.T) {

@@ -96,6 +96,26 @@ func DMFile(path string, clipboard []byte) (*DMAttachment, error) {
 func (a *DMAttachment) IsImage() bool { return a.kind == 27 }
 func (a *DMAttachment) IsVideo() bool { return a.kind == 30 }
 
+// LocalPicture supplies the sent bubble before the server returns rendition URLs.
+func (a *DMAttachment) LocalPicture() *DMPicture {
+	if !a.IsImage() && !a.IsVideo() {
+		return nil
+	}
+	p := &DMPicture{ID: a.clientID, Video: a.IsVideo(), inline: a.Preview}
+	if a.IsImage() && a.path != "" {
+		path, original := a.path, a.info
+		p.local = func() ([]byte, error) {
+			f, err := openDMFile(path, original)
+			if err != nil {
+				return nil, err
+			}
+			defer f.Close()
+			return io.ReadAll(io.LimitReader(f, original.Size()))
+		}
+	}
+	return p
+}
+
 func (c *Client) SendAttachment(ch Chat, a *DMAttachment, progress func(int)) (Message, error) {
 	if a == nil || a.clientID == "" || ch.ID == "" || ch.ShortID == 0 || (a.recipient != "" && a.recipient != ch.ID) {
 		return Message{}, errors.New("当前会话暂不支持回复")
@@ -144,21 +164,30 @@ type vodResult struct {
 	}
 }
 
+func openDMFile(path string, original os.FileInfo) (*os.File, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, errors.New("无法读取文件")
+	}
+	info, err := f.Stat()
+	if err != nil || !os.SameFile(original, info) || info.Size() != original.Size() || !info.ModTime().Equal(original.ModTime()) {
+		f.Close()
+		return nil, errors.New("文件已更改，请重新选择")
+	}
+	return f, nil
+}
+
 func (c *Client) uploadDM(session login, uid string, a *DMAttachment, progress func(int)) ([]byte, error) {
 	if uid == "" {
 		return nil, ErrNeedLogin
 	}
 	var src io.Reader = bytes.NewReader(a.Preview)
 	if a.path != "" {
-		f, err := os.Open(a.path)
+		f, err := openDMFile(a.path, a.info)
 		if err != nil {
-			return nil, errors.New("无法读取文件")
+			return nil, err
 		}
 		defer f.Close()
-		info, err := f.Stat()
-		if err != nil || !os.SameFile(a.info, info) || info.Size() != a.Size || !info.ModTime().Equal(a.info.ModTime()) {
-			return nil, errors.New("文件已更改，请重新选择")
-		}
 		src = f
 	}
 	var cfg struct {

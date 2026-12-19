@@ -2,7 +2,9 @@ package app
 
 import (
 	"bytes"
+	"errors"
 	"log"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,6 +21,31 @@ func useConfigHome(t *testing.T) string {
 	t.Setenv("AppData", home)
 	t.Setenv("XDG_CONFIG_HOME", home)
 	return home
+}
+
+func TestDiagnosticsIncludesLoopbackProxy(t *testing.T) {
+	useConfigHome(t)
+	if err := os.MkdirAll(logDir(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	l := &logFile{path: LogFile()}
+	if err := l.open(); err != nil {
+		t.Fatal(err)
+	}
+	defer l.f.Close()
+	defer log.SetOutput(log.Writer())
+	log.SetOutput(l)
+	p := &streamPlayer{stallDiagFn: func(reason string) (string, string) {
+		return `reason="` + reason + `" url=http://127.0.0.1:54321/s/` + strings.Repeat("x", 32) +
+			"/stream.m3u8 listen=127.0.0.1:54321 requests=1 media_requests=0 upstream_bytes=0 self_probe=(ok) system_proxy=(manual=off) locator_calls=0", ""
+	}}
+	p.failWithStall(errNoPicture, noPictureFor, false, true, 0, 0)
+	d := (&app{}).diagnostics()
+	for _, want := range []string{"\n本地代理：listen=", "player stall:", "media_requests=0", "locator_calls=0"} {
+		if !strings.Contains(d, want) {
+			t.Errorf("copied diagnostics missing %q", want)
+		}
+	}
 }
 
 // A panic on any goroutine leaves its stack in crash.log, and 复制诊断信息
@@ -189,5 +216,112 @@ func TestSoftwareRenderSettingAndEnv(t *testing.T) {
 	}
 	if got := loaded.renderModeSummary(); !strings.Contains(got, "兼容渲染待重启生效") {
 		t.Fatalf("renderModeSummary = %q, want pending-restart note", got)
+	}
+}
+
+func TestFeedbackIssueURLMatchesBugTemplateAndBoundsLength(t *testing.T) {
+	bugTplRaw, err := os.ReadFile(filepath.Join("..", "..", ".github", "ISSUE_TEMPLATE", "bug.yml"))
+	if err != nil {
+		t.Fatalf("read bug.yml: %v", err)
+	}
+	bugTpl := string(bugTplRaw)
+
+	for _, plat := range [][2]string{
+		{"windows", "amd64"},
+		{"darwin", "arm64"},
+		{"darwin", "amd64"},
+		{"linux", "amd64"},
+	} {
+		lbl := feedbackPlatformLabel(plat[0], plat[1])
+		if lbl == "" || !strings.Contains(bugTpl, "- "+lbl) {
+			t.Errorf("feedbackPlatformLabel(%q, %q) = %q not found in bug.yml", plat[0], plat[1], lbl)
+		}
+	}
+	for _, m := range append(append([]appMode(nil), builtinModes...), modePlugin) {
+		lbl := feedbackModeLabel(m)
+		if lbl == "" || !strings.Contains(bugTpl, "- "+lbl) {
+			t.Errorf("feedbackModeLabel(%v) = %q not found in bug.yml", m, lbl)
+		}
+	}
+
+	longDiag := "版本：0.3.12\n系统：Windows 11 24H2（windows/amd64）\n显卡：RTX 4060\n\n--- 最近日志\n" +
+		strings.Repeat("2026/12/13 12:00:00 normal playback line\n", 120) +
+		"2026/12/13 12:05:00 player stall: 0xc00d0035 media_requests=0\n"
+	raw := buildFeedbackIssueURL("0.3.12", "windows", "amd64", "Windows 11 24H2，RTX 4060", modeBili, longDiag)
+	if len(raw) > 5000 {
+		t.Fatalf("prefilled issue URL too long: %d bytes", len(raw))
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		t.Fatalf("parse URL: %v", err)
+	}
+	q := parsed.Query()
+	if q.Get("template") != "bug.yml" || q.Get("version") != "0.3.12" || q.Get("platform") != "Windows 10 / 11" ||
+		q.Get("mode") != "哔哩哔哩（MyBili）" || q.Get("os-detail") != "Windows 11 24H2，RTX 4060" {
+		t.Fatalf("unexpected prefill query: %v", q)
+	}
+	diagParam := q.Get("diagnostics")
+	for _, want := range []string{"版本：0.3.12", "完整诊断信息已复制到剪贴板", "0xc00d0035 media_requests=0"} {
+		if !strings.Contains(diagParam, want) {
+			t.Errorf("trimmed diagnostics param missing %q:\n%s", want, diagParam)
+		}
+	}
+	if devURL := buildFeedbackIssueURL("开发版", "darwin", "arm64", "", modeDouyin, "short"); strings.Contains(devURL, "version=") {
+		t.Errorf("dev build should omit version param: %s", devURL)
+	}
+}
+
+func TestOpenFeedbackIssueButton(t *testing.T) {
+	origOpen := openExternalURL
+	origClip := writeClipboardText
+	defer func() {
+		openExternalURL = origOpen
+		writeClipboardText = origClip
+	}()
+
+	var opened []string
+	var copied []string
+	var openErr error
+	openExternalURL = func(raw string) error {
+		opened = append(opened, raw)
+		return openErr
+	}
+	writeClipboardText = func(s string) {
+		copied = append(copied, s)
+	}
+
+	a := withRoots(&app{
+		pages:           []*page{stub("推荐", 1)},
+		mode:            modeHongguo,
+		settingsOpen:    true,
+		settingsWasOpen: true,
+		settingsPage:    settingsAbout,
+	})
+	tt := newTester(a)
+	tt.Frame()
+	if err := tt.Click(tl("一键反馈")); err != nil {
+		t.Fatalf("click 一键反馈: %v; texts=%q", err, tt.Texts())
+	}
+	tt.Frame()
+	if !tt.HasText(tl("已打开问题反馈页，完整诊断信息也已复制到剪贴板")) {
+		t.Fatalf("expected feedback toast on screen, got texts=%q", tt.Texts())
+	}
+	if len(copied) != 1 || !strings.Contains(copied[0], "版本：") {
+		t.Fatalf("copied diagnostics = %q", copied)
+	}
+	if len(opened) != 1 || !strings.HasPrefix(opened[0], feedbackIssueBaseURL+"?") {
+		t.Fatalf("opened URLs = %v", opened)
+	}
+	if !strings.Contains(opened[0], "template=bug.yml") || !strings.Contains(opened[0], url.QueryEscape("红果短剧（MyHongguo）")) {
+		t.Fatalf("prefilled URL missing expected params: %s", opened[0])
+	}
+
+	openErr = errors.New("no browser")
+	a.openFeedbackIssue()
+	if !strings.Contains(a.toast, "打不开浏览器：no browser") {
+		t.Fatalf("error toast = %q", a.toast)
+	}
+	if len(copied) != 2 {
+		t.Fatalf("expected clipboard write even when browser open fails, got %d writes", len(copied))
 	}
 }

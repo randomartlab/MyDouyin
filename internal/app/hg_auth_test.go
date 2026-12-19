@@ -33,8 +33,11 @@ type fakeHGAccount struct {
 	hist      []hg.CloudProgress
 	singleErr error // book_type=4 history fails
 	favs      []hg.CloudFavorite
-	upcoming  []hg.CloudReservation
-	online    []hg.CloudReservation
+	// shelfFront lists a series added to the shelf first, collected now, as
+	// Hongguo's shelf does; without it the add goes last, undated.
+	shelfFront bool
+	upcoming   []hg.CloudReservation
+	online     []hg.CloudReservation
 
 	uploads       []hg.CloudProgress
 	uploadGo      chan struct{} // when set, each upload waits for a value
@@ -159,7 +162,9 @@ func (f *fakeHGAccount) SetCloudFavorite(_ context.Context, id string, add bool)
 		return nil, f.favErr
 	}
 	f.favs = slices.DeleteFunc(f.favs, func(x hg.CloudFavorite) bool { return x.Series.ID == id })
-	if add {
+	if add && f.shelfFront {
+		f.favs = slices.Insert(f.favs, 0, hg.CloudFavorite{Series: hg.Series{ID: id}, CollectedAt: time.Now()})
+	} else if add {
 		f.favs = append(f.favs, hg.CloudFavorite{Series: hg.Series{ID: id}})
 	}
 	return slices.Clone(f.favs), nil
@@ -225,6 +230,72 @@ func newHGAuthTestApp(t *testing.T, acct *fakeHGAccount) (*app, *ui.Tester) {
 	a.switchMode(modeHongguo)
 	tt.Frame()
 	return a, tt
+}
+
+func TestHGDiscoverRefreshesOnAccountChange(t *testing.T) {
+	acct := &fakeHGAccount{}
+	svc := &stubHGService{discoverFn: func(_ context.Context, channel, cursor string) (hg.Page[hg.Series], error) {
+		name := cmp.Or(acct.CurrentAccount().Name, "游客")
+		return hg.Page[hg.Series]{Items: []hg.Series{{ID: name, Title: name + "的推荐", Score: "9"}}}, nil
+	}}
+	a, tt := newHGTestApp(t, svc)
+	a.newHGAccount = func(hg.Service) hgAccountAPI { return acct }
+	h := a.ensureHG()
+	h.root = hgRootDiscover
+	a.switchMode(modeHongguo)
+	l := h.discoverList("推荐")
+	waitFor := func(name string) {
+		t.Helper()
+		waitUntil(t, a, tt, name, func() bool { return l.loaded && !l.loading })
+		tt.Frame()
+		if len(l.items) != 1 || l.items[0].ID != name || !tt.HasText(name+"的推荐") {
+			t.Fatalf("want %s, got %+v", name, l.items)
+		}
+	}
+	waitFor("游客")
+	for _, name := range []string{"甲", "乙"} {
+		acc := hg.Account{BizUserID: name, Name: name}
+		l.cursor = "old"
+		acct.mu.Lock()
+		acct.account, acct.loggedIn = acc, true
+		acct.mu.Unlock()
+		a.hgOnLoginSuccess(acc)
+		if l.cursor != "" || len(l.items) != 0 {
+			t.Fatal("previous recommendations survived login")
+		}
+		waitFor(name)
+	}
+	a.hgLogout()
+	waitFor("游客")
+}
+
+func TestHGDiscoverLogoutDuringFeed(t *testing.T) {
+	acct := &fakeHGAccount{loggedIn: true, account: hg.Account{BizUserID: "7001"}}
+	svc := &stubHGService{
+		discoverFn: func(context.Context, string, string) (hg.Page[hg.Series], error) {
+			id := onOff(acct.LoggedIn(), "signed", "guest")
+			return hg.Page[hg.Series]{Items: []hg.Series{{ID: id, Title: id, Score: "9"}}}, nil
+		},
+		episodesFn: func(_ context.Context, id string) ([]hg.Episode, error) {
+			return []hg.Episode{{ID: id + "-1", Index: 1}}, nil
+		},
+	}
+	a, tt := newHGTestApp(t, svc)
+	a.newHGAccount = func(hg.Service) hgAccountAPI { return acct }
+	a.switchMode(modeHongguo)
+	a.hgSelectRoot(hgRootFeed)
+	tt.Frame()
+	h := a.hg
+	waitUntil(t, a, tt, "signed-in drama", func() bool {
+		return h.player != nil && h.player.series.ID == "signed" && len(h.player.episodes) > 0
+	})
+	a.hgLogout()
+	waitUntil(t, a, tt, "guest feed", func() bool { return h.discoverList("推荐").loaded })
+	tt.Key(0, ui.KeyDown)
+	tt.Frame()
+	waitUntil(t, a, tt, "guest drama after swipe", func() bool {
+		return h.player != nil && h.player.series.ID == "guest"
+	})
 }
 
 func TestHGQRLoginModalSignsIn(t *testing.T) {
@@ -451,6 +522,32 @@ func TestHGSettingsShowsHongguoAccount(t *testing.T) {
 	}
 }
 
+func TestHGTrackKeepsPhoneShelfOrder(t *testing.T) {
+	newest := hg.Series{ID: "7300000000000000101", Title: "手机新收藏"}
+	older := hg.Series{ID: "7300000000000000102", Title: "最近重看"}
+	local := hg.Series{ID: "7300000000000000103", Title: "仅在电脑收藏"}
+	acct := &fakeHGAccount{loggedIn: true, account: hg.Account{BizUserID: "1"}, favs: []hg.CloudFavorite{
+		{Series: newest}, {Series: older, CollectedAt: time.Now().Add(-time.Hour)},
+	}}
+	a, tt := newHGAuthTestApp(t, acct)
+	for _, s := range []hg.Series{older, local} {
+		if _, err := a.hg.hist.ToggleFavorite(s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := a.hg.hist.RecordProgress(older, hg.Episode{ID: "ep", Index: 3}, 12*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	a.hgSelectRoot(hgRootTrack)
+	waitUntil(t, a, tt, "phone shelf", func() bool { return tt.HasText(newest.Title) })
+	first, ok1 := tt.Find(newest.Title)
+	second, ok2 := tt.Find(older.Title)
+	third, ok3 := tt.Find(local.Title)
+	if !ok1 || !ok2 || !ok3 || first.Y >= second.Y || second.Y >= third.Y || !tt.HasText("我的追剧 (3)") {
+		t.Fatalf("phone shelf then local: %q", tt.Texts())
+	}
+}
+
 // Signed in, 追剧 is one page: each tab lists this device's and the
 // account's entries together, a series once, and logging out leaves only
 // this device's.
@@ -655,9 +752,14 @@ func TestHGMergedProgressResumesNewerRecord(t *testing.T) {
 		t.Fatal("cloud position applied to episode 1")
 	}
 
-	h.auth.setCloudHistory([]hg.CloudProgress{{Series: series, EpisodeID: "epg", EpisodeIndex: 7, Position: 90 * time.Second, UpdatedAt: local.UpdatedAt}})
+	// The further record stands whichever is newer (#1026).
+	h.auth.setCloudHistory([]hg.CloudProgress{{Series: series, EpisodeID: "epg", EpisodeIndex: 7, Position: 90 * time.Second, UpdatedAt: local.UpdatedAt.Add(-time.Hour)}})
+	if e, _ := hgMergedProgress(h, series.ID); hgResumeEpisodeIndex(eps, e) != 6 {
+		t.Fatal("older further cloud record did not stand")
+	}
+	h.auth.setCloudHistory([]hg.CloudProgress{{Series: series, EpisodeID: "epb", EpisodeIndex: 2, Position: 90 * time.Second, UpdatedAt: local.UpdatedAt.Add(time.Hour)}})
 	if e, _ := hgMergedProgress(h, series.ID); hgResumeEpisodeIndex(eps, e) != 2 {
-		t.Fatal("tie did not keep this device's record")
+		t.Fatal("newer cloud record behind took this device back")
 	}
 
 	h.auth.setCloudHistory([]hg.CloudProgress{{Series: hg.Series{ID: "7300000000000000010"}, EpisodeID: "unknown", EpisodeIndex: 0, Position: time.Minute, UpdatedAt: time.Now().Add(time.Hour)}})

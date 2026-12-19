@@ -17,6 +17,14 @@ func decodeSubtitlePCM(ctx context.Context, source string, at time.Duration, emi
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	ctx, finish := playback.opening(ctx)
+	if finish == nil {
+		return context.Canceled
+	}
+	defer finish()
+	if retainSubtitleSource(source) {
+		defer releaseSourceFile(source)
+	}
 	if err := ensureMF(); err != nil {
 		return errors.New("系统 Media Foundation 不可用，请检查 Windows 媒体功能是否已安装")
 	}

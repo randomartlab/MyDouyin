@@ -1,3 +1,5 @@
+//go:build darwin && !ios
+
 package media
 
 import (
@@ -10,6 +12,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/ebitengine/purego/objc"
 )
 
 // writeToneWAV writes secs of a 440 Hz stereo tone, 16-bit 44.1 kHz.
@@ -213,6 +217,24 @@ func TestOpenAudioEndsWithoutLoopAndResumesAfterSeek(t *testing.T) {
 	m.Play()
 	if !waitEnded() {
 		t.Fatalf("OpenAudio did not reach Ended() after Seek+Play; pos=%v dur=%v err=%v", m.Position(), m.Duration(), m.Err())
+	}
+}
+
+// OpenAudio hands back music that sounds once played, as it does on Linux and
+// Windows: callers such as Fanqie's chapter reader only set the volume.
+func TestOpenAudioComesBackUnmuted(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	writeToneWAV(t, filepath.Join(dir, "clip.wav"), 0.6)
+	srv := musicServer(t, dir)
+
+	m, err := OpenAudio(t.Context(), srv.URL+"/clip.wav", musicOpts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	if objc.Send[bool](m.l.player, sel("isMuted")) {
+		t.Fatal("OpenAudio returned a muted player; Play would advance silently")
 	}
 }
 

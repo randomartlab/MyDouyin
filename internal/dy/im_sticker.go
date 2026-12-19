@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -39,13 +41,17 @@ func (u *stickerURL) UnmarshalJSON(b []byte) error {
 }
 
 type DMSticker struct {
-	Name          string          `json:"display_name"`
-	ID            json.RawMessage `json:"id"`
-	IDStr         string          `json:"id_str"`
-	GIFID         json.RawMessage `json:"single_hey_can_id"`
-	Package       json.RawMessage `json:"origin_package_id"`
-	Type          string          `json:"animate_type"`
-	Resource      int             `json:"resource_type"`
+	Name        string          `json:"display_name"`
+	ID          json.RawMessage `json:"id"`
+	IDStr       string          `json:"id_str"`
+	GIFID       json.RawMessage `json:"single_hey_can_id"`
+	Package     json.RawMessage `json:"origin_package_id"`
+	Type        string          `json:"animate_type"`
+	StickerType int             `json:"sticker_type"`
+	Author      struct {
+		SecUID string `json:"sec_uid"`
+	} `json:"author"`
+	Resource      int `json:"resource_type"`
 	Width, Height int
 	Static        stickerURL `json:"static_url"`
 	Animated      stickerURL `json:"animate_url"`
@@ -64,6 +70,32 @@ func (s DMSticker) Preview() string {
 		}
 	}
 	return ""
+}
+
+func (s DMSticker) stickerID() string {
+	id := cmp.Or(s.IDStr, strings.Trim(string(s.ID), `"`))
+	if n, err := strconv.ParseUint(id, 10, 64); err == nil && n != 0 {
+		return strconv.FormatUint(n, 10)
+	}
+	return ""
+}
+
+const collectStickerEndpoint = "https://www.douyin.com/aweme/v1/web/im/resource/sticker/collect"
+
+func (p CommentPic) CanCollectSticker() bool {
+	return p.Sticker && p.StickerType != 19 && (p.StickerID != "" || p.StickerURI != "")
+}
+
+func (c *Client) CollectCommentSticker(p CommentPic) error {
+	if !p.CanCollectSticker() {
+		return errors.New("无法添加此表情")
+	}
+	q := url.Values{"app_id": {"1128"}, "action": {"1"}, "sticker_type": {"2"}, "sticker_url": {p.Thumb}, "sticker_uri": {p.StickerURI}}
+	if p.StickerID != "" {
+		q.Set("sticker_ids", "["+p.StickerID+"]")
+	}
+	_, err := c.sendResult(collectStickerEndpoint, q.Encode(), "", form, 1, true, true)
+	return err
 }
 
 type stickerNode struct {
@@ -132,8 +164,11 @@ func (c *Client) DMStickers(tab StickerTab, cursor int64) ([]DMSticker, int64, e
 				Next      int64 `json:"next_cursor"`
 			} `json:"custom_sticker_page_list"`
 		}
-		q := fmt.Sprintf("app_id=1128&scenes=CUSTOM_STICKER_PAGE&custom_cursor=%d&custom_limit=50&source=CUSTOM_STICKER_PAGE", cursor)
+		q := fmt.Sprintf("app_id=1128&scenes=CUSTOM_STICKER_PAGE&custom_cursor=%d&custom_page_size=50&source=CUSTOM_STICKER_PAGE", cursor)
 		if err := c.getJSON(base+"resource/list/aggregation/", q, &r); err != nil {
+			if r.Code == 8 {
+				return nil, 0, ErrNeedLogin
+			}
 			return nil, 0, err
 		}
 		if r.Page == nil {

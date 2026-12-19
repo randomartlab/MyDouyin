@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -17,6 +18,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"douyin/internal/bili"
 	"douyin/internal/hub"
 	"douyin/internal/media"
 	"douyin/internal/plugin"
@@ -147,6 +149,7 @@ type PluginInfo struct {
 	Builtin      bool     `json:"builtin"`
 	Capabilities []string `json:"capabilities"`
 	IconURL      string   `json:"iconUrl,omitempty"`
+	Layout       string   `json:"layout,omitempty"`
 }
 
 func toPluginInfo(m plugin.Manifest) PluginInfo {
@@ -177,6 +180,7 @@ func toPluginInfo(m plugin.Manifest) PluginInfo {
 		Builtin:      m.Builtin,
 		Capabilities: caps,
 		IconURL:      iconURL,
+		Layout:       m.Layout,
 	}
 }
 
@@ -318,6 +322,9 @@ func (p *pluginMode) Channels(ctx context.Context) ([]ChannelTab, error) {
 }
 
 func (p *pluginMode) Feed(ctx context.Context, q FeedQuery) (FeedPage, error) {
+	if id, ok := strings.CutPrefix(q.Channel, "author:"); ok {
+		return p.authorFeed(ctx, id, q)
+	}
 	specs, err := p.channelSpecs(ctx)
 	if err != nil {
 		return FeedPage{}, err
@@ -358,7 +365,7 @@ func (p *pluginMode) Feed(ctx context.Context, q FeedQuery) (FeedPage, error) {
 }
 
 func (p *pluginMode) isAudioPlugin() bool {
-	return p.manifest().EffectiveGroup() == plugin.GroupReadListen || string(p.mode) == "radio"
+	return p.manifest().IsAudio()
 }
 
 func (p *pluginMode) cardAspect(contentKind string) string {
@@ -368,6 +375,14 @@ func (p *pluginMode) cardAspect(contentKind string) string {
 	}
 	if kind == "radio" || p.isAudioPlugin() {
 		return Aspect1x1
+	}
+	// A TV channel's poster is its wide logo frame.
+	if kind == "tv_live" {
+		return Aspect16x9
+	}
+	// A note community's covers are portrait; each card's own shape rides in posterAspect.
+	if p.manifest().Layout == plugin.LayoutWaterfall {
+		return Aspect3x4
 	}
 	return Aspect2x3
 }
@@ -379,6 +394,8 @@ func (p *pluginMode) homeFeed(ctx context.Context, cursor string) (FeedPage, err
 	}
 	var out FeedPage
 	for _, sec := range hf.Sections {
+		// TV opens works only; a list card (a reader plugin's category) has no page there.
+		sec.Cards = slices.DeleteFunc(slices.Clone(sec.Cards), func(c plugin.CatalogCard) bool { return c.ContentKind == plugin.ContentKindList })
 		if len(sec.Cards) == 0 {
 			continue
 		}
@@ -620,28 +637,45 @@ func pluginCardMeta(c plugin.CatalogCard) string {
 func (p *pluginMode) catalogCard(c plugin.CatalogCard) MediaCard {
 	isVert := c.ContentKind == "short_drama" || p.manifest().IsVertical
 	aspect := p.cardAspect(c.ContentKind)
+	kind := strings.ToLower(strings.TrimSpace(c.ContentKind))
 	author := strings.Join(c.Directors, " / ")
 	if author == "" && len(c.Actors) > 0 {
 		author = strings.Join(c.Actors[:min(3, len(c.Actors))], " / ")
 	}
 	rawCoverURL := adaptFirst(c.PosterURL, c.BackdropURL)
-	return MediaCard{
+	card := MediaCard{
 		Source:      p.mode,
 		ID:          c.ID,
 		Title:       c.Title,
 		Subtitle:    adaptFirst(pluginCardMeta(c), c.Remarks),
 		Author:      author,
+		AuthorID:    c.AuthorID,
 		Cover:       p.e.ImageURL(p.mode, rawCoverURL),
 		CoverFormat: "auto",
 		Aspect:      aspect,
 		Badge:       c.Remarks,
 		Score:       c.Score,
+		IsLive:      kind == "tv_live" || kind == "radio" || plugin.IsLiveURLKind(kind),
 		IsVertical:  isVert,
 		Extra: map[string]any{
 			"contentKind": c.ContentKind,
 			"workId":      c.WorkID,
 		},
 	}
+	if c.AuthorToken != "" {
+		card.Extra["authorToken"] = c.AuthorToken
+	}
+	if c.PosterAspect > 0 {
+		card.Extra["posterAspect"] = c.PosterAspect
+	}
+	// A note community's heat is the note's likes, which its waterfall shows.
+	if c.HeatValue > 0 && p.manifest().Layout == plugin.LayoutWaterfall {
+		card.Extra["likeCount"] = int64(c.HeatValue)
+	}
+	if c.AvatarURL != "" {
+		card.Extra["authorAvatar"] = p.e.ImageURL(p.mode, c.AvatarURL)
+	}
+	return card
 }
 
 func encodePluginEpisodeID(token, epID string) string {
@@ -833,7 +867,7 @@ func (p *pluginMode) Detail(ctx context.Context, q DetailQuery) (Detail, error) 
 	resumePos := 0
 	if hStore := p.hist(); hStore != nil {
 		if h, ok := hStore.Get(det.Card.ID); ok {
-			resumePos = int(h.PositionSec)
+			resumePos = resumeSec(int(h.PositionSec), int(h.DurationSec))
 			resumeRoute = p.routeIDForProvider(h.ProviderID)
 			if i := slices.IndexFunc(bundle.Episodes, func(e plugin.EpisodeItem) bool {
 				return (h.EpisodeID != "" && e.ID == h.EpisodeID) || (h.EpisodeToken != "" && e.Token == h.EpisodeToken)
@@ -845,10 +879,8 @@ func (p *pluginMode) Detail(ctx context.Context, q DetailQuery) (Detail, error) 
 		}
 	}
 
-	return Detail{
-		Card:               card,
+	out := Detail{
 		Description:        adaptFirst(det.Description, det.Card.Description),
-		Tags:               tags,
 		Year:               year,
 		Area:               det.Card.Area,
 		Actors:             det.Card.Actors,
@@ -857,7 +889,65 @@ func (p *pluginMode) Detail(ctx context.Context, q DetailQuery) (Detail, error) 
 		ResumeEpisodeIndex: resumeEpIdx,
 		ResumePositionSec:  resumePos,
 		Related:            related,
-	}, nil
+	}
+	if s := det.Social; s != nil {
+		card.Author = adaptFirst(card.Author, s.AuthorName)
+		card.AuthorID = adaptFirst(card.AuthorID, s.AuthorID)
+		for _, tag := range s.Tags {
+			if tag = strings.TrimSpace(tag); tag != "" && !slices.Contains(tags, tag) {
+				tags = append(tags, tag)
+			}
+		}
+		// The note page's bar opens on the site's counts and the viewer's own like.
+		card.Extra["likeCount"], card.Extra["collectCount"], card.Extra["commentCount"] = s.Likes, s.Collects, s.Comments
+		if s.TimeText != "" {
+			card.Extra["pubTime"] = s.TimeText
+		}
+		if s.Location != "" {
+			card.Extra["location"] = s.Location
+		}
+		if s.AuthorAvatar != "" && card.Extra["authorAvatar"] == nil {
+			card.Extra["authorAvatar"] = p.e.ImageURL(p.mode, s.AuthorAvatar)
+		}
+		if s.AuthorToken != "" && card.Extra["authorToken"] == nil {
+			card.Extra["authorToken"] = s.AuthorToken
+		}
+		if p.manifest().HasCapability(plugin.CapInteract) {
+			card.Extra["liked"] = s.Liked
+			out.CanCollect, out.Collected = true, s.Collected
+			out.CanFollow, out.Followed = s.AuthorID != "", s.Following
+		}
+	}
+	if strings.EqualFold(det.Card.ContentKind, plugin.ContentKindGallery) || len(det.Images) > 0 {
+		out.PostBody = p.galleryPostBody(det)
+	}
+	out.Card, out.Tags = card, tags
+	return out, nil
+}
+
+// galleryPostBody is a photo note as the post reader (Web player.js, Android
+// DynamicPostDialog) draws it: each picture an image block indexing Images,
+// then the text, a paragraph per line.
+func (p *pluginMode) galleryPostBody(det plugin.WorkDetail) *bili.PostBody {
+	body := &bili.PostBody{Title: det.Card.Title, Blocks: []bili.PostBlock{}}
+	for _, img := range det.Images {
+		u := p.e.ImageURL(p.mode, strings.TrimSpace(img.URL))
+		if u == "" {
+			continue
+		}
+		block := bili.PostBlock{Kind: "image", ImageIndex: len(body.Images)}
+		if img.Width > 0 && img.Height > 0 {
+			block.Ratio = float32(img.Width) / float32(img.Height)
+		}
+		body.Images = append(body.Images, u)
+		body.Blocks = append(body.Blocks, block)
+	}
+	for _, line := range strings.Split(adaptFirst(det.Description, det.Card.Description), "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			body.Blocks = append(body.Blocks, bili.PostBlock{Kind: "paragraph", Runs: []bili.PostRun{{Text: line}}})
+		}
+	}
+	return body
 }
 
 func pluginExtraString(extra map[string]any, key string) string {
@@ -1133,9 +1223,11 @@ func (p *pluginMode) rememberPlay(variantID string, meta pluginPlayMeta) {
 	p.mu.Unlock()
 }
 
+// resumePosition is where the episode goes on from, by the newer of the plugin's own
+// history and the shared one when either was last on this episode.
 func (p *pluginMode) resumePosition(variantID, episodeID, token string, epIdx int) int {
-	var bestSec int
-	var bestAt time.Time
+	var pos, dur int
+	var at time.Time
 	wantNum := epIdx + 1
 
 	if hStore := p.hist(); hStore != nil {
@@ -1143,22 +1235,20 @@ func (p *pluginMode) resumePosition(variantID, episodeID, token string, epIdx in
 			sameEp := (episodeID != "" && h.EpisodeID == episodeID) ||
 				(token != "" && h.EpisodeToken == token) ||
 				(h.EpisodeNum == wantNum)
-			unfinished := h.DurationSec <= 0 || h.PositionSec < h.DurationSec-5
-			if sameEp && unfinished && h.PositionSec > 0 {
-				bestSec = int(h.PositionSec)
-				bestAt = h.UpdatedAt
+			if sameEp {
+				pos, dur, at = int(h.PositionSec), int(h.DurationSec), h.UpdatedAt
 			}
 		}
 	}
 	if p.e != nil && p.e.hub != nil {
-		if it, ok := p.e.hub.Get(hub.Source(p.mode), variantID); ok {
+		if it, ok := p.e.hub.Get(hub.Source(p.mode), variantID); ok && !it.Live {
 			sameEp := it.Episode == 0 || it.Episode == wantNum
-			if sameEp && it.Unfinished() && (bestAt.IsZero() || it.WatchedAt.After(bestAt)) {
-				bestSec = int(it.Progress.Seconds())
+			if sameEp && (at.IsZero() || it.WatchedAt.After(at)) {
+				pos, dur = int(it.Progress.Seconds()), int(it.Duration.Seconds())
 			}
 		}
 	}
-	return bestSec
+	return resumeSec(pos, dur)
 }
 
 func (p *pluginMode) Play(ctx context.Context, scope *PlayScope, req PlayRequest) (PlaySession, error) {
@@ -1315,6 +1405,16 @@ func (p *pluginMode) Play(ctx context.Context, scope *PlayScope, req PlayRequest
 		Routes:              p.routeRefs(routeSpec.ID),
 		Episodes:            eps,
 		CurrentEpisodeIndex: idx,
+	}
+	if isLive {
+		sess.Description = adaptFirst(bundle.Detail.Description, card.Description)
+		sess.Subtitle = adaptFirst(card.Remarks, subtitle)
+	}
+	if s := bundle.Detail.Social; s != nil {
+		sess.Author = adaptFirst(s.AuthorName, author)
+		sess.AuthorID = s.AuthorID
+		sess.AuthorAvatar = p.e.ImageURL(p.mode, s.AuthorAvatar)
+		sess.Actions = p.noteActions(*s)
 	}
 	if realEpID != "" && p.supportsDanmaku() {
 		sess.Danmaku = DanmakuInfo{
@@ -1608,16 +1708,57 @@ func (p *pluginMode) Auth(ctx context.Context) AuthState {
 	}
 	m := p.manifest()
 	canImport := len(m.Capabilities) == 0 || m.HasCapability(plugin.CapCookieAuth)
+	canQR := m.HasCapability(plugin.CapQRLogin)
+	if _, ok := p.inst.(plugin.QRAuthenticator); !ok {
+		canQR = false
+	}
 	return AuthState{
 		SignedIn:  signedIn,
 		Account:   account,
-		CanQR:     false,
+		CanQR:     canQR,
 		CanImport: canImport,
 	}
 }
 
-func (p *pluginMode) QRStart(context.Context) (QRStart, error) {
-	return QRStart{}, ErrUnsupported(p.label() + "不支持直接扫码登录，请用手机扫码助手导入 Cookie，或在左侧「桌面伴侣」一键同步电脑登录")
+func (p *pluginMode) QRStart(ctx context.Context) (QRStart, error) {
+	qa, ok := p.inst.(plugin.QRAuthenticator)
+	if !ok || !p.manifest().HasCapability(plugin.CapQRLogin) {
+		return QRStart{}, ErrUnsupported(p.label() + "不支持直接扫码登录，请用手机扫码助手导入 Cookie，或在左侧「桌面伴侣」一键同步电脑登录")
+	}
+	s, err := qa.QRSessionStart(ctx)
+	if err != nil {
+		return QRStart{}, err
+	}
+	return QRStart{
+		SessionID:       s.SessionID,
+		QRURL:           s.QRURL,
+		ExpiresInSec:    s.ExpiresInSec,
+		PollIntervalSec: s.PollIntervalSec,
+		Hint:            adaptFirst(s.Hint, "打开"+p.label()+" App 扫码登录"),
+	}, nil
+}
+
+func (p *pluginMode) QRPoll(ctx context.Context, sessionID string) (QRPoll, error) {
+	qa, ok := p.inst.(plugin.QRAuthenticator)
+	if !ok || !p.manifest().HasCapability(plugin.CapQRLogin) {
+		return QRPoll{}, ErrUnsupported(p.label() + "不支持扫码登录")
+	}
+	r, err := qa.QRSessionPoll(ctx, sessionID)
+	if err != nil {
+		return QRPoll{}, err
+	}
+	switch strings.ToLower(strings.TrimSpace(r.Status)) {
+	case QRConfirmed:
+		return QRPoll{Status: QRConfirmed, Account: r.Account, Message: r.Message}, nil
+	case QRScanned:
+		return QRPoll{Status: QRScanned, Message: adaptFirst(r.Message, "已扫码，请在手机上确认")}, nil
+	case QRExpired:
+		return QRPoll{Status: QRExpired, Message: adaptFirst(r.Message, "二维码已过期，请刷新")}, nil
+	case QRFailed:
+		return QRPoll{Status: QRFailed, Message: adaptFirst(r.Message, "扫码登录失败")}, nil
+	default:
+		return QRPoll{Status: QRWaiting, Message: adaptFirst(r.Message, "等待扫码…")}, nil
+	}
 }
 
 func (p *pluginMode) ImportAuth(ctx context.Context, raw []byte) (AuthState, error) {
@@ -1786,15 +1927,23 @@ func (c *Core) installPlugin(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, errBadRequest(err.Error())
 	}
+	info, err := c.installBundle(bundle)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"ok": true, "plugin": info}, nil
+}
+
+func (c *Core) installBundle(bundle plugin.Bundle) (PluginInfo, error) {
 	c.profileMu.Lock()
 	defer c.profileMu.Unlock()
 	m, err := c.plugins.Install(bundle)
 	if err != nil {
-		return nil, errBadRequest(err.Error())
+		return PluginInfo{}, errBadRequest(err.Error())
 	}
 	c.syncPluginModes()
 	c.env.settings.updateAllModes(c.allModes())
-	return map[string]any{"ok": true, "plugin": toPluginInfo(m)}, nil
+	return toPluginInfo(m), nil
 }
 
 // removePlugin serves DELETE /api/v1/plugins/{id}.
@@ -1808,17 +1957,13 @@ func (c *Core) removePlugin(r *http.Request) (any, error) {
 	}
 	c.profileMu.Lock()
 	defer c.profileMu.Unlock()
-	m, ok := c.plugins.Manifest(id)
-	if !ok {
+	if _, ok := c.plugins.Manifest(id); !ok {
 		return nil, errNotFound("未知插件：" + id)
-	}
-	if m.Builtin {
-		return nil, errBadRequest("内置插件不能卸载")
 	}
 	if l := c.lazyModeOf(Mode(id)); l != nil {
 		l.reset()
 	}
-	if err := c.plugins.Remove(id); err != nil {
+	if err := c.plugins.Uninstall(id); err != nil {
 		return nil, errBadRequest(err.Error())
 	}
 	c.syncPluginModes()
@@ -1914,4 +2059,321 @@ func decodePluginBundle(raw []byte) (plugin.Bundle, error) {
 		ManifestJSON: manifestBytes,
 		Files:        files,
 	}, nil
+}
+
+// --- reader capability (manifest "reader") ---
+
+// chapterReader exposes the instance when it implements plugin.ChapterReader.
+func (p *pluginMode) chapterReader() (plugin.ChapterReader, error) {
+	r, ok := p.inst.(plugin.ChapterReader)
+	if !ok {
+		return nil, ErrUnsupported("该插件不支持章节阅读")
+	}
+	return r, nil
+}
+
+// Chapter reads one text chapter through the plugin's readChapter hook.
+func (p *pluginMode) Chapter(ctx context.Context, bookID, itemID string) (ReadChapter, error) {
+	r, err := p.chapterReader()
+	if err != nil {
+		return ReadChapter{}, err
+	}
+	cc, err := r.ReadChapter(ctx, bookID, itemID)
+	if err != nil {
+		return ReadChapter{}, err
+	}
+	// The clients here draw no pictures: a picture inside the text (U+FFFC,
+	// a rare character set as an image) would show as a box.
+	paras := make([]string, len(cc.Paragraphs))
+	for i, s := range cc.Paragraphs {
+		paras[i] = strings.ReplaceAll(s, "\uFFFC", "")
+	}
+	return ReadChapter{
+		BookID: cc.BookID, ItemID: cc.ItemID, Title: cc.Title,
+		Paragraphs: paras, Locked: cc.Locked, Notice: cc.Notice,
+		Index: cc.Index, Total: cc.Total, PrevID: cc.PrevID, NextID: cc.NextID,
+		Paragraph: cc.Paragraph,
+	}, nil
+}
+
+// SaveProgress uploads the reading position through the plugin hook.
+func (p *pluginMode) SaveProgress(ctx context.Context, rp ReadProgress) error {
+	r, err := p.chapterReader()
+	if err != nil {
+		return err
+	}
+	return r.SaveChapterProgress(ctx, plugin.ChapterProgress{
+		BookID: rp.BookID, ItemID: rp.ItemID, Paragraph: rp.Paragraph, Offset: rp.Offset,
+	})
+}
+
+// --- social capabilities (manifest "comments", "comment_post", emojis hook) ---
+
+// pluginUnsupported answers a hook the plugin does not export (a script
+// runtime implements every optional interface) as unsupported, not as an
+// upstream failure.
+func pluginUnsupported(err error, msg string) error {
+	if errors.Is(err, plugin.ErrUnsupported) {
+		return ErrUnsupported(msg)
+	}
+	return err
+}
+
+func (p *pluginMode) commenter() (plugin.Commenter, error) {
+	cm, ok := p.inst.(plugin.Commenter)
+	if !ok || !p.manifest().HasCapability(plugin.CapComments) {
+		return nil, ErrUnsupported(p.label() + "没有评论")
+	}
+	return cm, nil
+}
+
+func (p *pluginMode) commentPoster() (plugin.CommentPoster, bool) {
+	cp, ok := p.inst.(plugin.CommentPoster)
+	return cp, ok && p.manifest().HasCapability(plugin.CapCommentPost)
+}
+
+func (p *pluginMode) proxyImages(raw []string) []string {
+	var out []string
+	for _, u := range raw {
+		if proxied := p.e.ImageURL(p.mode, strings.TrimSpace(u)); proxied != "" {
+			out = append(out, proxied)
+		}
+	}
+	return out
+}
+
+func (p *pluginMode) comment(c plugin.CommentItem) Comment {
+	out := Comment{
+		ID: c.ID, Author: c.Author, Avatar: p.e.ImageURL(p.mode, c.Avatar), Text: c.Text,
+		TimeText: c.TimeText, Location: c.Location, LikeCount: c.LikeCount, Liked: c.Liked,
+		ReplyCount: c.ReplyCount, Pinned: c.Pinned, IsAuthor: c.IsAuthor, Images: p.proxyImages(c.Images),
+	}
+	for _, r := range c.Replies {
+		out.Replies = append(out.Replies, CommentReply{
+			ID: r.ID, Author: r.Author, Avatar: p.e.ImageURL(p.mode, r.Avatar), ReplyTo: r.ReplyTo,
+			Text: r.Text, TimeText: r.TimeText, Location: r.Location, LikeCount: r.LikeCount,
+			Liked: r.Liked, Images: p.proxyImages(r.Images),
+		})
+	}
+	return out
+}
+
+func (p *pluginMode) Comments(ctx context.Context, id, cursor string) (CommentPage, error) {
+	cm, err := p.commenter()
+	if err != nil {
+		return CommentPage{}, err
+	}
+	page, err := cm.Comments(ctx, id, cursor, "", "")
+	if err != nil {
+		return CommentPage{}, pluginUnsupported(err, p.label()+"没有评论")
+	}
+	_, canPost := p.commentPoster()
+	out := CommentPage{
+		Items: make([]Comment, 0, len(page.Comments)), NextCursor: page.Cursor,
+		HasMore: page.HasMore && page.Cursor != "", CanPost: canPost,
+	}
+	for _, c := range page.Comments {
+		out.Items = append(out.Items, p.comment(c))
+	}
+	return out, nil
+}
+
+// CommentReplies pages the replies under root comment replyID; the cursor is
+// the plugin's reply cursor.
+func (p *pluginMode) CommentReplies(ctx context.Context, id, replyID, cursor string) (CommentPage, error) {
+	cm, err := p.commenter()
+	if err != nil {
+		return CommentPage{}, err
+	}
+	page, err := cm.Comments(ctx, id, "", replyID, cursor)
+	if err != nil {
+		return CommentPage{}, pluginUnsupported(err, p.label()+"没有评论")
+	}
+	_, canPost := p.commentPoster()
+	out := CommentPage{
+		Items: make([]Comment, 0, len(page.Replies)), NextCursor: page.ReplyCursor,
+		HasMore: page.ReplyHasMore && page.ReplyCursor != "", CanPost: canPost,
+	}
+	for _, r := range page.Replies {
+		c := p.comment(r.CommentItem)
+		c.ReplyTo = r.ReplyTo
+		out.Items = append(out.Items, c)
+	}
+	return out, nil
+}
+
+// PostComment comments on work req.ID; a reply targets ReplyToReplyID, or the
+// thread's root ReplyID when it answers the root itself.
+func (p *pluginMode) PostComment(ctx context.Context, req CommentPostRequest) (Comment, error) {
+	msg := p.label() + "暂不支持发表评论"
+	cp, ok := p.commentPoster()
+	if !ok {
+		return Comment{}, ErrUnsupported(msg)
+	}
+	c, err := cp.PostComment(ctx, plugin.CommentPostInput{
+		WorkID: req.ID, Text: req.Text, TargetCommentID: adaptFirst(req.ReplyToReplyID, req.ReplyID),
+	})
+	if err != nil {
+		return Comment{}, pluginUnsupported(err, msg)
+	}
+	return p.comment(c), nil
+}
+
+// Emotes is the site's emoji names as one panel tab, in name order.
+func (p *pluginMode) Emotes(ctx context.Context) ([]EmotePackage, error) {
+	msg := p.label() + "没有表情面板"
+	em, ok := p.inst.(plugin.Emojier)
+	if !ok {
+		return nil, ErrUnsupported(msg)
+	}
+	pics, err := em.Emojis(ctx)
+	if err != nil {
+		return nil, pluginUnsupported(err, msg)
+	}
+	if len(pics) == 0 {
+		return []EmotePackage{}, nil
+	}
+	pkg := EmotePackage{ID: string(p.mode), Title: p.label(), Emotes: make([]Emote, 0, len(pics))}
+	for _, name := range slices.Sorted(maps.Keys(pics)) {
+		pkg.Emotes = append(pkg.Emotes, Emote{Text: name, URL: p.e.ImageURL(p.mode, pics[name])})
+	}
+	return []EmotePackage{pkg}, nil
+}
+
+// noteActions is a social note's like / collect / follow bar.
+func (p *pluginMode) noteActions(s plugin.NoteSocial) PlayActions {
+	can := p.manifest().HasCapability(plugin.CapInteract)
+	return PlayActions{
+		CanLike: can, Liked: s.Liked, LikeCount: s.Likes,
+		CanCollect: can, Collected: s.Collected, FavoriteCount: s.Collects,
+		CanFollow: can && s.AuthorID != "", Followed: s.Following,
+		ShareCount: s.Shares, CommentCount: s.Comments,
+	}
+}
+
+// Interact likes or collects a work, or follows its author: from a work page
+// the plugin finds the author of work in.ID, from a creator page (id "",
+// author:<id> or user:<id>) it is given user:<id>.
+func (p *pluginMode) Interact(ctx context.Context, in Interaction) (PlayActions, error) {
+	msg := p.label() + "不支持互动"
+	ia, ok := p.inst.(plugin.Interactor)
+	if !ok || !p.manifest().HasCapability(plugin.CapInteract) {
+		return PlayActions{}, ErrUnsupported(msg)
+	}
+	switch in.Action {
+	case plugin.InteractLike, plugin.InteractCollect, plugin.InteractFollow:
+	default:
+		return PlayActions{}, ErrUnsupported(p.label() + "不支持这个操作：" + in.Action)
+	}
+	id := strings.TrimSpace(in.ID)
+	if in.Action == plugin.InteractFollow && (id == "" || strings.HasPrefix(id, "author:") || strings.HasPrefix(id, "user:")) {
+		uid := strings.TrimSpace(in.AuthorID)
+		if uid == "" {
+			_, rest, _ := strings.Cut(id, ":")
+			uid, _, _ = strings.Cut(rest, ":")
+		}
+		if uid == "" {
+			return PlayActions{}, errBadRequest("缺少作者 ID")
+		}
+		if err := ia.Interact(ctx, plugin.UserList(plugin.NoteUser{ID: uid}), in.Action, in.On); err != nil {
+			return PlayActions{}, pluginUnsupported(err, msg)
+		}
+		return PlayActions{CanFollow: true, Followed: in.On}, nil
+	}
+	if id == "" {
+		return PlayActions{}, errBadRequest("缺少 id")
+	}
+	if err := ia.Interact(ctx, id, in.Action, in.On); err != nil {
+		return PlayActions{}, pluginUnsupported(err, msg)
+	}
+	return p.noteActions(p.noteSocialAfter(ctx, id, in)), nil
+}
+
+// noteSocialAfter is work id's social state once in took: the plugin's fresh
+// detail (it drops its own cache on interact), else the cached one, with in
+// applied over a site that has not caught up yet. A cached bundle keeps it.
+func (p *pluginMode) noteSocialAfter(ctx context.Context, id string, in Interaction) plugin.NoteSocial {
+	var s plugin.NoteSocial
+	b, cached := p.bundles.get(id)
+	if cached && b.Detail.Social != nil {
+		s = *b.Detail.Social
+	}
+	if det, err := p.inst.Detail(ctx, id); err == nil && det.Social != nil {
+		s = *det.Social
+	}
+	s.AuthorID = adaptFirst(s.AuthorID, in.AuthorID)
+	switch in.Action {
+	case plugin.InteractLike:
+		s.Likes, s.Liked = recount(s.Likes, s.Liked, in.On), in.On
+	case plugin.InteractCollect:
+		s.Collects, s.Collected = recount(s.Collects, s.Collected, in.On), in.On
+	case plugin.InteractFollow:
+		s.Following = in.On
+	}
+	if cached {
+		b.Detail.Social = &s
+		p.bundles.put(id, b)
+	}
+	return s
+}
+
+// recount is count after its flag goes from was to on.
+func recount(count int64, was, on bool) int64 {
+	switch {
+	case on && !was:
+		return count + 1
+	case was && !on && count > 0:
+		return count - 1
+	}
+	return count
+}
+
+// authorFeed is a creator's page (author:<id>, or author:<id>:<token> with
+// the site's token, also taken from filter token): their works through the
+// plugin's UserList, headed on the first page by their profile.
+func (p *pluginMode) authorFeed(ctx context.Context, rawID string, q FeedQuery) (FeedPage, error) {
+	authorID, token, _ := strings.Cut(strings.TrimSpace(rawID), ":")
+	if authorID = strings.TrimSpace(authorID); authorID == "" {
+		return FeedPage{}, errBadRequest("缺少作者 ID")
+	}
+	token = adaptFirst(q.Filter.Get("token"), token)
+	page := max(1, adaptAtoi(q.Cursor))
+	var (
+		prof    plugin.UserProfile
+		profErr error
+		wg      sync.WaitGroup
+	)
+	if pr, ok := p.inst.(plugin.Profiler); ok && page == 1 {
+		wg.Add(1)
+		go func() { defer wg.Done(); prof, profErr = pr.UserProfile(ctx, authorID) }()
+	}
+	pg, err := p.inst.BrowseCatalog(ctx, plugin.BrowseQuery{
+		Page: page, Limit: pluginPageSize,
+		Filters: map[string]string{"list": plugin.UserList(plugin.NoteUser{ID: authorID, Token: token})},
+	})
+	wg.Wait()
+	out := FeedPage{Items: p.catalogCards(pg.Cards)}
+	if pg.HasMore {
+		out.NextCursor, out.HasMore = strconv.Itoa(page+1), true
+	}
+	if page > 1 {
+		return out, err
+	}
+	canFollow := p.manifest().HasCapability(plugin.CapInteract)
+	switch {
+	case profErr == nil && prof.Name != "":
+		sub := adaptFirst(prof.Desc, joinNonEmpty(" · ", biliCount(prof.Fans, "粉丝"), prof.Location))
+		out.Hero = authorHero(p.e, p.mode, authorID, prof.Name, prof.Avatar, sub,
+			creatorExtra(prof.Following, canFollow, prof.Desc, prof.Fans, prof.Liked, 0))
+	case err == nil && len(pg.Cards) > 0:
+		c := pg.Cards[0]
+		out.Hero = authorHero(p.e, p.mode, authorID, adaptFirst(c.Actors...), c.AvatarURL, "",
+			creatorExtra(false, canFollow, "", 0, 0, 0))
+	case err == nil && !errors.Is(profErr, plugin.ErrUnsupported):
+		err = profErr
+	}
+	if err != nil && out.Hero == nil {
+		return FeedPage{}, err
+	}
+	return out, nil
 }

@@ -175,6 +175,7 @@ type PublishCommentReq struct {
 	ReplyID        string // parent top-level comment ID when replying
 	ReplyToReplyID string // target nested reply ID when replying to a reply
 	Image          *CommentImage
+	Sticker        *DMSticker
 	Pasted         bool // true when the image came from clipboard paste
 }
 
@@ -186,7 +187,11 @@ func (c *Client) PublishComment(req PublishCommentReq) (Comment, error) {
 		return Comment{}, errors.New("缺少视频 ID")
 	}
 	text := strings.TrimSpace(req.Text)
-	if text == "" && (req.Image == nil || req.Image.URI == "") {
+	if s := req.Sticker; s != nil {
+		if req.Image != nil || s.stickerID() == "" && s.Animated.URI == "" {
+			return Comment{}, errors.New("无法发送此表情")
+		}
+	} else if text == "" && (req.Image == nil || req.Image.URI == "") {
 		return Comment{}, errors.New("请输入评论内容或添加图片")
 	}
 	writeGate.lock(true)
@@ -210,6 +215,21 @@ func (c *Client) PublishComment(req PublishCommentReq) (Comment, error) {
 		} else {
 			body.Set("reply_to_reply_id", "0")
 		}
+	}
+	if s := req.Sticker; s != nil {
+		for key, value := range map[string]string{
+			"sticker_id": s.stickerID(), "sticker_uri": s.Animated.URI,
+			"sticker_format": s.Type, "sticker_author_sec_uid": s.Author.SecUID,
+		} {
+			if value != "" {
+				body.Set(key, value)
+			}
+		}
+		body.Set("sticker_width", fmt.Sprint(s.Width))
+		body.Set("sticker_height", fmt.Sprint(s.Height))
+		body.Set("sticker_type", fmt.Sprint(s.StickerType))
+		body.Set("paste_edit_method", "non_paste")
+		body.Set("one_level_comment_rank", "-1")
 	}
 	if req.Image != nil && req.Image.URI != "" {
 		body.Set("image_uri_list", req.Image.URI)

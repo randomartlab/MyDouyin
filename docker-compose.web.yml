@@ -1,0 +1,35 @@
+services:
+  mydouyin-web:
+    image: ghcr.io/margbug01/mydouyin-web:latest
+    # 国内可将上一行替换为南大镜像
+    # image: ghcr.nju.edu.cn/margbug01/mydouyin-web:latest
+    # 从仓库根目录本地构建时，注释 image 并取消下方 build 注释
+    # build:
+    #   context: .
+    #   dockerfile: Dockerfile.web
+    #   args:
+    #     GOPROXY: https://goproxy.cn,direct
+    #     APT_MIRROR: mirrors.tuna.tsinghua.edu.cn
+    restart: unless-stopped
+    ports:
+      # 仅限可信内网。宿主机反代时改为 127.0.0.1:8080:8080/tcp
+      - "8080:8080/tcp"
+    environment:
+      TZ: Asia/Shanghai
+      MYDOUYIN_WEB_ADDR: "0.0.0.0:8080"
+      MYDOUYIN_DATA_DIR: /data
+      # 必填：通过环境变量设置强口令。留空时服务拒绝启动。
+      MYDOUYIN_WEB_PASSWORD: "${MYDOUYIN_WEB_PASSWORD:-}"
+      # 仅当反代已统一鉴权时，取消注释以允许无口令运行（Web 中的伴侣配对随之关闭）
+      # MYDOUYIN_WEB_ALLOW_NO_PASSWORD: "1"
+      # 可选，填容器能访问的 HTTP(S) 或 SOCKS5 代理地址
+      MYDOUYIN_PROXY: "${MYDOUYIN_PROXY:-}"
+      # 浏览器解不了红果等 HEVC 视频时由 NAS 用 ffmpeg 转成 H.264：auto 只在没有画面时转，
+      # force 所有 HEVC 都转，off 关闭。转码较耗 CPU，同时最多 2 路，转码后从本集开头播放且不能拖动
+      MYDOUYIN_WEB_TRANSCODE_H264: "${MYDOUYIN_WEB_TRANSCODE_H264:-auto}"
+    volumes:
+      # 可换成独立的宿主机目录，需对 UID:GID 10001:10001 可写。勿与伴侣共用。
+      - web-data:/data
+
+volumes:
+  web-data:

@@ -18,6 +18,7 @@ type stealth struct {
 	hid        stealthWindow // the window made invisible, nil while it shows
 	shadow     bool          // its shadow before, to give back
 	hidMain    bool          // Windows task switcher entry hidden by stealth
+	raised     stealthMain   // temporarily topmost while hovering the revealed main window
 	outAt      time.Time     // when the pointer was first seen out of it, zero while in
 	stop       chan struct{} // ends the look at the pointer every stealthTick
 	resume     func()        // resumes main playback paused by stealth hide
@@ -34,6 +35,16 @@ type stealthWindow interface {
 	SetOpacity(float64)
 	SetIgnoreMouseEvents(bool)
 	SetHasShadow(bool)
+}
+
+// Windows also hides the main window's entry in the task switcher.
+type stealthMain interface {
+	stealthWindow
+	IsVisible() bool
+	Hide()
+	ShowInactive()
+	Minimize()
+	SetAlwaysOnTop(bool)
 }
 
 const (
@@ -117,15 +128,23 @@ func (a *app) stealthStep() {
 	if a.stealth.on && !hold {
 		p = mygo.Screen.CursorScreenPoint()
 	}
-	a.stealthApply(a.stealthTarget(), p, hold, time.Now())
+	var main stealthMain
+	if runtime.GOOS == "windows" && a.win != nil {
+		main = a.win
+	}
+	a.stealthApply(a.stealthTarget(), main, p, hold, time.Now())
 }
 
 // stealthApply runs one stealth state step and syncs playback pause/resume on
 // hide and reveal transitions (#370).
-func (a *app) stealthApply(w stealthWindow, p mygo.Point, hold bool, now time.Time) {
+func (a *app) stealthApply(w stealthWindow, main stealthMain, p mygo.Point, hold bool, now time.Time) {
 	wasHid := a.stealth.hid
 	a.stealth.step(w, p, hold, now, a.shownOpacity)
 	nowHid := a.stealth.hid
+	if raised := a.stealth.raised; raised != nil && (!a.stealth.on || hold || w != raised || nowHid != nil || raised.IsMinimized()) {
+		a.stealth.raised = nil
+		raised.SetAlwaysOnTop(a.alwaysOnTop)
+	}
 	if wasHid == nowHid {
 		return
 	}
@@ -134,16 +153,22 @@ func (a *app) stealthApply(w stealthWindow, p mygo.Point, hold bool, now time.Ti
 		a.stealthPausePlayback(nowHid)
 		// The Windows switcher can show even a transparent window's last
 		// thumbnail. The main window owns our entry, including during PiP.
-		if runtime.GOOS == "windows" && a.win != nil && a.win.IsVisible() {
+		if main != nil && main.IsVisible() {
 			a.stealth.hidMain = true
-			a.win.Hide()
+			main.Hide()
 		}
 	case wasHid != nil && nowHid == nil:
-		if a.stealth.hidMain && a.win != nil && !a.inTray && !a.bossHidden && !a.quitting && !a.win.IsVisible() {
-			if a.win.IsMinimized() {
-				a.win.Minimize()
+		if a.stealth.hidMain && main != nil && !a.inTray && !a.bossHidden && !a.quitting && !main.IsVisible() {
+			if main.IsMinimized() {
+				main.Minimize()
 			} else {
-				a.win.ShowInactive()
+				main.ShowInactive()
+				// Showing without activation can leave us below a fullscreen app.
+				// Raise only on pointer return, never when restoring PiP's owner.
+				if wasHid == main && w == main && a.stealth.on && !hold {
+					main.SetAlwaysOnTop(true)
+					a.stealth.raised = main
+				}
 			}
 		}
 		a.stealth.hidMain = false

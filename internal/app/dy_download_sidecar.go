@@ -41,6 +41,7 @@ func normalizeDanmakuFormat(raw string) string {
 type downloadSidecarOpts struct {
 	SaveCover      bool
 	SaveDanmakuSub bool
+	SaveSubs       bool   // 下载视频时同步下载可用字幕: subtitles without the danmaku (#921)
 	DanmakuFormat  string // "", "both", "ass", or "xml"
 }
 

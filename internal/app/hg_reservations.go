@@ -236,6 +236,56 @@ func (a *app) hgApplyCloudOnlineReservations(h *hgApp, online []hg.CloudReservat
 	}
 }
 
+func (a *app) hgOfferReservation(hp *hgPlayer, sn hg.Season) {
+	if sn.SeriesID == "" || a.hg.player != hp {
+		return
+	}
+	s := hg.Series{
+		ID: sn.SeriesID, Title: hgFirstNonEmpty(sn.Title, hp.series.Title),
+		CoverURL:      hgFirstNonEmpty(sn.CoverURL, hp.series.CoverURL),
+		ReleaseStatus: sn.ReleaseStatus, StatusText: sn.DisplayStatus(),
+	}
+	if cached := a.hg.detailCache[s.ID]; cached != nil && cached.series.IsUpcoming() && time.Since(cached.savedAt) < hgDetailCacheTTL {
+		s = mergeHGSeries(cached.series, s)
+	}
+	if !s.PublishAt.IsZero() && (s.StatusText == "待上线" || s.StatusText == "暂未上线") {
+		s.StatusText = hgExpectedRelease(hg.ReservationEntry{ExpectedPublishAt: s.PublishAt})
+	}
+	hp.reservation = &s
+}
+
+func (a *app) hgReservationDialog(c *ui.Context, hp *hgPlayer) {
+	s := *hp.reservation
+	season := hgCurrentSeason(hp.seasons, s.ID)
+	w, _ := a.roomSize(c)
+	open := true
+	ui.DialogBase(c.Key("hg-season-reservation"), &open, func(back, panel ui.Element) {
+		back.Background(ui.RGBA(0, 0, 0, 0.45))
+		panel.Width(min(400, w-32)).Padding(20).Gap(16).Radius(16).AlignItems(ui.Stretch).
+			Background(pal.popover).Border(1, pal.popoverBd).Shadow(0, 18, 44, -10, pal.cardShadow).Label(tl("待上线"))
+		ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
+			ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(6).Children(func() {
+				ui.Text(c, rawStr(hgFirstNonEmpty(s.Title, season))).FontSize(17).FontWeight(700).TextColor(pal.strong).MaxLines(2)
+				ui.Row(c).Gap(8).Wrap().Children(func() {
+					if season != "" && season != s.Title {
+						ui.Text(c, tl(season)).FontSize(13).TextColor(pal.muted)
+					}
+					ui.Text(c, tl(s.DisplayStatus())).FontSize(13).TextColor(pal.accent)
+				})
+			})
+			if iconButton(c.Key("hg-reservation-close"), iconClose, 16, pal.muted, "关闭").Clicked() {
+				open = false
+			}
+		})
+		ui.Row(c).Justify(ui.End).Children(func() {
+			a.hgReservationButton(c, "hg-season-reserve", s, season)
+		})
+	})
+	if !open {
+		hp.reservation = nil
+	}
+}
+
 // hgSeasonLabel is a season's pill: its name and, for one to come, its
 // status, or that it is reserved.
 func (a *app) hgSeasonLabel(sn hg.Season, idx int) string {
@@ -389,7 +439,7 @@ func (a *app) hgOpenReleaseNotice(id string) bool {
 	if !ok || seriesID == "" {
 		return false
 	}
-	a.switchMode(modeHongguo)
+	a.switchMainMode(modeHongguo)
 	h := a.ensureHG()
 	seed := hg.Series{ID: seriesID}
 	if e, ok := h.res.Get(seriesID); ok {
@@ -453,7 +503,7 @@ func (a *app) hgReservationsView(c *ui.Context, h *hgApp, split [3][]hgReservati
 	}
 	ui.Row(c.Key("hg-res-head")).Padding(4, 24+barGutter, 4, 24).Gap(8).AlignItems(ui.Center).Children(func() {
 		if len(split[0]) > 0 {
-			if f := hgSplitPills(a, c, "hg-res-filter", hgResPills, split, h.resFilter); f != h.resFilter {
+			if f := hgSplitPills(a, c, "hg-res-filter", hgResPills, split[:], h.resFilter); f != h.resFilter {
 				h.resFilter = f
 				h.resList = ui.ListState{}
 				h.resWaterfallList = ui.ListState{}
@@ -563,7 +613,11 @@ func (a *app) hgReservationsView(c *ui.Context, h *hgApp, split [3][]hgReservati
 				}
 			}
 		}
-		a.hgListCard(c, h, "res", s, title, it.Playable, meta, time.Time{}, actions)
+		var open func()
+		if it.Playable {
+			open = func() { a.hgOpenDetail(s) }
+		}
+		a.hgListCard(c, h, "res", s, title, open, meta, time.Time{}, actions)
 	}).Grow(1).Padding(4, 0, 12, 0)
 }
 

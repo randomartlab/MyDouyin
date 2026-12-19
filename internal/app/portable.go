@@ -167,17 +167,33 @@ func initPortablePaths() portablePaths {
 	st.cacheRoot = filepath.Join(st.dataDir, "cache")
 	userData := filepath.Join(st.dataDir, "userdata")
 	logsDir := filepath.Join(st.dataDir, "logs")
-	st.webviewDir = filepath.Join(st.dataDir, "WebView2")
+	st.webviewDir = redirectedWebViewDir(st.cacheRoot)
 
+	copyPortableWebViewDir(filepath.Join(st.dataDir, "WebView2"), st.webviewDir)
 	runPendingPortableMigration(st, userData)
 
-	applyRedirectedPaths(st.configRoot, st.cacheRoot, userData, logsDir, st.webviewDir)
+	applyRedirectedPaths(st.configRoot, st.cacheRoot, userData, logsDir)
 
 	portableState.Store(&st)
 	return st
 }
 
-func applyRedirectedPaths(configRoot, cacheRoot, userData, logsDir, webviewDir string) {
+// Match mygo's default WebView2 folder under the redirected LOCALAPPDATA.
+func redirectedWebViewDir(cacheRoot string) string {
+	name := strings.TrimSpace(mygo.App.Name())
+	if name == "" {
+		name = "MyDouyin"
+	}
+	name = strings.Map(func(r rune) rune {
+		if r < ' ' || strings.ContainsRune(`<>:"/\|?*`, r) {
+			return '_'
+		}
+		return r
+	}, name)
+	return filepath.Join(cacheRoot, name, "WebView2")
+}
+
+func applyRedirectedPaths(configRoot, cacheRoot, userData, logsDir string) {
 	for _, d := range []string{
 		filepath.Join(configRoot, "Douyin"),
 		filepath.Join(cacheRoot, "Douyin"),
@@ -199,9 +215,8 @@ func applyRedirectedPaths(configRoot, cacheRoot, userData, logsDir, webviewDir s
 		_ = os.Setenv("XDG_CONFIG_HOME", configRoot)
 		_ = os.Setenv("XDG_CACHE_HOME", cacheRoot)
 	}
-	if webviewDir != "" && strings.TrimSpace(os.Getenv("WEBVIEW2_USER_DATA_FOLDER")) == "" {
-		_ = os.Setenv("WEBVIEW2_USER_DATA_FOLDER", webviewDir)
-	}
+	// A global folder overrides both the default and proxied WebView2 stores.
+	_ = os.Unsetenv("WEBVIEW2_USER_DATA_FOLDER")
 }
 
 // isDevBuild reports whether the current binary is a debug/development build
@@ -249,9 +264,10 @@ func initDevProfilePaths() devProfilePaths {
 		cacheRoot:  cacheRoot,
 		userData:   filepath.Join(configRoot, "userdata"),
 		logsDir:    filepath.Join(configRoot, "logs"),
-		webviewDir: filepath.Join(cacheRoot, "WebView2"),
+		webviewDir: redirectedWebViewDir(cacheRoot),
 	}
-	applyRedirectedPaths(st.configRoot, st.cacheRoot, st.userData, st.logsDir, st.webviewDir)
+	copyPortableWebViewDir(filepath.Join(cacheRoot, "WebView2"), st.webviewDir)
+	applyRedirectedPaths(st.configRoot, st.cacheRoot, st.userData, st.logsDir)
 	devProfileState.Store(&st)
 	return st
 }
@@ -315,6 +331,12 @@ func runtimeProfileMode() string {
 
 // initRuntimePaths resolves portable mode first and falls back to dev profile
 // isolation for debug/dev builds (#479, #504).
+// InitRuntimePaths picks the profile (portable, Douyin-dev or the release
+// one) and points the process at it. main runs it before the CLI, so a dev
+// build's plugin install lands where its window reads plugins (#504); Run
+// runs it again, which keeps what is set.
+func InitRuntimePaths() { initRuntimePaths() }
+
 func initRuntimePaths() {
 	if st := initPortablePaths(); st.active {
 		devProfileState.Store(nil)
@@ -694,7 +716,7 @@ func copyDirNonDestructive(src, dst string, skip func(rel, fullSrc string, isDir
 }
 
 func detectSourceWebViewDir(st portablePaths, userDataDir string) string {
-	targetWV := filepath.Join(st.dataDir, "WebView2")
+	targetWV := redirectedWebViewDir(filepath.Join(st.dataDir, "cache"))
 	var candidates []string
 	add := func(dir string) {
 		dir = strings.TrimSpace(dir)
@@ -884,6 +906,15 @@ func activePortableDisplayDir(st portablePaths, enabled bool) (displayDir, openD
 	return "", ""
 }
 
+// portableSetFlag writes the 便携数据模式 switch's change; a test's may wait.
+var portableSetFlag = setPortableModeFlag
+
+// portableSwitch is the 便携数据模式 switch while its change, and the
+// copy of the data it brings, runs off the UI thread (#995).
+type portableSwitch struct {
+	busy, on bool
+}
+
 // portableModeRow renders the 便携数据模式 row in 设置 (#479, #520).
 func (a *app) portableModeRow(c *ui.Context, row func(string, string, func())) {
 	st := currentPortablePaths()
@@ -891,6 +922,8 @@ func (a *app) portableModeRow(c *ui.Context, row func(string, string, func())) {
 	curDir, openDir := activePortableDisplayDir(st, enabled)
 	sub := "开启后在程序目录创建 data 文件夹存放配置与缓存，重启生效"
 	switch {
+	case a.portableSwitch.busy:
+		sub = "正在迁移数据…"
 	case st.active && enabled:
 		sub = "当前便携数据目录：" + st.dataDir
 	case st.active && !enabled:
@@ -909,14 +942,23 @@ func (a *app) portableModeRow(c *ui.Context, row func(string, string, func())) {
 				}
 			}
 			on := enabled
-			if ui.Switch(c.Key("portableMode"), &on).Label(tl("便携数据模式开关")).Changed() {
+			if a.portableSwitch.busy {
+				on = a.portableSwitch.on
+			}
+			if ui.Switch(c.Key("portableMode"), &on).Label(tl("便携数据模式开关")).Disabled(a.portableSwitch.busy).Changed() {
 				if on {
 					_ = a.flushSettings()
 				}
-				msg, _ := setPortableModeFlag(on)
-				if msg != "" {
-					a.toast = msg
-				}
+				a.portableSwitch = portableSwitch{busy: true, on: on}
+				go func() {
+					msg, _ := portableSetFlag(on)
+					a.post(func() {
+						a.portableSwitch = portableSwitch{}
+						if msg != "" {
+							a.toast = msg
+						}
+					})
+				}()
 			}
 		})
 	})

@@ -917,6 +917,7 @@ dialog[open] {
       </div>
     </div>
     <div class="topbar-actions" id="hdrActions" hidden>
+      <button type="button" class="btn alt sm" id="btnUpdate">检查更新</button>
       <button type="button" class="btn alt sm" id="btnRefreshTab">刷新</button>
       <button type="button" class="btn danger sm" id="btnLogout">退出管理</button>
     </div>
@@ -949,6 +950,7 @@ dialog[open] {
   </div>
 
   <main class="shell">
+    <div id="updateNotice" class="alert tip" role="status" hidden></div>
     <!-- Tab 1: 伴侣配对 -->
     <section id="tab-status" class="tab-panel on">
       <div class="grid-2 status-hero">
@@ -1067,6 +1069,27 @@ dialog[open] {
       </div>
 
       <div class="card">
+        <div class="card-head"><h2 class="card-title">Xtream Server</h2><span id="xtStatus" class="badge">读取中</span></div>
+        <p class="card-desc">在播放器选择 Xtream Codes，输出格式选 MPEG-TS。仅限可信网络，播放链接含密码，请勿公开。</p>
+        <div id="xtInfo" hidden>
+          <label>服务器地址<input style="width:100%" type="text" readonly id="xtServer" onclick="this.select()"></label>
+          <label>用户名<input style="width:100%" type="text" readonly id="xtUsername" onclick="this.select()"></label>
+          <label>播放密码<input style="width:100%" type="password" autocomplete="off" readonly id="xtPassword" onclick="this.select()"></label>
+          <button class="btn" id="xtShow" type="button">显示密码</button>
+          <button class="btn" id="xtReset" type="button">重置密码</button>
+        </div>
+        <button class="btn" id="xtToggle" type="button" disabled>启用 Xtream</button>
+      </div>
+      <div class="card">
+        <h2 class="card-title">IPTV 直播订阅</h2>
+        <p class="card-desc">将链接添加到支持 M3U 的播放器，刷新订阅即可更新频道。链接含播放权限，请勿公开。</p>
+        <select id="iptvList"><option value="all.m3u">全部直播</option><option value="follow.m3u">自选与关注</option><option value="douyin.m3u">抖音直播</option><option value="bilibili.m3u">哔哩哔哩直播</option><option value="huya.m3u">虎牙直播</option><option value="douyu.m3u">斗鱼直播</option></select>
+        <input id="iptvURL" type="text" readonly style="width:100%" onclick="this.select()">
+        <p class="card-desc">自选频道每行填写平台、房间号、名称。支持 douyin、bilibili、huya、douyu。全部直播包含四个平台的推荐，以及已登录的抖音和哔哩哔哩账号的在播关注。</p>
+        <textarea id="iptvRooms" rows="4" style="width:100%" placeholder="douyin 123456 主播名称"></textarea>
+        <button class="btn" id="iptvSave" type="button">保存自选频道</button>
+      </div>
+      <div class="card">
         <div class="card-head">
           <div>
             <h2 class="card-title">添加 TVBox 订阅源</h2>
@@ -1102,6 +1125,57 @@ dialog[open] {
           </div>
         </div>
         <div id="sourceList" class="list-rows"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">网盘影库（OpenList / WebDAV）</h2>
+            <p class="card-desc">在此添加的网盘随下次伴侣同步下发到电视与电脑；各端自行添加的网盘同步后仍会保留</p>
+          </div>
+        </div>
+        <form id="libraryForm">
+          <input id="libId" type="hidden">
+          <div class="grid-2">
+            <div>
+              <label for="libKind">网盘类型</label>
+              <select id="libKind">
+                <option value="openlist">OpenList / AList</option>
+                <option value="webdav">WebDAV（如 PikPak）</option>
+              </select>
+            </div>
+            <div>
+              <label for="libName">备注名称（可选）</label>
+              <input id="libName" type="text" placeholder="例如：家里的 OpenList">
+            </div>
+            <div>
+              <label for="libUrl">服务器地址</label>
+              <input id="libUrl" type="text" inputmode="url" autocapitalize="off" class="mono" placeholder="http://192.168.1.10:5244" required>
+            </div>
+            <div>
+              <label for="libRoot">起始目录（可选）</label>
+              <input id="libRoot" type="text" autocapitalize="off" class="mono" placeholder="/">
+            </div>
+            <div>
+              <label for="libUser">用户名（可选）</label>
+              <input id="libUser" type="text" autocapitalize="off" autocomplete="off">
+            </div>
+            <div>
+              <label for="libPassword">密码（可选）</label>
+              <input id="libPassword" type="password" autocomplete="new-password">
+            </div>
+            <div id="libTokenBox">
+              <label for="libToken">OpenList 令牌（可选）</label>
+              <input id="libToken" type="password" class="mono" autocomplete="off">
+            </div>
+          </div>
+          <p class="card-desc" id="libEditHint" hidden>正在编辑：密码与令牌留空则保留原值</p>
+          <div class="btn-row">
+            <button type="submit" class="btn grow" id="btnSaveLibrary">添加网盘影库</button>
+            <button type="button" class="btn alt" id="btnCancelLibrary" hidden>取消编辑</button>
+          </div>
+        </form>
+        <div id="libraryList" class="list-rows"></div>
       </div>
 
       <div class="card" id="probeCard">
@@ -1517,6 +1591,7 @@ dialog[open] {
     stopQrPoll();
     closeOpenDialogs();
     $('appView').hidden = true;
+    $('xtPassword').value='';
     $('hdrActions').hidden = true;
     $('loginView').hidden = false;
     $('loginError').hidden = true;
@@ -1530,6 +1605,28 @@ dialog[open] {
     $('hdrActions').hidden = false;
     $('appView').hidden = false;
     loadActiveTab();
+    checkUpdate(false);
+  }
+
+  $('btnUpdate').addEventListener('click', function() { checkUpdate(true); });
+
+  function checkUpdate(force) {
+    var button = $('btnUpdate');
+    var notice = $('updateNotice');
+    button.disabled = true;
+    api('GET', '/admin/api/update' + (force ? '?force=1' : '')).then(function(data) {
+      notice.hidden = !data.newer;
+      if (data.newer) {
+        notice.textContent = '伴侣可更新：' + data.current + ' → ' + data.latest + '。' + (data.notes || '') + ' 在 Compose 目录运行 ';
+        var command = document.createElement('code');
+        command.textContent = 'docker compose pull && docker compose up -d';
+        notice.appendChild(command);
+      } else if (force) {
+        toast(data.latest ? '未发现新版本' : '暂时无法检查更新，请稍后重试');
+      }
+    }).catch(function() {
+      if (force) toast('暂时无法检查更新，请稍后重试');
+    }).finally(function() { button.disabled = false; });
   }
 
   function closeOpenDialogs() {
@@ -1944,6 +2041,7 @@ dialog[open] {
 
   function renderTvbox(data) {
     data = data || {};
+    renderLibraries(Array.isArray(data.libraries) ? data.libraries : []);
     renderEngine(data.engine);
 
     var tmdbSet = Boolean(data.tmdbApiKeySet);
@@ -2083,7 +2181,164 @@ dialog[open] {
     }
   }
 
+  function resetLibraryForm() {
+    $('libraryForm').reset();
+    $('libId').value = '';
+    $('libPassword').placeholder = '';
+    $('libToken').placeholder = '';
+    $('libKind').onchange();
+    $('libEditHint').hidden = true;
+    $('btnCancelLibrary').hidden = true;
+    $('btnSaveLibrary').textContent = '添加网盘影库';
+  }
+
+  function editLibrary(lib) {
+    $('libId').value = lib.id;
+    $('libKind').value = lib.kind === 'webdav' ? 'webdav' : 'openlist';
+    $('libKind').onchange();
+    $('libName').value = lib.name || '';
+    $('libUrl').value = lib.baseUrl || '';
+    $('libRoot').value = lib.rootPath || '';
+    $('libUser').value = lib.username || '';
+    $('libPassword').value = '';
+    $('libToken').value = '';
+    $('libPassword').placeholder = lib.passwordSet ? '已保存，留空保留' : '';
+    $('libToken').placeholder = lib.tokenSet ? '已保存，留空保留' : '';
+    $('libEditHint').hidden = false;
+    $('btnCancelLibrary').hidden = false;
+    $('btnSaveLibrary').textContent = '保存修改';
+    $('libraryForm').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }
+
+  function renderLibraries(libs) {
+    var box = $('libraryList');
+    box.textContent = '';
+    if (!libs.length) {
+      var empty = document.createElement('div');
+      empty.className = 'list-sub';
+      empty.textContent = '暂无网盘影库';
+      box.appendChild(empty);
+      return;
+    }
+    libs.forEach(function(lib) {
+      var row = document.createElement('div');
+      row.className = 'list-item';
+      var main = document.createElement('div');
+      main.className = 'list-main';
+      var title = document.createElement('div');
+      title.className = 'list-title';
+      title.appendChild(document.createTextNode(lib.name || lib.baseUrl));
+      var kind = document.createElement('span');
+      kind.className = 'pill accent';
+      kind.textContent = lib.kind === 'webdav' ? 'WebDAV' : 'OpenList';
+      title.appendChild(kind);
+      var sub = document.createElement('div');
+      sub.className = 'list-sub';
+      sub.textContent = lib.baseUrl + (lib.rootPath && lib.rootPath !== '/' ? ' · ' + lib.rootPath : '') + (lib.username ? ' · ' + lib.username : '');
+      main.appendChild(title);
+      main.appendChild(sub);
+
+      var actions = document.createElement('div');
+      actions.className = 'list-actions';
+      var editBtn = document.createElement('button');
+      editBtn.type = 'button';
+      editBtn.className = 'btn alt sm';
+      editBtn.textContent = '编辑';
+      editBtn.addEventListener('click', function() { editLibrary(lib); });
+      actions.appendChild(editBtn);
+      var delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'btn danger sm';
+      delBtn.textContent = '删除';
+      delBtn.addEventListener('click', function() {
+        openConfirm('删除网盘影库', '确定要删除网盘影库「' + (lib.name || lib.baseUrl) + '」吗？已同步到电视或电脑的副本需在各端单独删除。', '删除', function() {
+          delBtn.disabled = true;
+          api('DELETE', '/admin/api/tvbox/libraries?id=' + encodeURIComponent(lib.id)).then(function(res) {
+            toast('已删除网盘影库');
+            if ($('libId').value === lib.id) resetLibraryForm();
+            renderTvbox(res);
+          }).catch(function(err) {
+            toast(err.message || '删除网盘影库失败', true);
+            delBtn.disabled = false;
+          });
+        });
+      });
+      actions.appendChild(delBtn);
+      row.appendChild(main);
+      row.appendChild(actions);
+      box.appendChild(row);
+    });
+  }
+
+  $('libKind').onchange = function() {
+    $('libTokenBox').hidden = $('libKind').value === 'webdav';
+  };
+
+  $('btnCancelLibrary').addEventListener('click', resetLibraryForm);
+
+  $('libraryForm').addEventListener('submit', function(e) {
+    e.preventDefault();
+    var btn = $('btnSaveLibrary');
+    var editing = Boolean($('libId').value);
+    btn.disabled = true;
+    api('POST', '/admin/api/tvbox/libraries', {
+      id: $('libId').value,
+      kind: $('libKind').value,
+      name: $('libName').value.trim(),
+      baseUrl: $('libUrl').value.trim(),
+      rootPath: $('libRoot').value.trim(),
+      username: $('libUser').value.trim(),
+      password: $('libPassword').value,
+      token: $('libKind').value === 'webdav' ? '' : $('libToken').value.trim()
+    }).then(function(res) {
+      toast(editing ? '网盘影库已更新，电视与电脑下次同步时生效' : '网盘影库已添加，电视与电脑下次同步时生效');
+      resetLibraryForm();
+      renderTvbox(res);
+    }).catch(function(err) {
+      toast(err.message || '保存网盘影库失败', true);
+    }).finally(function() {
+      btn.disabled = false;
+    });
+  });
+
+  function renderIPTV(data) {
+    $('iptvRooms').value = data.rooms;
+    $('iptvList').onchange = function() {
+      $('iptvURL').value = new URL(data.paths[$('iptvList').value], location.origin).href;
+    };
+    $('iptvList').onchange();
+  }
+  $('iptvSave').onclick = function() {
+    api('PUT', '/admin/api/iptv', {rooms:$('iptvRooms').value}).then(function(data){
+      renderIPTV(data);
+      toast('已保存，请在播放器刷新订阅');
+    }).catch(function(e){toast(e.message,true);});
+  };
+  function renderXtream(a) {
+    $('xtStatus').textContent=a.enabled?'已启用':'已关闭';
+    $('xtInfo').hidden=!a.enabled;
+    $('xtServer').value=location.origin;
+    $('xtUsername').value=a.username;
+    $('xtPassword').type='password';
+    $('xtPassword').value=a.password;
+    $('xtShow').textContent='显示密码';
+    $('xtToggle').disabled=false;
+    $('xtToggle').textContent=a.enabled?'关闭 Xtream':'启用 Xtream';
+    function update(enabled,reset){
+      if (a.enabled && !confirm('旧的播放密码将失效，确定继续？')) return;
+      api('PUT','/admin/api/xtream',{enabled:enabled,reset:reset}).then(renderXtream).catch(function(e){toast(e.message,true);});
+    }
+    $('xtToggle').onclick=function(){update(!a.enabled,false);};
+    $('xtReset').onclick=function(){update(true,true);};
+  }
+  $('xtShow').onclick=function(){
+    var hidden=$('xtPassword').type==='password';
+    $('xtPassword').type=hidden?'text':'password';
+    this.textContent=hidden?'隐藏密码':'显示密码';
+  };
   function loadTvbox() {
+    api('GET','/admin/api/xtream').then(renderXtream).catch(function(e){toast(e.message,true);});
+    api('GET', '/admin/api/iptv').then(renderIPTV).catch(function(e){toast(e.message,true);});
     return api('GET', '/admin/api/tvbox').then(renderTvbox).catch(function(err) {
       toast(err.message || '读取订阅源状态失败', true);
     });

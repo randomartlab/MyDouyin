@@ -153,6 +153,10 @@ func (a *app) loadHGDiscoverCache(h *hgApp, channel string) {
 }
 
 func (a *app) saveHGDiscoverCache(channel string, items []hg.Series) {
+	// These files are shared across logins. Only cache guest results.
+	if api := a.hg.auth.api; api != nil && api.LoggedIn() {
+		return
+	}
 	path := a.hgDiscoverCachePath(channel)
 	if path == "" || len(items) == 0 {
 		return

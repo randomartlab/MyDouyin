@@ -1,7 +1,7 @@
 // Copyright 2026 MyDouyin Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//go:build !darwin && !windows && !linux
+//go:build ios || (!darwin && !windows && !linux)
 
 package tts
 

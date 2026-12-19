@@ -5,7 +5,7 @@ package media
 // On Android no system player lives in this package: the TV app's ExoPlayer
 // plays what the loopback proxy serves. Desktop Linux has its own, through
 // GStreamer (gst_linux.go, #70); GOOS=android counts as linux too, so those
-// files leave Android out.
+// files leave Android out. iOS has its own AVPlayer constants in platform_ios.go.
 
 // A live FLV's first playlist (flv_fmp4.go) starts at the newest keyframe of
 // the CDN's GOP cache with 2.5 s after it: ExoPlayer buffers 2.5 s before it
@@ -15,8 +15,8 @@ const (
 	fragStartHold = 0    // ms
 )
 
-// SupportsHEVCHardware reports true: every Android TV SoC since 2015 decodes
-// HEVC in hardware.
+// SupportsHEVCHardware reports true: every Android TV SoC since 2015 and every
+// iOS 17+ device/simulator decodes hvc1 HEVC natively in AVFoundation/ExoPlayer.
 func SupportsHEVCHardware() bool { return true }
 
 // SupportsAV1Hardware reports false: few TV boxes decode AV1 in hardware,

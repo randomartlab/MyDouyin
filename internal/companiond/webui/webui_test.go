@@ -396,3 +396,14 @@ func assertBalancedJS(t *testing.T, src string) {
 		t.Fatalf("unclosed %q opened at byte %d", last.ch, last.pos)
 	}
 }
+
+// The TVBox tab manages OpenList / WebDAV libraries through their API (#872).
+func TestTVBoxLibrariesWired(t *testing.T) {
+	doc := string(webui.HTML())
+	for _, tok := range []string{"网盘影库（OpenList / WebDAV）", "/admin/api/tvbox/libraries", "'/admin/api/tvbox/libraries?id=' + encodeURIComponent(lib.id)",
+		`<option value="webdav">`, "renderLibraries(", "留空则保留原值"} {
+		if !strings.Contains(doc, tok) {
+			t.Errorf("index.html missing %q", tok)
+		}
+	}
+}

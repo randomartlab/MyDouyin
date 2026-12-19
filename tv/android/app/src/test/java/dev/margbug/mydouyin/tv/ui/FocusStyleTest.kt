@@ -86,31 +86,6 @@ class FocusStyleTest {
         }
     }
 
-    /** Android 5.1 (API 22) AOSP boxes often claim UI_MODE_TYPE_NORMAL + FEATURE_TOUCHSCREEN (#489). */
-    @Test
-    fun detectIsTvDeviceCatchesApi22LegacyBoxes() {
-        assertTrue(
-            detectIsTvDevice(
-                uiModeType = Configuration.UI_MODE_TYPE_NORMAL,
-                hasTouchscreen = true,
-                hasLeanback = false,
-                hasTelevisionFeature = false,
-                packageName = "dev.margbug.mydouyin.tv.legacy",
-                versionName = "0.3.3-tv",
-            ),
-        )
-        assertTrue(
-            detectIsTvDevice(
-                uiModeType = Configuration.UI_MODE_TYPE_NORMAL,
-                hasTouchscreen = true,
-                hasLeanback = false,
-                hasTelevisionFeature = false,
-                packageName = "dev.margbug.mydouyin.tv",
-                versionName = "0.3.3-tv-api22",
-            ),
-        )
-    }
-
     @Test
     fun detectIsTvDeviceRecognizesTvFeaturesAndDistinguishesPhones() {
         assertTrue(
@@ -119,8 +94,6 @@ class FocusStyleTest {
                 hasTouchscreen = true,
                 hasLeanback = false,
                 hasTelevisionFeature = false,
-                packageName = "dev.margbug.mydouyin.tv",
-                versionName = "0.3.3-tv",
             ),
         )
         assertTrue(
@@ -129,8 +102,6 @@ class FocusStyleTest {
                 hasTouchscreen = true,
                 hasLeanback = true,
                 hasTelevisionFeature = false,
-                packageName = "dev.margbug.mydouyin.tv",
-                versionName = "0.3.3-tv",
             ),
         )
         assertTrue(
@@ -139,8 +110,6 @@ class FocusStyleTest {
                 hasTouchscreen = true,
                 hasLeanback = false,
                 hasTelevisionFeature = true,
-                packageName = "dev.margbug.mydouyin.tv",
-                versionName = "0.3.3-tv",
             ),
         )
         assertTrue(
@@ -149,8 +118,6 @@ class FocusStyleTest {
                 hasTouchscreen = false,
                 hasLeanback = false,
                 hasTelevisionFeature = false,
-                packageName = "dev.margbug.mydouyin.tv",
-                versionName = "0.3.3-tv",
             ),
         )
         assertFalse(
@@ -159,8 +126,6 @@ class FocusStyleTest {
                 hasTouchscreen = true,
                 hasLeanback = false,
                 hasTelevisionFeature = false,
-                packageName = "dev.margbug.mydouyin.tv",
-                versionName = "0.3.3-tv",
             ),
         )
     }
@@ -168,10 +133,10 @@ class FocusStyleTest {
     @Test
     fun onlyDirectTouchCanUndoRemoteNavigationOnTouchDevices() {
         val down = MotionEvent.ACTION_DOWN
-        assertTrue(shouldRestoreTouchMode(false, down, InputDevice.SOURCE_TOUCHSCREEN, MotionEvent.TOOL_TYPE_FINGER))
-        assertTrue(shouldRestoreTouchMode(false, down, InputDevice.SOURCE_STYLUS, MotionEvent.TOOL_TYPE_STYLUS))
-        assertFalse(shouldRestoreTouchMode(false, down, InputDevice.SOURCE_MOUSE, MotionEvent.TOOL_TYPE_MOUSE))
-        assertFalse(shouldRestoreTouchMode(true, down, InputDevice.SOURCE_TOUCHSCREEN, MotionEvent.TOOL_TYPE_FINGER))
+        assertTrue(shouldRestoreTouchMode(true, down, InputDevice.SOURCE_TOUCHSCREEN, MotionEvent.TOOL_TYPE_FINGER))
+        assertTrue(shouldRestoreTouchMode(true, down, InputDevice.SOURCE_STYLUS, MotionEvent.TOOL_TYPE_STYLUS))
+        assertFalse(shouldRestoreTouchMode(true, down, InputDevice.SOURCE_MOUSE, MotionEvent.TOOL_TYPE_MOUSE))
+        assertFalse(shouldRestoreTouchMode(false, down, InputDevice.SOURCE_TOUCHSCREEN, MotionEvent.TOOL_TYPE_FINGER))
     }
 
     @Test

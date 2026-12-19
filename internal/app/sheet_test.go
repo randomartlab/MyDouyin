@@ -80,6 +80,7 @@ func drain(t *testing.T, a *app, want func() bool) {
 // Stepping with the panel open keeps its tab where the next video has it,
 // and the series' or the author's list loaded once for all their videos; a
 // video without a series falls back to the comments, a live room closes it.
+// TA的作品 steps the feed here as with 打开「TA的作品」时优先切换作者作品 off.
 func TestStepKeepsSheetTabAndFeeds(t *testing.T) {
 	t.Parallel()
 	mix := dy.Mix{ID: "m", Name: "某剧", Episode: 1}
@@ -90,7 +91,7 @@ func TestStepKeepsSheetTabAndFeeds(t *testing.T) {
 		{v: dy.Video{ID: "y", AuthorID: "other"}, loading: true},
 		{v: dy.Video{ID: "live", Live: &dy.Live{RoomID: "r"}}, loading: true},
 	}}
-	a := withRoots(&app{pages: []*page{p}})
+	a := withRoots(&app{pages: []*page{p}, worksStepOff: true})
 	a.comments(p.list[0])
 	episodes := &sheetFeed{done: true, items: []dy.Video{p.list[0].v, p.list[1].v}}
 	works := &sheetFeed{done: true, items: []dy.Video{{ID: "w"}}}
@@ -499,6 +500,11 @@ func TestWorksTab(t *testing.T) {
 	if a.sheet == nil || a.sheet.v.ID != "w3" || a.sheet.tab != sheetTabAuthor || a.sheet.author != f {
 		t.Fatalf("after a step: %+v", a.sheet)
 	}
+	a.lastNav = time.Time{}
+	a.step(-1)
+	if a.cur().idx != 1 || a.sheet == nil || a.sheet.v.ID != "w2" {
+		t.Fatalf("stepping back after a cover click: %+v", a.sheet)
+	}
 	n := 0
 	for _, u := range asked() {
 		if u.Path == profilePath {
@@ -573,6 +579,51 @@ func TestSubLineKeepsLikes(t *testing.T) {
 	likes, ok2 := tt.Find("♥ " + count(123456))
 	if !ok1 || !ok2 || likes.X+likes.W > 340 || likes.X < name.X+name.W || likes.Y > name.Y+name.H/2 || name.H > likes.H*1.5 {
 		t.Fatalf("name %+v, likes %+v; texts %q", name, likes, tt.Texts())
+	}
+}
+
+func TestCommentPagesKeepFirstOccurrence(t *testing.T) {
+	c, asked := fakeDouyin(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("cursor") {
+		case "0":
+			fmt.Fprint(w, `{"comments":[{"cid":"a"},{"cid":"a"}],"cursor":2,"has_more":1}`)
+		case "2":
+			fmt.Fprint(w, `{"comments":[{"cid":"a"}],"cursor":3,"has_more":1}`)
+		case "3":
+			fmt.Fprint(w, `{"comments":[{"cid":"a"},{"cid":"b"}],"cursor":3,"has_more":1}`)
+		default:
+			t.Errorf("unexpected cursor %q", r.URL.Query().Get("cursor"))
+		}
+	})
+	a := &app{c: c, posted: make(chan func(), 8)}
+	s := &slot{v: dy.Video{ID: "123"}}
+	a.prefetchComments(s)
+	sh := a.videoSheet(s)
+	a.moreComments(sh) // Opening during prefetch must not ask twice.
+	drain(t, a, func() bool { return !sh.fetching })
+	if len(sh.items) != 1 {
+		t.Fatalf("first page: %d rows, want one", len(sh.items))
+	}
+	sh.items[0].Liked = true
+	a.moreComments(sh)
+	drain(t, a, func() bool { return !sh.fetching })
+	a.moreComments(sh)
+	drain(t, a, func() bool { return !sh.fetching })
+	if !sh.done || len(asked()) != 3 || len(sh.items) != 2 || !sh.items[0].Liked || sh.items[1].ID != "b" {
+		t.Fatalf("after overlap and stalled cursor: done=%v requests=%d rows=%+v", sh.done, len(asked()), sh.items)
+	}
+}
+
+func TestReplyPageOverlapsPublishedReply(t *testing.T) {
+	a := &app{sheet: &sheet{}, posted: make(chan func(), 8)}
+	th := &thread{open: true, items: []dy.Comment{{ID: "mine", Text: "local"}}, next: func() ([]dy.Comment, error) {
+		return []dy.Comment{{ID: "mine"}, {ID: "b"}, {ID: "b"}, {Text: "one"}, {Text: "two"}}, nil
+	}}
+	a.moreReplies(th)
+	a.moreReplies(th)
+	drain(t, a, func() bool { return !th.fetching })
+	if len(th.items) != 4 || th.items[0].Text != "local" || th.items[1].ID != "b" || th.items[3].Text != "two" {
+		t.Fatalf("replies after publishing: %+v", th.items)
 	}
 }
 

@@ -31,20 +31,70 @@ type picViewer struct {
 	zoom       float32
 	panX, panY float32
 	saving     bool
+	collecting bool
 	label      string // dialog label; defaults to "查看评论图片"
 	saveTitle  string // OS save dialog title; defaults to "保存评论图片"
 	saveBase   string // default save filename stem; defaults to "comment"
 	fullEdge   int    // decode edge for full image; defaults to commentFullEdge
+	readable   bool   // the full image as getReadable decodes it, for posts read at full width
+	// topped: a long picture (picLong) was put with its top showing, as it
+	// opens; the wheel scrolls it from there.
+	topped bool
+}
+
+// picReadWidth is the widest a long picture opens, in points: a column
+// read down, as a long post's on Bilibili's own viewer.
+const picReadWidth = 900
+
+// picLong reports whether a bw×bh picture is long for a stageW×stageH
+// stage: fitted whole, it would be under 40% of the width it reads at.
+func picLong(bw, bh, stageW, stageH float32) bool {
+	return bw > 0 && bh > 0 && bw*stageH/bh < 0.4*min(stageW, picReadWidth)
 }
 
 func (a *app) openPicViewer(img *images, pics []dy.CommentPic, idx int) {
+	a.picViewer.show(img, pics, idx)
+}
+
+func (v *picViewer) show(img *images, pics []dy.CommentPic, idx int) {
 	if len(pics) == 0 || img == nil {
 		return
 	}
 	if idx < 0 || idx >= len(pics) {
 		idx = 0
 	}
-	a.picViewer = picViewer{open: true, img: img, pics: pics, idx: idx, zoom: 1}
+	*v = picViewer{open: true, img: img, pics: pics, idx: idx, zoom: 1, saving: v.saving}
+}
+
+func (a *app) collectCommentSticker(v *picViewer, pic dy.CommentPic) {
+	if !a.signedIn {
+		a.openActiveLogin()
+		return
+	}
+	client, gen := a.c, a.acctGen
+	if client == nil {
+		a.toast = "无法添加此表情"
+		return
+	}
+	v.collecting = true
+	go func() {
+		err := client.CollectCommentSticker(pic)
+		a.post(func() {
+			v.collecting = false
+			if gen != a.acctGen {
+				return
+			}
+			if err != nil {
+				a.toast = err.Error()
+				if errors.Is(err, dy.ErrNeedLogin) && a.mode == modeDouyin {
+					a.openLogin()
+				}
+				return
+			}
+			a.favoriteStickers = nil
+			a.toast = "已添加到表情"
+		})
+	}()
 }
 
 func (v *picViewer) step(delta int) {
@@ -56,7 +106,7 @@ func (v *picViewer) step(delta int) {
 		next += len(v.pics)
 	}
 	v.idx = next
-	v.zoom, v.panX, v.panY = 1, 0, 0
+	v.zoom, v.panX, v.panY, v.topped = 1, 0, 0, false
 }
 
 func (v *picViewer) setZoom(z float32) {
@@ -70,7 +120,10 @@ func (v *picViewer) setZoom(z float32) {
 }
 
 func (a *app) picViewerDialog(c *ui.Context) {
-	v := &a.picViewer
+	a.picViewerDialogFor(c, &a.picViewer, a.win, func(msg string) { a.toast = msg })
+}
+
+func (a *app) picViewerDialogFor(c *ui.Context, v *picViewer, parent *mygo.Window, setToast func(string)) {
 	if !v.open || len(v.pics) == 0 || v.img == nil {
 		v.open = false
 		return
@@ -85,9 +138,12 @@ func (a *app) picViewerDialog(c *ui.Context) {
 	fullURL := pic.Full()
 	var bmp *ui.Bitmap
 	var player *ui.VideoPlayer // a GIF's or an animated WebP's frames, playing (#230)
-	if v.fullEdge > 0 && fullURL != "" {
+	switch {
+	case v.readable && fullURL != "":
+		bmp = v.img.getReadable(fullURL)
+	case v.fullEdge > 0 && fullURL != "":
 		bmp = v.img.getKeyed("@full:"+fullURL, fullURL, v.fullEdge)
-	} else {
+	default:
 		bmp, player = v.img.getFull(fullURL)
 	}
 	if bmp == nil && pic.Thumb != "" {
@@ -160,11 +216,14 @@ func (a *app) picViewerDialog(c *ui.Context) {
 			if toolBtn("zoom-in", iconZoomIn, "放大") {
 				v.setZoom(v.zoom + 0.25)
 			}
+			if a.mode == modeDouyin && v == &a.picViewer && v.img == a.img && pic.CanCollectSticker() && toolBtn("collect-sticker", iconStar, "添加到表情") && !v.collecting {
+				a.collectCommentSticker(v, pic)
+			}
 			if toolBtn("copy-pic", iconCopy, "复制图片") {
-				a.copyCommentPic(fullURL)
+				a.copyCommentPic(v.img, fullURL, setToast)
 			}
 			if toolBtn("save-pic", iconDownload, "保存图片") {
-				a.saveCommentPic(fullURL)
+				a.saveCommentPic(v, fullURL, parent, setToast)
 			}
 			if toolBtn("close-pic", iconClose, "关闭图片预览") {
 				v.open = false
@@ -182,12 +241,18 @@ func (a *app) picViewerDialog(c *ui.Context) {
 			}
 
 			drawW, drawH := float32(320), float32(320)
+			long := false
 			if bmp != nil {
 				bw, bh := float32(0), float32(0)
 				iw, ih := bmp.Size()
 				bw, bh = float32(iw), float32(ih)
 				if bw > 0 && bh > 0 {
 					fit := min(stageW/bw, stageH/bh)
+					// A long picture opens at a width to read it by, its top
+					// first, rather than squeezed to the stage's height (#740).
+					if long = picLong(bw, bh, stageW, stageH); long {
+						fit = min(stageW, picReadWidth) / bw
+					}
 					if fit > 1 && !pic.Sticker {
 						fit = min(fit, 2)
 					}
@@ -202,6 +267,13 @@ func (a *app) picViewerDialog(c *ui.Context) {
 				oldZoom := v.zoom
 				switch ev.Kind {
 				case ui.InputScroll:
+					// The wheel scrolls a long picture; with Cmd held, or a
+					// pinch, it zooms, as it zooms any other.
+					if long && ev.Mods&ui.Cmd == 0 {
+						v.panX -= ev.DX
+						v.panY -= ev.DY
+						return true
+					}
 					if ev.DY == 0 || ev.Momentum {
 						return true
 					}
@@ -225,6 +297,9 @@ func (a *app) picViewerDialog(c *ui.Context) {
 				v.panY += dy
 			}
 			limitX, limitY := max(0, (drawW-boxW)/2), max(0, (drawH-boxH)/2)
+			if long && !v.topped {
+				v.panY, v.topped = limitY, true
+			}
 			v.panX = max(-limitX, min(v.panX, limitX))
 			v.panY = max(-limitY, min(v.panY, limitY))
 			canvas.Children(func() {
@@ -258,8 +333,7 @@ func (a *app) picViewerDialog(c *ui.Context) {
 // copyCommentPic puts the picture on the clipboard as its own file and as a
 // PNG of its picture: the file keeps an animated GIF or WebP whole, where
 // the PNG, the only form the clipboard took before, showed one frame.
-func (a *app) copyCommentPic(rawURL string) {
-	im := a.picViewer.img
+func (a *app) copyCommentPic(im *images, rawURL string, setToast func(string)) {
 	if im == nil || rawURL == "" {
 		return
 	}
@@ -275,9 +349,9 @@ func (a *app) copyCommentPic(rawURL string) {
 		}
 		a.post(func() {
 			if err != nil {
-				a.toast = "复制图片失败：" + err.Error()
+				setToast("复制图片失败：" + err.Error())
 			} else {
-				a.toast = "图片已复制"
+				setToast("图片已复制")
 			}
 		})
 	}()
@@ -362,31 +436,33 @@ func picturePNG(data []byte) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-func (a *app) saveCommentPic(rawURL string) {
-	im := a.picViewer.img
-	if im == nil || rawURL == "" || a.picViewer.saving {
+func (a *app) saveCommentPic(v *picViewer, rawURL string, parent *mygo.Window, setToast func(string)) {
+	im := v.img
+	if im == nil || rawURL == "" || v.saving {
 		return
 	}
-	a.picViewer.saving = true
-	win := a.win
-	saveTitle := a.picViewer.saveTitle
+	v.saving = true
+	if parent == nil {
+		parent = a.win
+	}
+	saveTitle := v.saveTitle
 	if saveTitle == "" {
 		saveTitle = "保存评论图片"
 	}
-	saveBase := a.picViewer.saveBase
+	saveBase := v.saveBase
 	if saveBase == "" {
 		saveBase = "comment"
 	}
 	go func() {
-		defer a.post(func() { a.picViewer.saving = false })
+		defer a.post(func() { v.saving = false })
 		data, err := im.fetch(rawURL)
 		if err != nil {
-			a.post(func() { a.toast = "下载图片失败：" + err.Error() })
+			a.post(func() { setToast("下载图片失败：" + err.Error()) })
 			return
 		}
 		ext := guessImageExt(rawURL, data)
 		dest, err := mygo.Dialog.Save(mygo.SaveDialogOptions{
-			Parent:      win,
+			Parent:      parent,
 			Title:       tl(saveTitle),
 			DefaultPath: saveBase + ext,
 		})
@@ -394,10 +470,10 @@ func (a *app) saveCommentPic(rawURL string) {
 			return
 		}
 		if err := os.WriteFile(dest, data, 0o644); err != nil {
-			a.post(func() { a.toast = "保存失败：" + err.Error() })
+			a.post(func() { setToast("保存失败：" + err.Error()) })
 			return
 		}
-		a.post(func() { a.toast = "已保存图片" })
+		a.post(func() { setToast("已保存图片") })
 	}()
 }
 

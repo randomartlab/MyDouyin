@@ -18,6 +18,7 @@ type biliPlaylistSource uint8
 const (
 	biliPlaylistWatchLater biliPlaylistSource = iota
 	biliPlaylistFavFolder
+	biliPlaylistCollection
 )
 
 type biliPlayOrder uint8
@@ -45,12 +46,12 @@ func nextBiliPlaylistSeed() uint64 {
 	return uint64(time.Now().UnixNano()) ^ (biliPlaylistSeedSeq.Add(1) * 0x9e3779b97f4a7c15)
 }
 
-// biliPlaylist holds the playback queue for MyBili Watch Later or a favorite
-// folder across sequential, reverse, and deterministic shuffle orders (#397).
+// biliPlaylist holds the MyBili playback queue across sequential, reverse,
+// and deterministic shuffle orders (#397).
 type biliPlaylist struct {
 	source      biliPlaylistSource
 	folderID    int64
-	folderTitle string // non-empty for favorite folders
+	folderTitle string // favorite folder or collection name
 	items       []bili.Video
 	seen        map[string]bool
 	hasMore     bool
@@ -254,6 +255,9 @@ func (pl *biliPlaylist) headerTitle() string {
 	if pl == nil {
 		return ""
 	}
+	if pl.source == biliPlaylistCollection {
+		return biliFirstNonEmpty(pl.folderTitle, tl("合集与订阅"))
+	}
 	if pl.source == biliPlaylistFavFolder {
 		if pl.folderTitle != "" {
 			return tl("收藏夹") + " · " + pl.folderTitle
@@ -276,6 +280,15 @@ func (pl *biliPlaylist) progressText() string {
 func (a *app) biliOpenWatchLaterPlaylist(items []bili.Video, startIdx int, order biliPlayOrder) {
 	pl := newBiliPlaylist(biliPlaylistWatchLater, 0, "", items, startIdx, order, false, 0)
 	if pl == nil {
+		return
+	}
+	a.biliOpenPlaylist(pl)
+}
+
+func (a *app) biliOpenCollectionPlaylist(col bili.Collection, items []bili.Video, startIdx int, order biliPlayOrder) {
+	pl := newBiliPlaylist(biliPlaylistCollection, col.ID, col.Title, items, startIdx, order, false, 0)
+	if pl == nil {
+		a.toast = "没有可播放的有效视频"
 		return
 	}
 	a.biliOpenPlaylist(pl)

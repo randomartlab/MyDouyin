@@ -1,3 +1,5 @@
+//go:build darwin && !ios
+
 // Package media decodes a local mp4 (H.264 + AAC) into frames and samples for
 // MyGo's ui.VideoPlayer and audio.Player. On macOS it asks AVFoundation to
 // demux and decode, so there is no mp4 parser or codec of our own to keep.

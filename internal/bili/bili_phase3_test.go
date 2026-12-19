@@ -133,8 +133,18 @@ func TestPGCAndLiveAPIs(t *testing.T) {
 			case "live_room":
 				_, _ = w.Write([]byte(`{"code":0,"data":{"numPages":1,"result":[{"roomid":22174141,"uid":55,"title":"<em>LOL</em>解说","uname":"主播A","uface":"//i0.hdslb.com/f.jpg","user_cover":"//i0.hdslb.com/c.jpg","cate_name":"英雄联盟","online":8888,"live_status":1}]}}`))
 			}
+		case "/xlive/web-ucenter/v1/xfetter/GetWebList":
+			if r.URL.Query().Get("page") != "2" || r.URL.Query().Get("page_size") != "20" {
+				t.Errorf("unexpected following page %s", r.URL.Query().Get("page"))
+			}
+			_, _ = w.Write([]byte(`{"code":0,"data":{"count":41,"list":[{"roomid":"123","uid":9,"live_status":1,"keyframe":"//i0.hdslb.com/cover.jpg"},{"roomid":456,"live_status":0},{"roomid":789,"live_status":2}]}}`))
 		case "/xlive/web-interface/v1/webMain/getList":
-			_, _ = w.Write([]byte(`{"code":0,"data":{"recommend_room_list":[{"roomid":1001,"uid":10,"uname":"主播1","title":"直播间1","cover":"http://i0.hdslb.com/l1.jpg","online":5000,"area_v2_name":"网游"}],"ranking_list":[{"roomid":1002,"uid":11,"uname":"主播2","title":"直播间2","cover":"http://i0.hdslb.com/l2.jpg","online":9000}]}}`))
+			_, _ = w.Write([]byte(`{"code":0,"data":{"recommend_room_list":[{"roomid":1001,"uid":10,"uname":"主播1","title":"直播间1","cover":"http://i0.hdslb.com/l1.jpg","online":5000,"area_v2_name":"网游"}],"ranking_list":[{"roomid":1002,"uid":11,"uname":"主播2","title":"直播间2","online":9000},{"roomid":1003,"online":8000}]}}`))
+		case "/xlive/web-room/v1/index/getRoomBaseInfo":
+			if ids := strings.Join(r.URL.Query()["room_ids"], ","); ids != "1002,1003" {
+				t.Errorf("expected only rooms missing covers in one batch, got %q", ids)
+			}
+			_, _ = w.Write([]byte(`{"code":0,"data":{"by_room_ids":{"1002":{"cover":"//i0.hdslb.com/l2.jpg","area_name":"音乐","online":1},"1003":{"cover":"//i0.hdslb.com/l3.jpg"}}}}`))
 		case "/room/v1/Room/get_info":
 			_, _ = w.Write([]byte(`{"code":0,"data":{"room_id":1001,"uid":10,"title":"直播间1详情","online":5555,"live_status":1,"area_name":"网游"}}`))
 		case "/xlive/web-room/v2/index/getRoomPlayInfo":
@@ -171,9 +181,19 @@ func TestPGCAndLiveAPIs(t *testing.T) {
 	}
 
 	// Live lobby, search, room info, HLS-TS preference, danmuInfo, send
+	following, more, err := c.LiveFollowing(ctx, 2)
+	if err != nil || !more || len(following) != 1 || following[0].RoomID != 123 || following[0].Cover != "https://i0.hdslb.com/cover.jpg" {
+		t.Fatalf("LiveFollowing: %+v more=%v err=%v", following, more, err)
+	}
 	rooms, _, err := c.LiveRecommend(ctx, 1)
-	if err != nil || len(rooms) != 2 {
+	if err != nil || len(rooms) != 3 {
 		t.Fatalf("LiveRecommend: %+v err=%v", rooms, err)
+	}
+	if rooms[0].Cover != "https://i0.hdslb.com/l1.jpg" || rooms[1].Cover != "https://i0.hdslb.com/l2.jpg" || rooms[2].Cover != "https://i0.hdslb.com/l3.jpg" {
+		t.Fatalf("live covers: %q, %q, %q", rooms[0].Cover, rooms[1].Cover, rooms[2].Cover)
+	}
+	if rooms[1].AreaName != "音乐" || rooms[1].Online != 9000 {
+		t.Fatalf("ranking room: %+v", rooms[1])
 	}
 	sRooms, _, err := c.SearchLive(ctx, "LOL", 1)
 	if err != nil || len(sRooms) != 1 || sRooms[0].Title != "LOL解说" {

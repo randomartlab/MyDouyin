@@ -51,6 +51,9 @@ var (
 
 // DASHAccelConfig tunes a DASHAccel; zero fields take the defaults.
 type DASHAccelConfig struct {
+	// Non-nil Nodes seeds a private table. The owner controls expiry.
+	Nodes     map[string]DASHNodeStat
+	Preferred string
 	Conns     int // connections reading at once over the playback's tracks; 0 = 6
 	Lookahead int // video subsegments fetched ahead of the player; 0 = 2, below 0 = none
 }
@@ -64,6 +67,7 @@ type DASHAccel struct {
 	ctx       context.Context // ends with Close: fetches ahead stop
 	cancel    context.CancelFunc
 	slots     *slotPool
+	nodes     *nodeTable
 
 	wire   atomic.Int64 // bytes read off the network, hedges' included
 	active atomic.Int32 // connections reading now
@@ -88,9 +92,11 @@ type DASHAccelStats struct {
 
 // DASHNodeStat is one CDN host a playback fetched from.
 type DASHNodeStat struct {
-	Host    string
-	Mbps    float64 // per connection, as measured; 0 before a large enough read
-	Cooling bool    // failed lately: tried again only when no other host is left
+	Observed time.Time // last measurement or failure, excluding the seed
+	Failed   bool      // last request failed, even if cooldown elapsed
+	Host     string
+	Mbps     float64 // per connection, as measured; 0 before a large enough read
+	Cooling  bool    // failed lately: tried again only when no other host is left
 }
 
 // NewDASHAccel returns a running DASHAccel.
@@ -106,13 +112,26 @@ func NewDASHAccel(cfg DASHAccelConfig) *DASHAccel {
 	case look < 0:
 		look = 0
 	}
+	nodes := &accelNodes
+	if cfg.Nodes != nil {
+		nodes = &nodeTable{m: make(map[string]*accelNode), preferred: cfg.Preferred, ranked: len(cfg.Nodes) > 0}
+		for host, stat := range cfg.Nodes {
+			n := nodes.node(host)
+			n.bps = stat.Mbps * 1e6 / 8
+			if stat.Failed {
+				n.fails = 1
+				n.coolUntil = time.Now().Add(accelCoolBase)
+			}
+		}
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &DASHAccel{
+		nodes:     nodes,
 		conns:     conns,
 		lookahead: look,
 		ctx:       ctx,
 		cancel:    cancel,
-		slots:     &slotPool{free: conns, bgCap: max(1, conns/2)},
+		slots:     &slotPool{free: conns, videoFree: max(1, conns-1), bgCap: max(1, conns/2)},
 		clients:   map[*http.Client]*http.Client{},
 	}
 }
@@ -149,7 +168,7 @@ func (a *DASHAccel) Stats() DASHAccelStats {
 	hosts := slices.Clone(a.hosts)
 	st := DASHAccelStats{Conns: int(a.active.Load()), Mbps: a.mbps, Prefetched: int(a.ready.Load())}
 	a.mu.Unlock()
-	st.Nodes = accelNodes.stats(hosts, now)
+	st.Nodes = a.nodes.stats(hosts, now)
 	return st
 }
 
@@ -203,12 +222,13 @@ func (a *DASHAccel) client(base *http.Client) *http.Client {
 
 // ripSource is one track as a rip fetches it.
 type ripSource struct {
-	client  *http.Client
-	headers map[string]string
-	urls    []string
-	hosts   []string    // urls' hosts, lowercased
-	note    func(int)   // bytes that reach the output, once each
-	total   func(int64) // the entity length a Content-Range told
+	videoWithAudio bool
+	client         *http.Client
+	headers        map[string]string
+	urls           []string
+	hosts          []string    // urls' hosts, lowercased
+	note           func(int)   // bytes that reach the output, once each
+	total          func(int64) // the entity length a Content-Range told
 }
 
 func urlHosts(urls []string) []string {
@@ -256,7 +276,7 @@ func (a *DASHAccel) rip(ctx context.Context, src *ripSource, start, end int64, u
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			release, err := a.slots.acquire(ctx, urgent)
+			release, err := a.slots.acquire(ctx, urgent, src.videoWithAudio)
 			if err != nil {
 				ch <- result{err: err}
 				return
@@ -289,7 +309,7 @@ func (a *DASHAccel) rip(ctx context.Context, src *ripSource, start, end int64, u
 // chunkSize is how much one connection should fetch at a time: about
 // accelChunkTime of what src's hosts give a connection.
 func (a *DASHAccel) chunkSize(src *ripSource) int64 {
-	bps := accelNodes.median(src.hosts)
+	bps := a.nodes.median(src.hosts)
 	if bps <= 0 {
 		return accelDefaultChunk
 	}
@@ -308,7 +328,7 @@ func (a *DASHAccel) piece(ctx context.Context, src *ripSource, start int64, dst 
 		if misses > 2*len(src.urls)+1 {
 			return lastErr
 		}
-		i := accelNodes.pick(src.hosts, avoid, false)
+		i := a.nodes.pick(src.hosts, avoid, false)
 		n, err := a.race(ctx, src, i, start+int64(got), dst[got:], hedgeable)
 		got += n
 		if err != nil {
@@ -331,8 +351,8 @@ type getResult struct {
 // fastest other host too, and the first to finish wins. It returns how many
 // bytes of dst are filled from its start.
 func (a *DASHAccel) race(ctx context.Context, src *ripSource, i int, from int64, dst []byte, hedgeable func() bool) (int, error) {
-	pctx, pcancel := context.WithCancel(ctx)
-	defer pcancel()
+	pctx, pcancel := context.WithCancelCause(ctx)
+	defer pcancel(nil)
 	var pgot atomic.Int64
 	pdone := make(chan getResult, 1)
 	go func() {
@@ -341,7 +361,7 @@ func (a *DASHAccel) race(ctx context.Context, src *ripSource, i int, from int64,
 	}()
 
 	after := accelHedgeUnknown
-	if bps := accelNodes.median(src.hosts); bps > 0 {
+	if bps := a.nodes.median(src.hosts); bps > 0 {
 		after = max(accelHedgeFloor, 3*time.Duration(float64(len(dst))/bps*float64(time.Second)))
 	}
 	tick := time.NewTicker(accelHedgeTick)
@@ -384,7 +404,7 @@ func (a *DASHAccel) race(ctx context.Context, src *ripSource, i int, from int64,
 				hdone = nil // the primary goes on alone
 				continue
 			}
-			pcancel()
+			pcancel(errAccelStall) // another host finished the remaining bytes first
 			p := <-pdone
 			return takeHedge(p.n, h.n), nil
 		case <-tick.C:
@@ -392,9 +412,9 @@ func (a *DASHAccel) race(ctx context.Context, src *ripSource, i int, from int64,
 				continue
 			}
 			hedged = true
-			j := accelNodes.pick(src.hosts, i, true)
+			j := a.nodes.pick(src.hosts, i, true)
 			if j == i {
-				accelNodes.release(src.hosts[j])
+				a.nodes.release(src.hosts[j])
 				continue
 			}
 			hfrom = int(pgot.Load())
@@ -437,7 +457,7 @@ func (a *DASHAccel) get(ctx context.Context, src *ripSource, i int, from int64, 
 	if err != nil && errors.Is(context.Cause(actx), errAccelStall) && ctx.Err() == nil {
 		err = errAccelStall
 	}
-	accelNodes.finish(host, n, time.Since(began), err, ctx.Err() != nil)
+	a.nodes.finish(host, n, time.Since(began), err, ctx.Err() != nil && context.Cause(ctx) != errAccelStall)
 	return n, err
 }
 
@@ -494,13 +514,16 @@ type accelNode struct {
 	inflight  int
 	fails     int // in a row
 	coolUntil time.Time
+	observed  time.Time
 }
 
 // nodeTable is every host's accelNode, kept across playbacks: a host that
 // was fast or refused the last video is likely to do so again.
 type nodeTable struct {
-	mu sync.Mutex
-	m  map[string]*accelNode
+	preferred string
+	ranked    bool
+	mu        sync.Mutex
+	m         map[string]*accelNode
 }
 
 var accelNodes = nodeTable{m: map[string]*accelNode{}}
@@ -544,9 +567,15 @@ func (t *nodeTable) pick(hosts []string, avoid int, hedge bool) int {
 	now := time.Now()
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	prior := t.medianLocked(hosts)
-	if prior <= 0 {
-		prior = accelPrior
+	// Keep unknown hosts in reserve while any ranked host is healthy.
+	warm := false
+	if t.ranked {
+		for i, h := range hosts {
+			if n := t.m[h]; i != avoid && n != nil && n.bps > 0 && n.fails == 0 {
+				warm = true
+				break
+			}
+		}
 	}
 	best, bestScore := -1, -1.0
 	cool, coolAt := 0, time.Time{}
@@ -562,6 +591,10 @@ func (t *nodeTable) pick(hosts []string, avoid int, hedge bool) int {
 		switch {
 		case i == avoid:
 			score = 0
+		case warm && (n.bps == 0 || n.fails > 0):
+			score = 0
+		case h == t.preferred && n.fails == 0:
+			score = math.Inf(1)
 		case n.bps == 0 && n.inflight == 0 && !hedge:
 			score = math.Inf(1)
 		case n.bps == 0:
@@ -605,9 +638,13 @@ func (t *nodeTable) finish(host string, n int, took time.Duration, err error, ga
 	}
 	switch {
 	case err == nil:
+		if n >= accelSampleMin || nd.fails > 0 {
+			nd.observed = time.Now()
+		}
 		nd.fails, nd.coolUntil = 0, time.Time{}
 	case gaveUp:
 	default:
+		nd.observed = time.Now()
 		nd.fails++
 		nd.coolUntil = time.Now().Add(min(accelCoolBase<<min(nd.fails-1, 8), accelCoolMax))
 	}
@@ -619,7 +656,7 @@ func (t *nodeTable) stats(hosts []string, now time.Time) []DASHNodeStat {
 	out := make([]DASHNodeStat, 0, len(hosts))
 	for _, h := range hosts {
 		n := t.node(h)
-		out = append(out, DASHNodeStat{Host: h, Mbps: n.bps * 8 / 1e6, Cooling: now.Before(n.coolUntil)})
+		out = append(out, DASHNodeStat{Host: h, Observed: n.observed, Failed: n.fails > 0, Mbps: n.bps * 8 / 1e6, Cooling: now.Before(n.coolUntil)})
 	}
 	return out
 }
@@ -627,34 +664,36 @@ func (t *nodeTable) stats(hosts []string, now time.Time) []DASHNodeStat {
 // slotPool is the connections a DASHAccel may hold at once. The player's
 // requests are served first; fetches ahead hold at most bgCap.
 type slotPool struct {
-	mu    sync.Mutex
-	free  int
-	bg    int
-	bgCap int
-	queue []*slotWaiter
+	mu        sync.Mutex
+	free      int
+	videoFree int // leave one slot for audio even while every video chunk is slow
+	bg        int
+	bgCap     int
+	queue     []*slotWaiter
 }
 
 type slotWaiter struct {
+	video  bool
 	urgent *atomic.Bool
 	grant  chan bool // true: granted as background
 }
 
 func isUrgent(u *atomic.Bool) bool { return u == nil || u.Load() }
 
-func (s *slotPool) acquire(ctx context.Context, urgent *atomic.Bool) (func(), error) {
+func (s *slotPool) acquire(ctx context.Context, urgent *atomic.Bool, video bool) (func(), error) {
 	s.mu.Lock()
-	if s.free > 0 && (isUrgent(urgent) || s.bg < s.bgCap) {
-		bg := !isUrgent(urgent)
-		s.take(bg)
+	bg := !isUrgent(urgent)
+	if s.free > 0 && (!video || s.videoFree > 0) && (!bg || s.bg < s.bgCap) {
+		s.take(bg, video)
 		s.mu.Unlock()
-		return func() { s.release(bg) }, nil
+		return func() { s.release(bg, video) }, nil
 	}
-	w := &slotWaiter{urgent: urgent, grant: make(chan bool, 1)}
+	w := &slotWaiter{urgent: urgent, video: video, grant: make(chan bool, 1)}
 	s.queue = append(s.queue, w)
 	s.mu.Unlock()
 	select {
 	case bg := <-w.grant:
-		return func() { s.release(bg) }, nil
+		return func() { s.release(bg, video) }, nil
 	case <-ctx.Done():
 		s.mu.Lock()
 		if i := slices.Index(s.queue, w); i >= 0 {
@@ -663,22 +702,28 @@ func (s *slotPool) acquire(ctx context.Context, urgent *atomic.Bool) (func(), er
 			return nil, ctx.Err()
 		}
 		s.mu.Unlock()
-		s.release(<-w.grant) // granted as ctx ended
+		s.release(<-w.grant, video) // granted as ctx ended
 		return nil, ctx.Err()
 	}
 }
 
-func (s *slotPool) take(bg bool) {
+func (s *slotPool) take(bg, video bool) {
 	s.free--
+	if video {
+		s.videoFree--
+	}
 	if bg {
 		s.bg++
 	}
 }
 
-func (s *slotPool) release(bg bool) {
+func (s *slotPool) release(bg, video bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.free++
+	if video {
+		s.videoFree++
+	}
 	if bg {
 		s.bg--
 	}
@@ -695,17 +740,18 @@ func (s *slotPool) kick() {
 // grantLocked hands free slots to waiters: urgent ones first, in order.
 func (s *slotPool) grantLocked() {
 	for s.free > 0 {
-		i := slices.IndexFunc(s.queue, func(w *slotWaiter) bool { return isUrgent(w.urgent) })
+		eligible := func(w *slotWaiter) bool { return !w.video || s.videoFree > 0 }
+		i := slices.IndexFunc(s.queue, func(w *slotWaiter) bool { return eligible(w) && isUrgent(w.urgent) })
 		bgGrant := i < 0
-		if bgGrant {
-			if s.bg >= s.bgCap || len(s.queue) == 0 {
-				return
-			}
-			i = 0
+		if bgGrant && s.bg < s.bgCap {
+			i = slices.IndexFunc(s.queue, eligible)
+		}
+		if i < 0 {
+			return
 		}
 		w := s.queue[i]
 		s.queue = slices.Delete(s.queue, i, i+1)
-		s.take(bgGrant)
+		s.take(bgGrant, w.video)
 		w.grant <- bgGrant
 	}
 }
@@ -738,12 +784,13 @@ func (c *aheadCache) dropLocked(a *DASHAccel, k int, e *aheadEntry) {
 // ripSourceOf is ts as p's rips fetch it.
 func (p *dashPlan) ripSourceOf(ts *dashTrackState) *ripSource {
 	return &ripSource{
-		client:  p.client,
-		headers: p.headers,
-		urls:    ts.track.URLs,
-		hosts:   ts.hosts,
-		note:    p.noteBytes,
-		total:   ts.setTotalSize,
+		videoWithAudio: ts == p.video && p.audio != nil,
+		client:         p.client,
+		headers:        p.headers,
+		urls:           ts.track.URLs,
+		hosts:          ts.hosts,
+		note:           p.noteBytes,
+		total:          ts.setTotalSize,
 	}
 }
 
@@ -766,12 +813,21 @@ func (p *dashPlan) aheadSeg(ts *dashTrackState, start, end int64) int {
 func (p *dashPlan) fromAhead(ctx context.Context, ts *dashTrackState, seg int, start, end int64) ([]byte, bool) {
 	c := ts.ahead
 	c.mu.Lock()
+	// Free bandwidth for a forward seek before fetching its target. A
+	// concurrent player request may still be reading an earlier segment.
+	for k, entry := range c.entries {
+		if k < seg && !entry.held && !entry.urgent.Load() {
+			c.dropLocked(p.accel, k, entry)
+		}
+	}
 	e := c.entries[seg]
+	if e != nil {
+		e.urgent.Store(true)
+	}
 	c.mu.Unlock()
 	if e == nil {
 		return nil, false
 	}
-	e.urgent.Store(true)
 	p.accel.slots.kick()
 	select {
 	case <-e.done:

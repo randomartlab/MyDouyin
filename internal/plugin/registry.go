@@ -113,6 +113,7 @@ var (
 // Plugin Market seed bundles installed on demand via SeedMarketItems/BuiltinBundle.
 var preinstalledBuiltins = map[string]bool{
 	"dongpian": true,
+	"weread":   true,
 }
 
 func loadBuiltinPlugins() ([]builtinBundle, error) {
@@ -287,6 +288,18 @@ func (r *Registry) Reload() error {
 					continue
 				}
 				if bVer, isBuiltin := builtinVersions[m.ID]; isBuiltin && bVer != "" && strings.TrimSpace(m.Version) != "" && CompareVersions(bVer, m.Version) > 0 {
+					continue
+				}
+				if seedM, seedFS, ok := embeddedSeedPlugin(m.ID, pdir); ok &&
+					strings.TrimSpace(seedM.Version) != "" && strings.TrimSpace(m.Version) != "" &&
+					CompareVersions(seedM.Version, m.Version) > 0 {
+					add(seedM, func(m Manifest, cfg RuntimeConfig, h *HistoryStore) (Instance, error) {
+						cp, err := compilePluginFS(m, seedFS)
+						if err != nil {
+							return nil, err
+						}
+						return newScriptInstance(m, cfg, h, cp)
+					})
 					continue
 				}
 				srcDir := pdir
@@ -626,6 +639,24 @@ func writeUninstalledSet(path string, set map[string]bool) error {
 		return err
 	}
 	return writeFileAtomic0600(path, raw)
+}
+
+// embeddedSeedPlugin loads an embedded builtin/<id> manifest and FS for any
+// official seed plugin (preinstalled or on-demand market seed).
+func embeddedSeedPlugin(id, sourceDir string) (Manifest, fs.FS, bool) {
+	id = strings.TrimSpace(id)
+	if id == "" || validatePluginID(id) != nil {
+		return Manifest{}, nil, false
+	}
+	sub, err := fs.Sub(builtinFS, "builtin/"+id)
+	if err != nil {
+		return Manifest{}, nil, false
+	}
+	m, err := readManifestFromFS(sub, false, sourceDir)
+	if err != nil {
+		return Manifest{}, nil, false
+	}
+	return m, sub, true
 }
 
 // BuiltinBundle exports an embedded seed plugin as an installable Bundle.

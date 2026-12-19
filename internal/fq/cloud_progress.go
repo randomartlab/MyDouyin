@@ -86,7 +86,9 @@ func normalizeCloudProgress(raw CloudProgress) (CloudProgress, bool) {
 		return CloudProgress{}, false
 	}
 	rate := raw.ProgressRate
-	if rate > 1 && rate <= 100 {
+	if rate > 100 && rate <= 10000 {
+		rate /= 10000
+	} else if rate > 1 && rate <= 100 {
 		rate /= 100
 	}
 	cp := CloudProgress{
@@ -596,18 +598,26 @@ func (w *webClient) fetchBookProgress(ctx context.Context, id, cookie string) (C
 		return CloudProgress{}, err
 	}
 	code, _ := rowInt64(obj, "code")
-	row := mapObj(obj, "data")
-	if code != 0 || row == nil {
+	if code != 0 {
 		return CloudProgress{}, fmt.Errorf("fq: book progress code %d", code)
 	}
-	if rowString(row, "book_id_str", "book_id", "series_id") == "" {
-		row["book_id"] = id
+	rows := mapSlice(obj, "data")
+	if row := mapObj(obj, "data"); row != nil {
+		if rowString(row, "book_id_str", "book_id", "series_id") == "" {
+			row["book_id"] = id
+		}
+		rows = []map[string]any{row}
 	}
-	cp, ok := parseCloudProgressRow(row)
-	if !ok || cp.BookID != id || cp.UpdatedAt.IsZero() {
-		return CloudProgress{}, fmt.Errorf("fq: missing book progress")
+	for _, row := range rows {
+		// Unlike read_history, this endpoint reports even small values in ten-thousandths.
+		if rate, ok := rowFloat64(row, "read_progress"); ok {
+			row["read_progress"] = clampProgressRate(rate / 10000)
+		}
+		if cp, ok := parseCloudProgressRow(row); ok && cp.BookID == id && !cp.UpdatedAt.IsZero() {
+			return cp, nil
+		}
 	}
-	return cp, nil
+	return CloudProgress{}, fmt.Errorf("fq: missing book progress")
 }
 
 func (w *webClient) fetchCloudProgress(ctx context.Context) ([]CloudProgress, error) {

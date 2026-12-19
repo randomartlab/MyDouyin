@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -33,6 +34,7 @@ type hgReplyThread struct {
 	loading bool
 	err     string
 	gen     int
+	auto    autoPager
 }
 
 func (th *hgReplyThread) appendUnique(items []hg.Comment) {
@@ -68,6 +70,7 @@ type hgCommentFeed struct {
 	gen        int
 	threads    map[string]*hgReplyThread
 	list       ui.ListState
+	auto       autoPager
 }
 
 func newHGCommentFeed(seriesID, episodeID string) *hgCommentFeed {
@@ -112,8 +115,35 @@ func (f *hgCommentFeed) appendUnique(items []hg.Comment) {
 	}
 }
 
+func (f *hgCommentFeed) canLoadMore() bool {
+	return len(f.items) > 0 && f.hasMore && !f.loading && f.err == ""
+}
+
 func (f *hgCommentFeed) isSeries() bool {
 	return f == nil || f.episodeID == ""
+}
+
+// Identity lookup and signing precede HTTP and may outlive the context.
+// Only the deadline or the service result may complete a given request.
+func (a *app) hgRequestComments(fetch func(context.Context) (hg.CommentPage, error), apply func(hg.CommentPage, string)) {
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	stop := context.AfterFunc(ctx, func() {
+		a.post(func() { apply(hg.CommentPage{}, "请求超时") })
+	})
+	go func() {
+		defer cancel()
+		page, err := fetch(ctx)
+		if !stop() {
+			return
+		}
+		msg := ""
+		if errors.Is(err, context.DeadlineExceeded) {
+			msg = "请求超时"
+		} else if err != nil {
+			msg = hgFirstNonEmpty(hg.ClassifyError(err).Message, "评论加载失败，请重试")
+		}
+		a.post(func() { apply(page, msg) })
+	}()
 }
 
 func (a *app) hgLoadCommentFeed(f *hgCommentFeed, reset bool) {
@@ -133,47 +163,35 @@ func (a *app) hgLoadCommentFeed(f *hgCommentFeed, reset bool) {
 	seriesID, episodeID, cursor := f.seriesID, f.episodeID, f.cursor
 	svc := h.svc
 
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), hgRequestTimeout)
-		var (
-			page hg.CommentPage
-			err  error
-		)
+	a.hgRequestComments(func(ctx context.Context) (hg.CommentPage, error) {
 		if episodeID != "" {
-			page, err = svc.ListEpisodeComments(ctx, seriesID, episodeID, cursor)
-		} else {
-			page, err = svc.ListSeriesComments(ctx, seriesID, cursor)
+			return svc.ListEpisodeComments(ctx, seriesID, episodeID, cursor)
 		}
-		cancel()
-		a.post(func() {
-			if f.gen != gen {
-				return
-			}
-			f.loading = false
-			if err != nil {
-				f.err = hg.ClassifyError(err).Message
-				if f.err == "" {
-					f.err = "评论加载失败，请重试"
-				}
-				return
-			}
-			f.loaded = true
-			f.err = ""
-			f.appendUnique(page.Items)
-			if page.Total > f.total {
-				f.total = page.Total
-			}
-			if int64(len(f.items)) > f.total {
-				f.total = int64(len(f.items))
-			}
-			if cursor == "" && page.Score != "" {
-				f.score = page.Score
-				f.scoreCount = page.ScoreCount
-			}
-			f.hasMore = page.HasMore && page.Cursor != "" && page.Cursor != cursor
-			f.cursor = page.Cursor
-		})
-	}()
+		return svc.ListSeriesComments(ctx, seriesID, cursor)
+	}, func(page hg.CommentPage, msg string) {
+		if f.gen != gen {
+			return
+		}
+		f.loading = false
+		f.err = msg
+		if msg != "" {
+			return
+		}
+		f.loaded = true
+		f.appendUnique(page.Items)
+		if page.Total > f.total {
+			f.total = page.Total
+		}
+		if int64(len(f.items)) > f.total {
+			f.total = int64(len(f.items))
+		}
+		if cursor == "" && page.Score != "" {
+			f.score = page.Score
+			f.scoreCount = page.ScoreCount
+		}
+		f.hasMore = page.HasMore && page.Cursor != "" && page.Cursor != cursor
+		f.cursor = page.Cursor
+	})
 }
 
 func (a *app) hgToggleCommentReplies(f *hgCommentFeed, cm hg.Comment) {
@@ -230,40 +248,28 @@ func (a *app) hgLoadCommentReplies(f *hgCommentFeed, commentID string, reset boo
 	seriesID, episodeID, cursor := f.seriesID, f.episodeID, th.cursor
 	svc := h.svc
 
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), hgRequestTimeout)
-		var (
-			page hg.CommentPage
-			err  error
-		)
+	a.hgRequestComments(func(ctx context.Context) (hg.CommentPage, error) {
 		if episodeID != "" {
-			page, err = svc.ListEpisodeReplies(ctx, seriesID, episodeID, commentID, cursor)
-		} else {
-			page, err = svc.ListSeriesReplies(ctx, seriesID, commentID, cursor)
+			return svc.ListEpisodeReplies(ctx, seriesID, episodeID, commentID, cursor)
 		}
-		cancel()
-		a.post(func() {
-			if f.gen != feedGen || th.gen != thGen {
-				return
-			}
-			th.loading = false
-			if err != nil {
-				th.err = hg.ClassifyError(err).Message
-				if th.err == "" {
-					th.err = "回复加载失败"
-				}
-				return
-			}
-			th.loaded = true
-			th.err = ""
-			th.appendUnique(page.Items)
-			if page.Total > th.total {
-				th.total = page.Total
-			}
-			th.hasMore = page.HasMore && page.Cursor != "" && page.Cursor != cursor
-			th.cursor = page.Cursor
-		})
-	}()
+		return svc.ListSeriesReplies(ctx, seriesID, commentID, cursor)
+	}, func(page hg.CommentPage, msg string) {
+		if f.gen != feedGen || th.gen != thGen {
+			return
+		}
+		th.loading = false
+		th.err = msg
+		if msg != "" {
+			return
+		}
+		th.loaded = true
+		th.appendUnique(page.Items)
+		if page.Total > th.total {
+			th.total = page.Total
+		}
+		th.hasMore = page.HasMore && page.Cursor != "" && page.Cursor != cursor
+		th.cursor = page.Cursor
+	})
 }
 
 // hgEnsureActiveComments ensures the active sub-tab feed in the player drawer has started loading.
@@ -275,7 +281,7 @@ func (a *app) hgEnsureActiveComments(hp *hgPlayer) {
 		if hp.seriesComments == nil || hp.seriesComments.seriesID != hp.series.ID {
 			hp.seriesComments = newHGCommentFeed(hp.series.ID, "")
 		}
-		if !hp.seriesComments.loaded && !hp.seriesComments.loading {
+		if !hp.seriesComments.loaded && !hp.seriesComments.loading && hp.seriesComments.err == "" {
 			a.hgLoadCommentFeed(hp.seriesComments, false)
 		}
 		return
@@ -287,7 +293,7 @@ func (a *app) hgEnsureActiveComments(hp *hgPlayer) {
 	if hp.epComments == nil || hp.epComments.seriesID != hp.series.ID || hp.epComments.episodeID != ep.ID {
 		hp.epComments = newHGCommentFeed(hp.series.ID, ep.ID)
 	}
-	if !hp.epComments.loaded && !hp.epComments.loading {
+	if !hp.epComments.loaded && !hp.epComments.loading && hp.epComments.err == "" {
 		a.hgLoadCommentFeed(hp.epComments, false)
 	}
 }
@@ -373,6 +379,29 @@ func (a *app) hgCommentsDrawerBody(c *ui.Context, h *hgApp, hp *hgPlayer) {
 	}
 
 	rows := flattenHGCommentRows(feed)
+	// Rows keep their identity as replies and pages come between them, as
+	// the ends autoPager watches must.
+	feed.list.Key = func(row int) any {
+		r := rows[row]
+		switch r.kind {
+		case hgRowFooter:
+			return "foot"
+		case hgRowReply:
+			cm := feed.items[r.ci]
+			if th := feed.threads[cm.ID]; cm.ID != "" && th != nil && r.ri < len(th.items) && th.items[r.ri].ID != "" {
+				return "r:" + cm.ID + ":" + th.items[r.ri].ID
+			}
+			return fmt.Sprintf("r:%d:%d", r.ci, r.ri)
+		default:
+			prefix := onOff(r.kind == hgRowComment, "c:", "a:")
+			if id := feed.items[r.ci].ID; id != "" {
+				return prefix + id
+			}
+			return fmt.Sprint(prefix, r.ci)
+		}
+	}
+	loadOnListEnd(&feed.list, feed.canLoadMore(), func() { a.hgLoadCommentFeed(feed, false) })
+	a.scrollables.addList(&feed.list)
 	ui.List(c.Key(fmt.Sprintf("hg-cm-list:%s:%s:%d", feed.seriesID, feed.episodeID, hp.commentTab)), &feed.list, len(rows), func(row int) {
 		r := rows[row]
 		switch r.kind {
@@ -407,7 +436,7 @@ func (a *app) hgCommentsDrawerBody(c *ui.Context, h *hgApp, hp *hgPlayer) {
 				a.hgReplyActions(c, feed, cm)
 			})
 		case hgRowFooter:
-			ui.Row(c.Key("hg-cm-foot")).Padding(12, 14, 18, 14).Justify(ui.Center).Children(func() {
+			foot := ui.Row(c.Key("hg-cm-foot")).Padding(12, 14, 18, 14).Justify(ui.Center).Children(func() {
 				switch {
 				case feed.loading:
 					ui.Text(c, tl("正在加载评论…")).FontSize(12).TextColor(pal.faint)
@@ -428,6 +457,7 @@ func (a *app) hgCommentsDrawerBody(c *ui.Context, h *hgApp, hp *hgPlayer) {
 					ui.Text(c, tl("已经到底了")).FontSize(11.5).TextColor(pal.faint)
 				}
 			})
+			feed.auto.load(c, foot, len(feed.items), feed.canLoadMore(), func() { a.hgLoadCommentFeed(feed, false) })
 		}
 	}).Grow(1)
 }
@@ -485,7 +515,7 @@ func (a *app) hgReplyActions(c *ui.Context, f *hgCommentFeed, cm hg.Comment) {
 		})
 		return b.Clicked()
 	}
-	ui.Row(c).Gap(12).AlignItems(ui.Center).Children(func() {
+	row := ui.Row(c).Gap(12).AlignItems(ui.Center).Children(func() {
 		switch {
 		case !open:
 			total := cm.ReplyCount
@@ -516,6 +546,9 @@ func (a *app) hgReplyActions(c *ui.Context, f *hgCommentFeed, cm hg.Comment) {
 			}
 		}
 	})
+	if open {
+		th.auto.load(c, row, len(th.items), th.hasMore && !th.loading && th.err == "", func() { a.hgLoadCommentReplies(f, cm.ID, false) })
+	}
 }
 
 // hgDetailReviewsSection renders whole-series reviews on the Series Detail page.
@@ -524,6 +557,9 @@ func (a *app) hgDetailReviewsSection(c *ui.Context, h *hgApp, p *hgPage) {
 		return
 	}
 	f := p.reviews
+	if p.detailScroll.reachedEnd() && f.canLoadMore() {
+		a.hgLoadCommentFeed(f, false)
+	}
 	ui.Column(c.Key("hg-detail-reviews:" + p.seriesID)).Gap(12).Children(func() {
 		ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
 			ui.Text(c, tl("剧评")).FontSize(15).FontWeight(700).TextColor(pal.strong)
@@ -597,11 +633,15 @@ func (a *app) hgDetailReviewsSection(c *ui.Context, h *hgApp, p *hgPage) {
 		if f.loading {
 			ui.Text(c, tl("正在加载更多剧评…")).FontSize(12).TextColor(pal.faint)
 		} else if f.hasMore {
-			ui.Row(c).Children(func() {
-				if ui.Button(c.Key("hg-rev-more"), tl("查看更多剧评")).Clicked() {
+			if f.err != "" {
+				ui.Text(c, tl(f.err)).FontSize(12).TextColor(pal.muted)
+			}
+			more := ui.Row(c.Key("hg-rev-foot")).Children(func() {
+				if ui.Button(c.Key("hg-rev-more"), tl(onOff(f.err != "", "重试", "查看更多剧评"))).Clicked() {
 					a.hgLoadCommentFeed(f, false)
 				}
 			})
+			f.auto.load(c, more, len(f.items), f.canLoadMore(), func() { a.hgLoadCommentFeed(f, false) })
 		}
 	})
 }

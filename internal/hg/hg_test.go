@@ -545,6 +545,13 @@ func TestClassifyError(t *testing.T) {
 			wantInstall: true,
 		},
 		{
+			name:        "source reader missing hevc codec",
+			err:         errors.New("media: set RGB32 output failed (0xc00d5212)"),
+			wantKind:    ErrKindCodecUnsupported,
+			wantRetry:   true,
+			wantInstall: true,
+		},
+		{
 			// The paid extension sideloaded without a purchase (#84).
 			name:        "mf hevc extension unlicensed",
 			err:         errors.New("video: Media Foundation could not play the video (error 4, 0xc00db3b3)"),
@@ -671,8 +678,8 @@ func TestHistoryStorePersistenceFavoritesAndPruning(t *testing.T) {
 		t.Fatalf("Positions = %v, want e1=45s e2=90s", got.Positions)
 	}
 
-	if err := store.ClearEpisodePosition("s1", "e2"); err != nil {
-		t.Fatalf("ClearEpisodePosition error = %v", err)
+	if err := store.FinishEpisode("s1", ep2); err != nil {
+		t.Fatalf("FinishEpisode error = %v", err)
 	}
 	got, _ = store.Get("s1")
 	if got.Position != 0 {
@@ -854,6 +861,58 @@ func TestUpcomingSeriesAndSeasonsBoundary(t *testing.T) {
 	}
 	if !seasons[1].IsUpcoming() || seasons[1].Current || seasons[1].DisplayStatus() != "待上线" {
 		t.Fatalf("season[1] = %+v, want upcoming 待上线", seasons[1])
+	}
+}
+
+// #924: a released drama whose video_detail comes back with no episodes and
+// a count of 0 is listed from the player's batch detail, not taken for an
+// announced season; one the batch also has none of is still upcoming.
+func TestListEpisodesAsksBatchWhenDetailListsNone(t *testing.T) {
+	const released, upcoming = "7712707322199428121", "7100000000000044"
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		body, _ := io.ReadAll(r.Body)
+		id := released
+		if strings.Contains(string(body), upcoming) {
+			id = upcoming
+		}
+		stripped := `{"series_id_str":"` + id + `","series_title":"任意门","episode_cnt":0,"video_list":[]}`
+		switch {
+		case strings.Contains(r.URL.Path, "device_register"):
+			http.SetCookie(w, &http.Cookie{Name: "ttreq", Value: "ticket-ok"})
+			_, _ = w.Write([]byte(`{"device_id":7100000000000001,"install_id":7200000000000001,"device_id_str":"7100000000000001","install_id_str":"7200000000000001"}`))
+		case strings.Contains(r.URL.Path, "multi_video_detail") && id == released:
+			_, _ = w.Write([]byte(`{"code":0,"data":{"` + id + `":{"video_data":{"series_id_str":"` + id + `","series_title":"任意门","episode_cnt":2,"video_list":[{"vid":"7100000000002002","title":"第2集","vid_index":2},{"vid":"7100000000002001","title":"第1集","vid_index":1}]}}}}`))
+		case strings.Contains(r.URL.Path, "multi_video_detail"):
+			_, _ = w.Write([]byte(`{"code":0,"data":{"` + id + `":{"video_data":` + stripped + `}}}`))
+		case strings.Contains(r.URL.Path, "video_detail"):
+			_, _ = w.Write([]byte(`{"code":0,"data":{"video_data":` + stripped + `}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer apiSrv.Close()
+	c, err := New(Config{Direct: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.sdk, err = sdk.NewClient(sdk.Options{
+		Transport:      newSDKTransport(true),
+		ProfileStore:   filestore.New(filepath.Join(t.TempDir(), defaultProfileFile)),
+		APIOrigin:      apiSrv.URL,
+		RegisterOrigin: apiSrv.URL,
+		DeviceResets:   sdk.Int(0),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	eps, err := c.ListEpisodes(context.Background(), released)
+	if err != nil || len(eps) != 2 || eps[0].ID != "7100000000002001" || eps[0].Index != 1 || eps[1].Index != 2 {
+		t.Fatalf("ListEpisodes(released, detail stripped) = (%+v, %v), want the batch's two episodes", eps, err)
+	}
+	if eps, err := c.ListEpisodes(context.Background(), upcoming); err != nil || len(eps) != 0 {
+		t.Fatalf("ListEpisodes(upcoming) = (%+v, %v), want (nil, nil)", eps, err)
 	}
 }
 
@@ -1381,7 +1440,7 @@ func TestHistoryFinishedSeries(t *testing.T) {
 	if err := store.RecordProgress(s, last, 50*time.Second); err != nil {
 		t.Fatal(err)
 	}
-	store.FinishSeriesAsync("s1", "e2")
+	store.FinishSeriesAsync("s1", last)
 	if err := store.Flush(); err != nil {
 		t.Fatal(err)
 	}

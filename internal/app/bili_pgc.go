@@ -13,15 +13,18 @@ import (
 )
 
 type biliPGCList struct {
-	items   []bili.PGCSeason
-	seen    map[int64]bool
-	page    int
-	hasMore bool
-	loaded  bool
-	loading bool
-	err     string
-	gen     int
-	list    ui.ListState
+	query             bili.PGCIndexQuery // filters used to load this category, excluding the cursor
+	conditions        []bili.PGCFilterGroup
+	conditionsPending bool
+	items             []bili.PGCSeason
+	seen              map[int64]bool
+	page              int
+	hasMore           bool
+	loaded            bool
+	loading           bool
+	err               string
+	gen               int
+	list              ui.ListState
 }
 
 func newBiliPGCList() *biliPGCList {
@@ -73,6 +76,17 @@ func (a *app) biliSelectPGCType(seasonType int) {
 		return
 	}
 	b.pgcType = seasonType
+	if seasonType != biliPGCMine {
+		l := b.pgcList(seasonType)
+		a.biliPGCConditions(b, seasonType, l)
+		if !l.conditionsPending {
+			a.validatePGCFilters(l.conditions)
+		}
+		if l.query != a.pgcQuery {
+			a.biliLoadPGCIndex(seasonType, true)
+			return
+		}
+	}
 	if l := b.pgcActiveList(); !l.loaded && !l.loading {
 		a.biliLoadPGCActive(false)
 	}
@@ -288,8 +302,10 @@ func (a *app) biliLoadPGCIndex(seasonType int, reset bool) {
 		seasonType = 1
 	}
 	l := b.pgcList(seasonType)
-	if reset {
+	a.biliPGCConditions(b, seasonType, l)
+	if reset || l.query != a.pgcQuery {
 		l.reset()
+		l.query = a.pgcQuery
 	}
 	if l.loading || (!reset && l.loaded && !l.hasMore) {
 		return
@@ -297,10 +313,18 @@ func (a *app) biliLoadPGCIndex(seasonType int, reset bool) {
 	l.loading = true
 	l.err = ""
 	gen, reqPage, svc := l.gen, max(1, l.page), b.svc
-
+	query := l.query
+	query.SeasonType, query.Page = seasonType, reqPage
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), biliRequestTimeout)
-		items, hasMore, err := svc.PGCIndex(ctx, seasonType, reqPage)
+		var items []bili.PGCSeason
+		var hasMore bool
+		var err error
+		if filters, ok := svc.(bili.PGCFilterService); ok {
+			items, hasMore, err = filters.PGCIndexFiltered(ctx, query)
+		} else {
+			items, hasMore, err = svc.PGCIndex(ctx, seasonType, reqPage)
+		}
 		cancel()
 		a.post(func() {
 			if a.bili != b || l.gen != gen {
@@ -338,7 +362,8 @@ func (a *app) biliNewPGCPlayer(owner *biliWindow, seasonID, epID int64, title, c
 		owner:         owner,
 		video:         v,
 		detail:        bili.VideoDetail{Video: v},
-		drawerTab:     biliDrawerTabParts,
+		drawerTab:     biliDrawerTabComments,
+		autoTab:       true,
 		activeSubIdx:  -1,
 		resume:        max(0, resume),
 		comments:      newBiliCommentFeed(0),
@@ -412,7 +437,6 @@ func (a *app) biliLoadPGCDetail(bp *biliPlayer) {
 			bp.detailLoaded = true
 			bp.pgc = &season
 			bp.epGridInit = false
-			bp.drawerTab = biliDrawerTabParts
 			bp.video.Title = biliFirstNonEmpty(season.Title, bp.video.Title)
 			bp.video.Cover = biliFirstNonEmpty(season.Cover, bp.video.Cover)
 			bp.video.Desc = season.Evaluate
@@ -731,12 +755,99 @@ func (a *app) biliPlayPGCEpisodeFor(bp *biliPlayer, idx int, resume time.Duratio
 	}
 }
 
+func (a *app) biliPGCConditions(b *biliApp, st int, l *biliPGCList) {
+	if l.conditions != nil {
+		return
+	}
+	l.conditions = bili.DefaultPGCConditions(st)
+	svc, ok := b.svc.(bili.PGCFilterService)
+	if !ok {
+		return
+	}
+	l.conditionsPending = true
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), biliRequestTimeout)
+		defer cancel()
+		groups, err := svc.PGCConditions(ctx, st)
+		a.post(func() {
+			if a.bili != b || b.pgcLists[st] != l {
+				return
+			}
+			l.conditionsPending = false
+			if err == nil && len(groups) > 0 {
+				l.conditions = groups
+			}
+			if b.pgcType == st && a.validatePGCFilters(l.conditions) {
+				a.biliLoadPGCIndex(st, true)
+			}
+		})
+	}()
+}
+
+func (a *app) pgcFields() map[string]*string {
+	q := &a.pgcQuery
+	return map[string]*string{"order": &q.Order, "is_finish": &q.IsFinish, "season_status": &q.SeasonStatus, "area": &q.Area, "year": &q.Year, "style_id": &q.StyleID}
+}
+
+// Preserve shared choices across categories, but never leave an invisible filter active.
+func (a *app) validatePGCFilters(groups []bili.PGCFilterGroup) bool {
+	before := a.pgcQuery
+	fields := a.pgcFields()
+	for _, g := range groups {
+		if v := fields[g.Key]; v != nil {
+			for _, opt := range g.Options {
+				if opt.Value == *v {
+					delete(fields, g.Key)
+					break
+				}
+			}
+		}
+	}
+	for _, v := range fields {
+		*v = ""
+	}
+	return before != a.pgcQuery
+}
+
+func (a *app) biliPGCFilterRows(c *ui.Context, b *biliApp) {
+	l := b.pgcList(b.pgcType)
+	a.biliPGCConditions(b, b.pgcType, l)
+	fields := a.pgcFields()
+	active := false
+	for k, v := range fields {
+		if k != "order" && *v != "" {
+			active = true
+		}
+	}
+	for _, g := range l.conditions {
+		v := fields[g.Key]
+		if v == nil || (g.Key != "order" && !a.pgcFilterOpen) {
+			continue
+		}
+		ui.Row(c.Key("bili-pgc-row:" + g.Key)).Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, tl(g.Label)).FontSize(12).FontWeight(600).TextColor(pal.faint).Width(48).SingleLine()
+			ui.ScrollHorizontal(c.Key("bili-pgc-options:" + g.Key)).Grow(1).MinWidth(0).Height(30 + barGutter).PaddingBottom(barGutter).Gap(4).AlignItems(ui.Center).Children(func() {
+				for i, o := range g.Options {
+					selected := *v == o.Value || (*v == "" && i == 0)
+					if tvFilterChip(c, "bili-pgc:"+g.Key+":"+o.Value, o.Label, selected) && *v != o.Value {
+						*v = o.Value
+						a.biliLoadPGCIndex(b.pgcType, true)
+					}
+				}
+			})
+			if g.Key == "order" && len(l.conditions) > 1 && tvFilterChip(c, "bili-pgc-toggle", onOff(a.pgcFilterOpen, "收起筛选", "筛选"), a.pgcFilterOpen || active) {
+				a.pgcFilterOpen = !a.pgcFilterOpen
+			}
+		})
+	}
+}
+
 func (a *app) biliPGCView(c *ui.Context, b *biliApp) {
 	if b.pgcType == 0 {
 		b.pgcType = 1
 	}
 	winW, _ := a.roomSize(c)
-	inset := biliFeedInset(winW)
+	inset := biliFeedMargin(winW - a.pageLeft())
 	ui.Column(c.Key("bili-pgc-header")).Padding(8, inset+barGutter, 0, inset).Children(func() {
 		ui.Row(c.Key("bili-pgc-cats")).Height(42).Gap(22).AlignItems(ui.Center).Children(func() {
 			for _, pc := range bili.PGCCategories {
@@ -750,6 +861,9 @@ func (a *app) biliPGCView(c *ui.Context, b *biliApp) {
 			}
 			ui.Text(c, tl("番剧影视索引")).FontSize(12).TextColor(pal.faint).SingleLine()
 		})
+		if b.pgcType != biliPGCMine {
+			a.biliPGCFilterRows(c, b)
+		}
 		ui.Box(c).FillWidth().Height(1).Background(pal.hairline)
 	})
 	if b.pgcType == biliPGCMine {
@@ -772,8 +886,8 @@ func (a *app) biliPGCGrid(c *ui.Context, b *biliApp, key string, l *biliPGCList,
 		return
 	}
 	w, _ := a.roomSize(c)
-	inset := biliFeedInset(w)
-	inner := max(480, w-contentLeft-inset*2-barGutter)
+	inset := biliFeedMargin(w - a.pageLeft())
+	inner := max(480, w-a.pageLeft()-inset*2-barGutter)
 	cols := max(4, min(6, int((inner+18)/(178+18))))
 	items := l.items
 	nRows := 0
@@ -831,6 +945,7 @@ func (a *app) biliPGCGrid(c *ui.Context, b *biliApp, key string, l *biliPGCList,
 
 func (a *app) biliPGCCard(c *ui.Context, b *biliApp, s bili.PGCSeason) ui.Element {
 	card := ui.ButtonBase(c).Column().AlignItems(ui.Stretch).Justify(ui.Start).Gap(7).FocusRing(false).Label(tl(s.Title))
+	a.coverMenu(card, b.img, s.Cover, platformBili, s.Title, fmt.Sprint(s.SeasonID))
 	card.Children(func() {
 		poster := ui.Box(c).AspectRatio(3.0/4.0).Radius(6).Clip().Background(pal.well).
 			Border(1, onOff(card.Hovered(), pal.cardHoverBd, pal.cardBorder))

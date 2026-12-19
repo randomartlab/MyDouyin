@@ -192,30 +192,7 @@ func commentSliceField(m map[string]any, key string) []any {
 }
 
 func mergeCommentCookies(guestCookie, userCookie string) string {
-	seen := make(map[string]bool)
-	var parts []string
-	addRaw := func(raw string) {
-		for _, seg := range strings.Split(raw, ";") {
-			seg = strings.TrimSpace(seg)
-			if seg == "" {
-				continue
-			}
-			k, _, ok := strings.Cut(seg, "=")
-			if !ok {
-				continue
-			}
-			k = strings.TrimSpace(k)
-			if k == "" || seen[k] {
-				continue
-			}
-			seen[k] = true
-			parts = append(parts, seg)
-		}
-	}
-	// User session cookies take precedence over anonymous guest cookies.
-	addRaw(userCookie)
-	addRaw(guestCookie)
-	return strings.Join(parts, "; ")
+	return mergeAppCookies(guestCookie, userCookie)
 }
 
 func (s *Service) commentProfile(ctx context.Context) (*appProfile, error) {

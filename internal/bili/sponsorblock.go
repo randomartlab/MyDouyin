@@ -139,6 +139,8 @@ func (c *SponsorClient) Check(ctx context.Context, server string) error {
 	return err
 }
 
+var errNotSponsorServer = errors.New("这不是空降助手服务器的回应，请检查地址")
+
 func (c *SponsorClient) fetch(ctx context.Context, base, prefix string) (map[string][]SponsorSegment, error) {
 	cats, _ := json.Marshal(SponsorCategories)
 	q := url.Values{"categories": {string(cats)}, "actionTypes": {`["skip","mute","poi","full"]`}}
@@ -159,6 +161,11 @@ func (c *SponsorClient) fetch(ctx context.Context, base, prefix string) (map[str
 	switch resp.StatusCode {
 	case http.StatusOK:
 	case http.StatusNotFound: // no video of the prefix has segments
+		// A web page's 404 is a site with no such API, as a server shut down
+		// behind its front page answers every query (#926).
+		if strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "text/html") {
+			return nil, errNotSponsorServer
+		}
 		return map[string][]SponsorSegment{}, nil
 	default:
 		return nil, fmt.Errorf("空降助手服务器出错（HTTP %d）", resp.StatusCode)
@@ -174,7 +181,7 @@ func (c *SponsorClient) fetch(ctx context.Context, base, prefix string) (map[str
 		} `json:"segments"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&videos); err != nil {
-		return nil, errors.New("这不是空降助手服务器的回应，请检查地址")
+		return nil, errNotSponsorServer
 	}
 	out := make(map[string][]SponsorSegment, len(videos))
 	for _, v := range videos {

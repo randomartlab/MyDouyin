@@ -256,3 +256,77 @@ func TestFollowStoreAtomicPersistenceAndBackupCompatibility(t *testing.T) {
 		t.Fatalf("reloaded channels lost metadata: %+v", list)
 	}
 }
+
+func TestYouTubeFollowRejectsBroadcastIDs(t *testing.T) {
+	const video = "XyZ_12-aBcD"
+	if SameRoomID(PlatformYouTube, video, "xyZ_12-aBcD") {
+		t.Fatal("video IDs are case-sensitive")
+	}
+	st, err := NewFollowStore("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.Add(Channel{Platform: PlatformYouTube, RoomID: video}); err == nil {
+		t.Fatal("saved a broadcast as a channel")
+	}
+	ch, _, err := st.Add(Channel{Platform: PlatformYouTube, RoomID: "@channel"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.Update(ch.ID, func(c *Channel) { c.RoomID = video }); err == nil || st.List()[0].RoomID != ch.RoomID {
+		t.Fatal("update replaced a channel with a broadcast")
+	}
+}
+
+func TestYouTubeChannelIdentityAndPersistence(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "follows.json")
+	st, err := NewFollowStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		platform    Platform
+		id, variant string
+		same        bool
+	}{
+		{PlatformYouTube, "UCabcdefghijklmnopqrstuv", "UCAbcdefghijklmnopqrstuv", false},
+		{PlatformYouTube, "UC123456789012345678901a", "UC123456789012345678901A", false},
+		{PlatformYouTube, "@MyChannel", "@mychannel", true},
+	} {
+		if SameRoomID(tc.platform, tc.id, tc.variant) != tc.same {
+			t.Fatalf("unexpected room comparison for %s and %s", tc.id, tc.variant)
+		}
+		first, created, err := st.Add(Channel{Platform: tc.platform, RoomID: tc.id, URL: "https://www.youtube.com/watch?v=abcdefghijk", Pinned: true})
+		if err != nil || !created || first.URL != CanonicalURL(tc.platform, tc.id) {
+			t.Fatalf("Add(%q) = %+v, %v, %v", tc.id, first, created, err)
+		}
+		second, created, err := st.Add(Channel{Platform: tc.platform, RoomID: tc.variant})
+		if err != nil || created == tc.same || (first.ID == second.ID) != tc.same {
+			t.Fatalf("unexpected dedup for %q and %q: %+v, %v, %v", tc.id, tc.variant, second, created, err)
+		}
+	}
+	reloaded, err := NewFollowStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := reloaded.List(); len(got) != 5 || !reflect.DeepEqual(got, st.List()) {
+		t.Fatalf("rooms changed after reload: %+v", got)
+	}
+	backup, err := st.ExportBackup()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res, err := reloaded.ImportBackup(backup); err != nil || res.Added != 0 || res.Skipped != 5 {
+		t.Fatalf("duplicate import = %+v, %v", res, err)
+	}
+	res, err := reloaded.ImportBackup([]byte(`[
+		{"platform":"youtube","room_id":"@OtherName"},
+		{"platform":"youtube","roomId":"@othername"},
+		{"platform":"youtube","roomId":"@mychannel"},
+		{"platform":"youtube","roomId":"XyZ_12-aBcD"},
+		{"platform":"youtube","roomId":"/shorts/123"}
+	]`))
+	if err != nil || res.Added != 1 || res.Skipped != 2 || res.ToAdd[0].RoomID != "@OtherName" || res.ToAdd[0].URL != "https://www.youtube.com/@OtherName/live" {
+		t.Fatalf("unexpected imported rooms: %+v, %v", res, err)
+	}
+}

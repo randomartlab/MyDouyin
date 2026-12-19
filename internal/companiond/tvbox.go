@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net/url"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -15,10 +17,10 @@ import (
 )
 
 const (
-	tvboxInspectTimeout      = 10 * time.Second
-	tvboxProbeTimeout        = 15 * time.Second
-	tvboxSearchProbeTimeout  = 8 * time.Second
-	tvboxMaxSampleHitTitles  = 5
+	tvboxInspectTimeout     = 10 * time.Second
+	tvboxProbeTimeout       = 15 * time.Second
+	tvboxSearchProbeTimeout = 8 * time.Second
+	tvboxMaxSampleHitTitles = 5
 )
 
 // TVBoxProbeSiteResult describes one site's liveness/latency or search test result.
@@ -72,13 +74,40 @@ type TVBoxEngineView struct {
 	Error       string `json:"error"`
 }
 
+// TVBoxLibraryView is one OpenList / WebDAV network-drive library, its
+// password and token reported only as set or not.
+type TVBoxLibraryView struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Kind        string `json:"kind"`
+	BaseURL     string `json:"baseUrl"`
+	Username    string `json:"username"`
+	RootPath    string `json:"rootPath"`
+	PasswordSet bool   `json:"passwordSet"`
+	TokenSet    bool   `json:"tokenSet"`
+}
+
+// TVBoxLibraryInput adds a library, or edits the one with ID. On an edit an
+// empty password or token keeps the saved one and "__clear__" removes it.
+type TVBoxLibraryInput struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Kind     string `json:"kind"`
+	BaseURL  string `json:"baseUrl"`
+	Username string `json:"username"`
+	Password string `json:"password"`
+	Token    string `json:"token"`
+	RootPath string `json:"rootPath"`
+}
+
 // TVBoxView is the JSON payload returned by /admin/api/tvbox and source mutations.
 type TVBoxView struct {
-	ActiveSourceURL string            `json:"activeSourceUrl"`
-	Sources         []TVBoxSourceView `json:"sources"`
-	Lives           []TVBoxLiveView   `json:"lives"`
-	TMDBAPIKeySet   bool              `json:"tmdbApiKeySet"`
-	Engine          TVBoxEngineView   `json:"engine"`
+	ActiveSourceURL string             `json:"activeSourceUrl"`
+	Sources         []TVBoxSourceView  `json:"sources"`
+	Libraries       []TVBoxLibraryView `json:"libraries"`
+	Lives           []TVBoxLiveView    `json:"lives"`
+	TMDBAPIKeySet   bool               `json:"tmdbApiKeySet"`
+	Engine          TVBoxEngineView    `json:"engine"`
 }
 
 type tvboxManager struct {
@@ -179,9 +208,18 @@ func (m *tvboxManager) View(ctx context.Context) TVBoxView {
 	}
 	m.mu.Unlock()
 
+	libraries := make([]TVBoxLibraryView, 0, len(state.Libraries))
+	for _, l := range state.Libraries {
+		libraries = append(libraries, TVBoxLibraryView{
+			ID: l.ID, Name: l.Name, Kind: string(l.Kind), BaseURL: l.BaseURL, Username: l.Username, RootPath: l.RootPath,
+			PasswordSet: l.Password != "", TokenSet: l.Token != "",
+		})
+	}
+
 	return TVBoxView{
 		ActiveSourceURL: activeURL,
 		Sources:         sources,
+		Libraries:       libraries,
 		Lives:           lives,
 		TMDBAPIKeySet:   strings.TrimSpace(state.TMDBKey) != "",
 		Engine:          m.engineView(m.client.CompanionStatus(), nil),
@@ -297,6 +335,65 @@ func (m *tvboxManager) RemoveSource(ctx context.Context, rawURL string) (TVBoxVi
 		m.activeLives = []TVBoxLiveView{}
 	}
 	m.mu.Unlock()
+	return m.View(ctx), nil
+}
+
+// SaveLibrary adds or edits an OpenList / WebDAV library. Paired devices
+// receive it with tvbox-state.json on their next sync.
+func (m *tvboxManager) SaveLibrary(ctx context.Context, in TVBoxLibraryInput) (TVBoxView, error) {
+	lib := tvbox.RemoteLibrary{
+		ID: strings.TrimSpace(in.ID), Name: strings.TrimSpace(in.Name), Kind: tvbox.RemoteOpenList,
+		BaseURL: in.BaseURL, Username: in.Username, RootPath: in.RootPath,
+	}
+	switch strings.ToLower(strings.TrimSpace(in.Kind)) {
+	case "", string(tvbox.RemoteOpenList):
+	case string(tvbox.RemoteWebDAV):
+		lib.Kind = tvbox.RemoteWebDAV
+	default:
+		return TVBoxView{}, errBadInput("网盘类型只能是 openlist 或 webdav")
+	}
+	if lib.ID != "" {
+		libs := m.store.LoadState().Libraries
+		i := slices.IndexFunc(libs, func(l tvbox.RemoteLibrary) bool { return l.ID == lib.ID })
+		if i < 0 {
+			return TVBoxView{}, errNotFoundInput("未找到该网盘影库")
+		}
+		lib.Password, lib.Token = libs[i].Password, libs[i].Token
+	}
+	lib.Password = patchSecret(lib.Password, in.Password)
+	lib.Token = patchSecret(lib.Token, strings.TrimSpace(in.Token))
+	if lib.Kind == tvbox.RemoteWebDAV {
+		lib.Token = ""
+	}
+	if u, err := url.Parse(strings.TrimSpace(lib.BaseURL)); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return TVBoxView{}, errBadInput("服务器地址需要以 http:// 或 https:// 开头")
+	}
+	if _, _, err := m.store.AddLibrary(lib); err != nil {
+		return TVBoxView{}, err
+	}
+	return m.View(ctx), nil
+}
+
+// patchSecret is a saved secret after an edit sends next: empty keeps it and
+// the clear sentinel removes it.
+func patchSecret(saved, next string) string {
+	switch {
+	case strings.TrimSpace(next) == clearSecretSentinel:
+		return ""
+	case next == "":
+		return saved
+	}
+	return next
+}
+
+func (m *tvboxManager) RemoveLibrary(ctx context.Context, id string) (TVBoxView, error) {
+	id = strings.TrimSpace(id)
+	if id == "" || !slices.ContainsFunc(m.store.LoadState().Libraries, func(l tvbox.RemoteLibrary) bool { return l.ID == id }) {
+		return TVBoxView{}, errNotFoundInput("未找到该网盘影库")
+	}
+	if _, err := m.store.RemoveLibrary(id); err != nil {
+		return TVBoxView{}, err
+	}
 	return m.View(ctx), nil
 }
 

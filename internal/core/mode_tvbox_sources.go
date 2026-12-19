@@ -310,7 +310,7 @@ type tvboxSiteView struct {
 // tmdbKey}, and the active subscription's sites once it is loaded: the
 // type-3 ones it left out for want of an engine, the engine, and the ad
 // filter.
-func (t *tvboxMode) Sources(context.Context) (any, error) {
+func (t *tvboxMode) Sources(ctx context.Context) (any, error) {
 	st := t.store.LoadState()
 	active, _ := activeSubscription(st)
 	out := struct {
@@ -321,6 +321,7 @@ func (t *tvboxMode) Sources(context.Context) (any, error) {
 		TMDBKey       string          `json:"tmdbKey"`
 		Sites         []tvboxSiteView `json:"sites"`
 		SkippedType3  []string        `json:"skippedType3"`
+		LocalType3    []string        `json:"localType3,omitempty"`
 		EngineURL     string          `json:"engineUrl"`
 		FilterAds     bool            `json:"filterAds"`
 	}{
@@ -343,12 +344,21 @@ func (t *tvboxMode) Sources(context.Context) (any, error) {
 		out.Lives = append(out.Lives, tvboxLiveView{ID: l.ID, Name: l.Name, URL: l.URL, UserAgent: l.UserAgent})
 	}
 	t.mu.Unlock()
+	if cfg == nil && t.e.settings.Get().TVBoxLocalT3 {
+		cfg, _ = t.config(ctx)
+	}
 	if cfg != nil {
 		for _, l := range cfg.Lives {
 			out.Lives = append(out.Lives, tvboxLiveView{ID: liveSourceKey(l), Name: l.Name, URL: l.URL, UserAgent: headerValue(l.Headers, "User-Agent"), FromSub: true})
 		}
 		site, _ := t.activeSite(cfg)
 		for _, s := range tvboxSites(cfg) {
+			if local, failed := t.androidSite(s); failed {
+				out.SkippedType3 = append(out.SkippedType3, s.Name)
+				continue
+			} else if local {
+				out.LocalType3 = append(out.LocalType3, s.Name)
+			}
 			out.Sites = append(out.Sites, tvboxSiteView{Key: s.Key, Name: s.Name, Type: s.Type.Label(), Searchable: s.CanSearch(), Active: s.Key == site.Key})
 		}
 		out.SkippedType3 = append(out.SkippedType3, cfg.Diag.SkippedNames...)
@@ -380,6 +390,8 @@ func (t *tvboxMode) AddSource(ctx context.Context, in TVSourceInput) (TVSourceAd
 }
 
 func (t *tvboxMode) addSubscription(ctx context.Context, in TVSourceInput) (TVSourceAdded, error) {
+	t.cfgMu.Lock()
+	defer t.cfgMu.Unlock()
 	ua := strings.TrimSpace(in.UserAgent)
 	lctx, cancel := context.WithTimeout(ctx, tvboxConfigTimeout)
 	cfg, err := t.svc.LoadSubscription(lctx, tvbox.Subscription{Name: in.Name, URL: in.URL, UserAgent: ua}, "")
@@ -391,7 +403,11 @@ func (t *tvboxMode) addSubscription(ctx context.Context, in TVSourceInput) (TVSo
 		if os.IsNotExist(err) && !strings.Contains(in.URL, "://") {
 			return TVSourceAdded{}, errBadRequest("这不是订阅地址：订阅地址一般以 http:// 或 https:// 开头")
 		}
-		return TVSourceAdded{}, tvboxErr(err)
+		failure := asError(tvboxErr(err))
+		if failure.Code == "upstream" || failure.Code == "timeout" {
+			failure.Message = tvbox.SubscriptionErrorMessage(err)
+		}
+		return TVSourceAdded{}, failure
 	}
 	sub, st, err := t.store.AddSubscriptionWithUA(in.Name, in.URL, ua)
 	if err != nil {
@@ -603,8 +619,7 @@ func (t *tvboxMode) LiveGroups(ctx context.Context) (any, error) {
 }
 
 // SetExternalEngine points type-3 sites at engineURL, a paired desktop's
-// Android source engine; "" takes them away. The subscription loads again,
-// as which type-3 sites it lists depends on it.
+// Android source engine. The native fallback is configured independently.
 func (t *tvboxMode) SetExternalEngine(engineURL string) error {
 	u := ""
 	if strings.TrimSpace(engineURL) != "" {
@@ -613,6 +628,8 @@ func (t *tvboxMode) SetExternalEngine(engineURL string) error {
 			return errBadRequest("引擎地址需要以 http:// 或 https:// 开头")
 		}
 	}
+	t.cfgMu.Lock()
+	defer t.cfgMu.Unlock()
 	if _, err := t.store.SetCompanionConfig("", "", u); err != nil {
 		return err
 	}

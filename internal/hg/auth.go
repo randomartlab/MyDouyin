@@ -139,7 +139,7 @@ type AccountService struct {
 }
 
 // NewAccountService binds the account side to c's profile directory and
-// anonymous device registration. It loads any saved session.
+// anonymous device registration. Discover uses this service's current session.
 func NewAccountService(c *Client) *AccountService {
 	c.mu.RLock()
 	cfg, profilePath := c.cfg, c.profilePath
@@ -192,6 +192,9 @@ func NewAccountService(c *Client) *AccountService {
 		return hydrateSeries(ctx, c, ids)
 	}
 	s.loadSession()
+	c.mu.Lock()
+	c.account = s
+	c.mu.Unlock()
 	return s
 }
 

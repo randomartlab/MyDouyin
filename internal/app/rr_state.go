@@ -144,6 +144,7 @@ type rrHomeFeed struct {
 	loading   bool
 	err       string
 	list      ui.ListState
+	auto      autoPager
 	gen       int
 }
 
@@ -266,8 +267,6 @@ type rrApp struct {
 	searchFieldEl ui.Element
 	suggests      []string
 	sugFor        string
-	sugTimer      *time.Timer
-	sugSeq        int
 	suggestDelay  time.Duration
 
 	// Personal library (0 = 观看历史, 1 = 我的收藏)
@@ -1034,36 +1033,10 @@ func (a *app) rrSuggest() {
 	if r == nil || r.svc == nil {
 		return
 	}
-	if r.sugTimer != nil {
-		r.sugTimer.Stop()
-		r.sugTimer = nil
-	}
-	q := strings.TrimSpace(a.query)
-	r.sugSeq++
-	if q == "" {
-		r.suggests, r.sugFor = nil, ""
-		return
-	}
-	seq := r.sugSeq
-	delay := r.suggestDelay
-	if delay <= 0 {
-		delay = rrSuggestDelay
-	}
-	svc := r.svc
-	r.sugTimer = time.AfterFunc(delay, func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-		words, err := svc.Suggest(ctx, q)
-		cancel()
-		if err != nil {
-			return
+	a.scheduleSuggestions(r.suggestDelay, 8*time.Second, r.svc.Suggest, func(q string, words []string) {
+		if a.rr == r {
+			r.suggests, r.sugFor = words, q
 		}
-		a.post(func() {
-			if a.rr != r || r.sugSeq != seq || strings.TrimSpace(a.query) != q {
-				return
-			}
-			r.suggests = words
-			r.sugFor = q
-		})
 	})
 }
 
@@ -1077,11 +1050,7 @@ func (a *app) rrSearch(q string) {
 		return
 	}
 	a.query = q
-	if r.sugTimer != nil {
-		r.sugTimer.Stop()
-		r.sugTimer = nil
-	}
-	r.sugSeq++
+	a.cancelSuggestions()
 	r.suggests, r.sugFor = nil, ""
 
 	if a.hub != nil {

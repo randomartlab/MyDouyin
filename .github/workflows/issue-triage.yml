@@ -5,6 +5,7 @@ on:
     types: [opened, edited, reopened]
 
 permissions:
+  contents: read
   issues: write
 
 concurrency:
@@ -34,11 +35,13 @@ jobs:
               "bug": { color: "d73a4a", description: "Something isn't working" },
               "enhancement": { color: "a2eeef", description: "New feature or request" },
               "needs-info": { color: "d93f0b", description: "缺少版本号、复现步骤或关键诊断信息" },
+              "stale-version": { color: "fbca04", description: "反馈版本落后于最新正式版，需升级复测" },
               "platform:windows": { color: "0078d4", description: "Windows 桌面端" },
               "platform:macos": { color: "1d1d1f", description: "macOS 桌面端" },
               "platform:linux": { color: "fcc624", description: "Linux 桌面端" },
               "platform:android": { color: "2da44e", description: "Android 手机 / 平板触屏端" },
               "platform:android-tv": { color: "3ddc84", description: "Android TV 电视 / 投影端" },
+              "platform:ios": { color: "007aff", description: "iOS / iPadOS 移动端" },
               "mode:douyin": { color: "fe2c55", description: "抖音模式" },
               "mode:hongguo": { color: "ff5722", description: "红果短剧模式" },
               "mode:tiktok": { color: "25f4ee", description: "TikTok 模式" },
@@ -51,6 +54,10 @@ jobs:
               "mode:ximalaya": { color: "f86442", description: "喜马拉雅听书 / 播客模式" },
               "mode:plugin": { color: "8b5cf6", description: "插件市场与扩展插件" },
               "area:window": { color: "5319e7", description: "小窗 / 分屏 / 多窗口" },
+              "lane:isolated-mode": { color: "1d76db", description: "单模式协议或界面修复车道，适合并行处理" },
+              "lane:media-win": { color: "b60205", description: "Windows 媒体播放、解码或回环代理车道" },
+              "lane:android-tv": { color: "0e8a16", description: "Android / Android TV 客户端与内核车道" },
+              "lane:feature": { color: "c5def5", description: "功能建议与新平台规划车道（与修 Bug 队列隔离）" },
             };
 
             const BUG_SECTIONS = new Set([
@@ -135,6 +142,46 @@ jobs:
               return (s || "").replace(/[\s\p{P}\p{S}]+/gu, "").toLowerCase();
             }
 
+            function parseSemver(val) {
+              const m = String(val || "").match(/\bv?(\d+)\.(\d+)\.(\d+)\b/i);
+              return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+            }
+
+            function compareSemver(a, b) {
+              for (let i = 0; i < 3; i++) {
+                if (a[i] !== b[i]) return a[i] - b[i];
+              }
+              return 0;
+            }
+
+            function cleanDiagnostics(val) {
+              if (!val) return "";
+              const stripped = val
+                .replace(/^\s*```[a-zA-Z0-9_-]*\s*\n?/, "")
+                .replace(/\n?\s*```\s*$/, "")
+                .trim();
+              if (/^(_No response_|无|暂无|没有|none|n\/a|略|-|\.)$/i.test(stripped)) {
+                return "";
+              }
+              return stripped;
+            }
+
+            const DIAG_REQUIRED_RE = /播放|黑屏|花屏|绿屏|白屏|卡死|卡顿|缓冲|转圈|停滞|定格|断流|加载不出|无法加载|音画|不同步|没声音|无声音|爆音|解码|硬解|软解|0xc00d|0x8000|osstatus|闪退|崩溃|无响应|登录失败|无法登录|扫码|二维码|风控|验证|403|412|回环|loopback|exoplayer|webview2|botguard/i;
+            const LAUNCH_FAIL_RE = /打不开|无法打开|无法启动|启动失败|启动闪退|打不开软件|点开没反应|点击运行没有反应|双击无反应|闪退.*启动|启动.*闪退/i;
+            const WIN_MEDIA_RE = /播放|黑屏|花屏|绿屏|白屏|卡死|卡顿|缓冲|停滞|定格|断流|音画|不同步|无声音|没声音|爆音|解码|硬解|软解|0xc00d|0x8000|media\s*foundation|d3d11|dxva|nvdec|hevc|回环|loopback|webview2|小窗|画中画|\bpip\b|全屏|闪退|崩溃|gpu|渲染|选流|延迟/i;
+            const WIN_NATIVE_RE = /0xc00d|media\s*foundation|webview2|d3d11/i;
+
+            function hasDiagnosticsEvidence(rawBody, parsedSections, isMobilePlatform) {
+              if (cleanDiagnostics(parsedSections["诊断信息"]).length >= 30) return true;
+              if (/https?:\/\/github\.com\/user-attachments\/files\/|https?:\/\/\S+\.(?:log|txt|zip)\b/i.test(rawBody)) return true;
+              const analysis = cleanDiagnostics(parsedSections["源码分析（选填）"] || parsedSections["源码分析"] || "");
+              if (analysis.length >= 30 && /[A-Za-z0-9_./-]+\.[A-Za-z0-9]+:\d+/.test(analysis)) return true;
+              if (isMobilePlatform && /<img\b|!\[[^\]]*\]\(/i.test(rawBody) && isFilled(parsedSections["系统版本和硬件"], 3)) {
+                return true;
+              }
+              return false;
+            }
+
             const allowedSections = detectAllowedSections(body, existingLabels);
             const sections = parseSections(body, allowedSections);
             const toAdd = new Set();
@@ -155,11 +202,17 @@ jobs:
             if (/Windows|\bwin\s*端|\bwin1[01]\b/i.test(sysField)) toAdd.add("platform:windows");
             if (/macOS|\bMac\s*(端|版|触屏|触控)/i.test(sysField)) toAdd.add("platform:macos");
             if (/Linux/i.test(sysField)) toAdd.add("platform:linux");
+            if (/(?<![A-Za-z])(?:iOS|iPadOS|iPhone|iPad)(?![A-Za-z])|苹果手机/i.test(sysField)) {
+              toAdd.add("platform:ios");
+            }
             if (/Android\s*TV|电视版|电视端|安卓\s*TV|机顶盒|投影仪|\bTV\s*(版|端|版本)/i.test(sysField)) {
               toAdd.add("platform:android-tv");
             }
             const nonTvSysField = sysField.replace(/Android\s*TV|安卓\s*TV/gi, " ");
-            if (/Android|安卓|平板|手机(端|版|使用时)/i.test(nonTvSysField)) {
+            const androidPlatformRe = toAdd.has("platform:ios")
+              ? /Android|安卓/i
+              : /Android|安卓|平板|手机(端|版|使用时)/i;
+            if (androidPlatformRe.test(nonTvSysField)) {
               toAdd.add("platform:android");
             }
 
@@ -183,16 +236,41 @@ jobs:
               toAdd.add("area:window");
             }
 
+            const effectiveLabels = new Set([...existingLabels, ...toAdd]);
+            const isAndroidPlatform = effectiveLabels.has("platform:android-tv") || effectiveLabels.has("platform:android");
+            const isMobilePlatform = isAndroidPlatform || effectiveLabels.has("platform:ios");
+            const hasWindows = effectiveLabels.has("platform:windows");
+            const bugText = `${title}\n${sections["实际发生了什么"] || ""}\n${sections["复现步骤"] || ""}`;
+
+            const existingLanes = [...existingLabels].filter(l => l.startsWith("lane:"));
+            if (existingLanes.length === 0) {
+              if (isEnhancement) {
+                toAdd.add("lane:feature");
+              } else if (isBug) {
+                const modeLabels = [...effectiveLabels].filter(l => l.startsWith("mode:"));
+                if (isAndroidPlatform && !(hasWindows && WIN_NATIVE_RE.test(bugText))) {
+                  toAdd.add("lane:android-tv");
+                } else if (hasWindows && WIN_MEDIA_RE.test(bugText)) {
+                  toAdd.add("lane:media-win");
+                } else if (modeLabels.length === 1) {
+                  toAdd.add("lane:isolated-mode");
+                }
+              }
+            }
+
             const missing = [];
             const compactTitle = title.replace(/\s+/g, "");
             if (compactTitle.length < 4 || /^(bug|mytv|douyin|help|问题|报错)$/i.test(compactTitle)) {
               missing.push("标题过于简略（请直接概括具体现象或建议）");
             }
 
+            const reportedVer = parseSemver(sections["应用版本"]);
             const isCollaborator = ["OWNER", "MEMBER", "COLLABORATOR"].includes(issue.author_association);
             if (!isCollaborator) {
               if (isBug) {
-                if (!isFilled(sections["应用版本"], 3)) missing.push("`应用版本`（在「设置 → 更新」页最上方查看）");
+                if (!isFilled(sections["应用版本"], 3) || !reportedVer) {
+                  missing.push("`应用版本`（请填写具体版本号，例如 `0.3.12`，在「设置 → 更新」页最上方查看）");
+                }
                 if (!isFilled(sections["复现步骤"], 6)) missing.push("`复现步骤`（从打开应用开始一步步写明如何触发）");
                 if (!isFilled(sections["实际发生了什么"], 4)) missing.push("`实际发生了什么`（报错原文请直接粘贴文字）");
                 const normTitle = normText(title);
@@ -202,6 +280,13 @@ jobs:
                   normText(sections["实际发生了什么"]) === normTitle
                 ) {
                   missing.push("`复现步骤` 与 `实际发生了什么` 不能仅重复标题，请补充具体操作步骤与实际现象");
+                }
+                if (!LAUNCH_FAIL_RE.test(bugText) && DIAG_REQUIRED_RE.test(bugText) && !hasDiagnosticsEvidence(body, sections, isMobilePlatform)) {
+                  if (isMobilePlatform) {
+                    missing.push("`诊断信息`（播放 / 闪退 / 登录类问题请在「设置 → 诊断信息」复制文本，或补充「系统版本和硬件」加报错截图）");
+                  } else {
+                    missing.push("`诊断信息`（播放 / 闪退 / 登录类问题请在「设置 → 更新（或 备份与关于）」点击「诊断信息 → 复制」粘贴全文，不要留空代码块）");
+                  }
                 }
               } else if (isEnhancement) {
                 if (!isFilled(sections["什么场景下需要它"], 4)) missing.push("`什么场景下需要它`");
@@ -215,7 +300,91 @@ jobs:
               toAdd.add("needs-info");
             }
 
-            const newLabels = [...toAdd].filter(l => !existingLabels.has(l));
+            let staleInfo = null;
+            let releaseLookupOK = false;
+            if (!isCollaborator && isBug && reportedVer) {
+              try {
+                const { data: rawReleases } = await github.rest.repos.listReleases({
+                  owner,
+                  repo,
+                  per_page: 10,
+                });
+                releaseLookupOK = true;
+                const allStableReleases = (rawReleases || [])
+                  .filter(r => !r.draft && !r.prerelease)
+                  .map(r => ({
+                    tag: r.tag_name || "",
+                    url: r.html_url || "",
+                    body: r.body || "",
+                    ver: parseSemver(r.tag_name || r.name || ""),
+                    isMobile: /^mobile-v/i.test(r.tag_name || ""),
+                  }))
+                  .filter(r => r.ver !== null)
+                  .sort((a, b) => compareSemver(b.ver, a.ver));
+
+                const mobileReleases = allStableReleases.filter(r => r.isMobile);
+                const desktopReleases = allStableReleases.filter(r => !r.isMobile);
+                const stableReleases = isMobilePlatform
+                  ? (mobileReleases.length > 0 ? mobileReleases : desktopReleases)
+                  : desktopReleases;
+
+                const latest = stableReleases[0];
+                if (latest && compareSemver(reportedVer, latest.ver) < 0 && !existingLabels.has("fixed-in-main")) {
+                  toAdd.add("stale-version");
+                  const newer = stableReleases
+                    .filter(r => compareSemver(reportedVer, r.ver) < 0)
+                    .slice(0, 5);
+                  const filterPatterns = [];
+                  const labelHints = {
+                    "mode:douyin": /抖音|douyin/i,
+                    "mode:hongguo": /红果|hongguo/i,
+                    "mode:tiktok": /tiktok/i,
+                    "mode:bili": /b站|哔哩|bili/i,
+                    "mode:youtube": /youtube|yt|botguard|sabr/i,
+                    "mode:renren": /人人|renren/i,
+                    "mode:mytv": /mytv|tvbox|影视/i,
+                    "mode:fanqie": /番茄|fanqie/i,
+                    "mode:live": /直播|mylive|虎牙|斗鱼/i,
+                    "mode:ximalaya": /喜马拉雅|ximalaya/i,
+                    "mode:plugin": /插件|plugin|懂片帝|电台/i,
+                    "platform:windows": /windows|\bwin\b|webview2|回环|media foundation/i,
+                    "platform:macos": /macos|\bmac\b|钥匙串/i,
+                    "platform:android-tv": /android|tv|电视|盒子/i,
+                    "platform:android": /android|安卓|手机|平板/i,
+                    "platform:ios": /ios|iphone|ipad|苹果/i,
+                    "area:window": /小窗|画中画|pip|分屏|窗口/i,
+                  };
+                  for (const [lbl, pat] of Object.entries(labelHints)) {
+                    if (effectiveLabels.has(lbl)) filterPatterns.push(pat);
+                  }
+                  const matchedBullets = [];
+                  const fallbackBullets = [];
+                  for (const rel of newer) {
+                    for (const rawLine of rel.body.split(/\r?\n/)) {
+                      const bm = rawLine.match(/^\s*[-*]\s+(.+?)\s*$/);
+                      if (!bm) continue;
+                      const item = `\`${rel.tag}\` ${bm[1].trim()}`;
+                      if (rel === latest && fallbackBullets.length < 3) {
+                        fallbackBullets.push(item);
+                      }
+                      if (filterPatterns.length > 0 && filterPatterns.some(p => p.test(bm[1]))) {
+                        if (matchedBullets.length < 5) matchedBullets.push(item);
+                      }
+                    }
+                  }
+                  staleInfo = {
+                    reported: reportedVer.join("."),
+                    latestTag: latest.tag || `v${latest.ver.join(".")}`,
+                    latestUrl: latest.url,
+                    highlights: matchedBullets.length > 0 ? matchedBullets : fallbackBullets,
+                  };
+                }
+              } catch (_) {}
+            }
+
+            const PROTECTED_OPS_LABELS = new Set(["bot:working", "fixed-in-main"]);
+
+            const newLabels = [...toAdd].filter(l => !existingLabels.has(l) && !PROTECTED_OPS_LABELS.has(l));
             if (newLabels.length > 0) {
               for (const name of newLabels) {
                 const def = labelDefs[name];
@@ -242,15 +411,24 @@ jobs:
               });
             }
 
-            if (missing.length === 0 && existingLabels.has("needs-info")) {
+            async function safeRemoveLabel(name) {
+              if (PROTECTED_OPS_LABELS.has(name) || !existingLabels.has(name)) return;
               try {
                 await github.rest.issues.removeLabel({
                   owner,
                   repo,
                   issue_number: number,
-                  name: "needs-info",
+                  name,
                 });
               } catch (_) {}
+            }
+
+            if (missing.length === 0) {
+              await safeRemoveLabel("needs-info");
+            }
+
+            if (!isBug || isCollaborator || (releaseLookupOK && !staleInfo)) {
+              await safeRemoveLabel("stale-version");
             }
 
             const comments = await github.paginate(github.rest.issues.listComments, {
@@ -261,15 +439,30 @@ jobs:
             });
             const prev = comments.find(c => (c.body || "").includes(marker));
 
-            if (missing.length > 0) {
-              const note = [
-                marker,
-                "你好，当前 issue 缺少定位所需的必填信息，已自动标记为 `needs-info`：",
-                "",
-                ...missing.map(m => `- ${m}`),
-                "",
-                "请直接点右上角编辑补充完整（参见 `CONTRIBUTING.md`），补充后标签会自动移除。",
-              ].join("\n");
+            if (missing.length > 0 || staleInfo) {
+              const parts = [marker];
+              if (staleInfo) {
+                const verLink = staleInfo.latestUrl
+                  ? `[${staleInfo.latestTag}](${staleInfo.latestUrl})`
+                  : `\`${staleInfo.latestTag}\``;
+                parts.push(
+                  `当前填写的版本 \`${staleInfo.reported}\` 落后于最新正式版 ${verLink}，已自动标记为 \`stale-version\`。请先升级到最新版本复测；若新版仍复现，请点右上角编辑把「应用版本」更新为新版并补充新版日志，标签会自动移除。`
+                );
+                if (staleInfo.highlights.length > 0) {
+                  parts.push("", "近期版本相关变动：", ...staleInfo.highlights.map(h => `- ${h}`));
+                }
+              }
+              if (missing.length > 0) {
+                if (staleInfo) parts.push("");
+                parts.push(
+                  "当前 issue 缺少定位所需的必填信息，已自动标记为 `needs-info`：",
+                  "",
+                  ...missing.map(m => `- ${m}`),
+                  "",
+                  "请直接点右上角编辑补充完整（参见 `CONTRIBUTING.md`），补充后标签会自动移除。"
+                );
+              }
+              const note = parts.join("\n");
               if (prev) {
                 if (prev.body !== note) {
                   await github.rest.issues.updateComment({
@@ -288,7 +481,7 @@ jobs:
                 });
               }
             } else if (prev) {
-              const resolved = `${marker}\n必填信息已补充完整，已移除 \`needs-info\` 标记。`;
+              const resolved = `${marker}\n必填信息与版本核验已通过，已自动移除待补充 / 旧版本标记。`;
               if (prev.body !== resolved) {
                 await github.rest.issues.updateComment({
                   owner,

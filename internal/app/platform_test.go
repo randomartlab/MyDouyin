@@ -719,10 +719,15 @@ func TestTikTokLogoutClearsWebCookiesAndPreventsResurrection(t *testing.T) {
 		{Name: "sessionid", Value: "logout_wv_sess", Domain: ".tiktok.com", Path: "/"},
 		{Name: "tt_chain_token", Value: "logout_chain", Domain: "www.tiktok.com", Path: "/"},
 	}
+	var read chan struct{} // closed by the next read of the jar, held by mu
 	oldRead, oldDel := overseasCookies, deleteOverseasCookie
 	overseasCookies = func(*mygo.Session, string) ([]mygo.Cookie, error) {
 		mu.Lock()
 		defer mu.Unlock()
+		if read != nil {
+			close(read)
+			read = nil
+		}
 		return append([]mygo.Cookie(nil), webJar...), nil
 	}
 	deleteOverseasCookie = func(_ mygo.CookiesModule, target mygo.Cookie) error {
@@ -769,7 +774,18 @@ func TestTikTokLogoutClearsWebCookiesAndPreventsResurrection(t *testing.T) {
 	a := withRoots(&app{pages: []*page{feed}, posted: make(chan func(), 8)})
 	a.tt, a.mode = c2, modeTikTok
 	a.ttWeb.a = a
+	// The restore reads the jar in the background: wait for that read, so
+	// the cleanup's restoring the hook comes after it.
+	restored := make(chan struct{})
+	mu.Lock()
+	read = restored
+	mu.Unlock()
 	a.startTikTokLogin()
+	select {
+	case <-restored:
+	case <-time.After(5 * time.Second):
+		t.Fatal("startTikTokLogin never read the WebView's cookies")
+	}
 	time.Sleep(50 * time.Millisecond)
 	for len(a.posted) > 0 {
 		(<-a.posted)()

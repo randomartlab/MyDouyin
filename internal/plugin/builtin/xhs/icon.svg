@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="64 64 896 896" width="1024" height="1024">
+  <defs>
+    <clipPath id="sqClip">
+      <rect x="64" y="64" width="896" height="896" rx="206" />
+    </clipPath>
+
+    <!-- Cool porcelain silver-white backdrop matching MyYouTube, MyCCTV, MyBili & MyXimalaya -->
+    <linearGradient id="bgGrad" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#D7E0EC" />
+      <stop offset="44%" stop-color="#EEF2F8" />
+      <stop offset="100%" stop-color="#DCE4F0" />
+    </linearGradient>
+
+    <linearGradient id="sqRim" x1="0.2" y1="0" x2="0.8" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.95" />
+      <stop offset="100%" stop-color="#94A3B8" stop-opacity="0.55" />
+    </linearGradient>
+
+    <!-- Elevated sculpted pure-white cushion matching MyCCTV & MyYouTube -->
+    <linearGradient id="cushionFill" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="76%" stop-color="#FCFDFE" />
+      <stop offset="100%" stop-color="#F2F6FC" />
+    </linearGradient>
+
+    <!-- Signature Xiaohongshu crimson-rose gradient (userSpaceOnUse so orthogonal strokes render cleanly) -->
+    <linearGradient id="xhsRed" gradientUnits="userSpaceOnUse" x1="230" y1="414" x2="794" y2="614">
+      <stop offset="0%" stop-color="#FF526A" />
+      <stop offset="50%" stop-color="#FF2442" />
+      <stop offset="100%" stop-color="#DF102C" />
+    </linearGradient>
+
+    <filter id="cushionShadow" filterUnits="userSpaceOnUse" x="64" y="64" width="896" height="896">
+      <feDropShadow dx="0" dy="22" stdDeviation="26" flood-color="#0F172A" flood-opacity="0.16" />
+      <feDropShadow dx="0" dy="4" stdDeviation="8" flood-color="#0F172A" flood-opacity="0.08" />
+    </filter>
+
+    <filter id="redShadow" filterUnits="userSpaceOnUse" x="64" y="64" width="896" height="896">
+      <feDropShadow dx="0" dy="10" stdDeviation="11" flood-color="#E11D48" flood-opacity="0.28" />
+    </filter>
+  </defs>
+
+  <g clip-path="url(#sqClip)">
+    <rect x="64" y="64" width="896" height="896" fill="url(#bgGrad)" />
+
+    <!-- Elevated white rounded cushion matching MyCCTV & MyYouTube -->
+    <g filter="url(#cushionShadow)">
+      <rect x="136" y="252" width="752" height="520" rx="148" fill="url(#cushionFill)" stroke="#FFFFFF" stroke-width="3" />
+    </g>
+
+    <!-- Pure geometric rounded vector logotype "小红书" (font-independent, optically centered at 512,512) -->
+    <g filter="url(#redShadow)" fill="none" stroke="url(#xhsRed)" stroke-linecap="round" stroke-linejoin="round">
+      <!-- 小 (x=246..382, center=314) -->
+      <path d="M 316 420 L 316 584 C 316 600 305 606 286 602" stroke-width="35" />
+      <path d="M 264 476 L 246 556" stroke-width="33" />
+      <path d="M 366 476 L 384 556" stroke-width="33" />
+
+      <!-- 红 (x=426..596) -->
+      <!-- Left radical 纟: authentic two-stroke 撇折 shoulder + bottom 提 -->
+      <path d="M 462 422 L 426 476 L 470 476" stroke-width="29" />
+      <path d="M 480 450 L 428 534 L 480 528" stroke-width="29" />
+      <path d="M 426 592 L 482 578" stroke-width="29" />
+      <!-- Right component 工 -->
+      <path d="M 514 452 L 590 452" stroke-width="33" />
+      <path d="M 552 452 L 552 592" stroke-width="33" />
+      <path d="M 506 592 L 598 592" stroke-width="33" />
+
+      <!-- 书 (x=632..780) -->
+      <path d="M 646 462 L 748 462 L 748 518" stroke-width="32" />
+      <path d="M 632 518 L 778 518 L 778 584 C 778 599 768 605 750 601" stroke-width="32" />
+      <path d="M 698 418 L 698 608" stroke-width="34" />
+      <circle cx="772" cy="430" r="16" fill="url(#xhsRed)" stroke="none" />
+    </g>
+  </g>
+
+  <rect x="66.5" y="66.5" width="891" height="891" rx="203.5" fill="none" stroke="url(#sqRim)" stroke-width="5" />
+</svg>

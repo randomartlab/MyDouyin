@@ -54,15 +54,27 @@ var livePageRules = sync.OnceValues(func() (*mygo.ContentRules, error) {
 	]`)
 })
 
-func (chat *liveRoomView) closeWeb() {
-	chat.webGen++
-	if chat.webIdle != nil {
-		chat.webIdle.Stop()
-		chat.webIdle = nil
+// liveWebPage is a hidden live.douyin.com/<webRID> page. The guest reader keeps
+// it open; a write opens it signed in and closes it webIdle after its last use.
+// alive reports whether its owner still holds it.
+type liveWebPage struct {
+	webRID  string
+	alive   func() bool
+	view    *mygo.WebView
+	webIdle *time.Timer
+	webGen  int
+	webBusy int
+}
+
+func (wp *liveWebPage) closeWeb() {
+	wp.webGen++
+	if wp.webIdle != nil {
+		wp.webIdle.Stop()
+		wp.webIdle = nil
 	}
-	if chat.view != nil {
-		chat.view.Destroy()
-		chat.view = nil
+	if wp.view != nil {
+		wp.view.Destroy()
+		wp.view = nil
 	}
 }
 
@@ -305,8 +317,49 @@ func (a *app) readGuestLiveRoomWebView(ctx context.Context, chat *liveRoomView) 
 	})
 }
 
+// liveSendDouyinChat posts text to the Douyin room webRID from MyLive through
+// the signed-in room page, as the Douyin mode's live room does. MyLive keeps
+// one such page: a send to another room replaces it once it is idle.
+func (a *app) liveSendDouyinChat(ctx context.Context, l *liveApp, webRID, text string) (dy.LiveMessage, error) {
+	v, err := a.c.LiveRoom(ctx, webRID)
+	if err != nil {
+		return dy.LiveMessage{}, err
+	}
+	var wp *liveWebPage
+	busy := false
+	a.call(func() {
+		if a.ml != l {
+			return
+		}
+		if old := l.dyChat; old == nil || old.webRID != webRID {
+			if busy = old != nil && old.webBusy > 0; busy {
+				return
+			}
+			if old != nil {
+				old.closeWeb()
+			}
+			page := &liveWebPage{webRID: webRID}
+			page.alive = func() bool { return a.ml == l && l.dyChat == page }
+			l.dyChat = page
+		}
+		wp = l.dyChat
+	})
+	if busy {
+		return dy.LiveMessage{}, errors.New("另一个抖音直播间的弹幕还在发送，请稍后再试")
+	}
+	if wp == nil {
+		return dy.LiveMessage{}, errors.New("直播间暂时无法载入，请稍后再试")
+	}
+	eval, done, err := a.liveWritePage(ctx, wp, false)
+	if err != nil {
+		return dy.LiveMessage{}, err
+	}
+	defer done()
+	return dy.SendLiveComment(ctx, eval, *v.Live, text)
+}
+
 // Open the signed-in room page only while a write or a gift lookup needs it.
-func (a *app) liveWritePage(ctx context.Context, chat *liveRoomView, gifts bool) (func(context.Context, string) (any, error), func(), error) {
+func (a *app) liveWritePage(ctx context.Context, wp *liveWebPage, gifts bool) (func(context.Context, string) (any, error), func(), error) {
 	unavailable := errors.New("直播间暂时无法载入，请稍后再试")
 	rules, err := livePageRules()
 	if err != nil {
@@ -314,41 +367,41 @@ func (a *app) liveWritePage(ctx context.Context, chat *liveRoomView, gifts bool)
 	}
 	var page *mygo.Page
 	a.call(func() {
-		if a.liveChat != chat || ctx.Err() != nil {
+		if !wp.alive() || a.win == nil || ctx.Err() != nil {
 			return
 		}
-		if chat.view == nil {
-			chat.view, err = a.win.NewWebView(mygo.WebViewOptions{URL: liveRoomURL(chat.room.WebRID), Page: mygo.PageOptions{
+		if wp.view == nil {
+			wp.view, err = a.win.NewWebView(mygo.WebViewOptions{URL: liveRoomURL(wp.webRID), Page: mygo.PageOptions{
 				Untrusted: true, UserAgentSuffix: safariUA, ContentRules: []*mygo.ContentRules{rules},
 				Session: a.web.session.Load(), // the account in use's login
 			}})
 			if err != nil {
 				return
 			}
-			chat.view.Page().SetAudioMuted(true)
+			wp.view.Page().SetAudioMuted(true)
 		}
-		chat.webGen++
-		if chat.webIdle != nil {
-			chat.webIdle.Stop()
-			chat.webIdle = nil
+		wp.webGen++
+		if wp.webIdle != nil {
+			wp.webIdle.Stop()
+			wp.webIdle = nil
 		}
-		chat.webBusy++
-		page = chat.view.Page()
+		wp.webBusy++
+		page = wp.view.Page()
 	})
 	if page == nil {
 		return nil, nil, unavailable
 	}
 	done := func() {
 		a.post(func() {
-			chat.webBusy--
-			if a.liveChat != chat || chat.webBusy != 0 {
+			wp.webBusy--
+			if !wp.alive() || wp.webBusy != 0 {
 				return
 			}
-			generation := chat.webGen
-			chat.webIdle = time.AfterFunc(webIdle, func() {
+			generation := wp.webGen
+			wp.webIdle = time.AfterFunc(webIdle, func() {
 				a.post(func() {
-					if a.liveChat == chat && chat.webGen == generation && chat.webBusy == 0 {
-						chat.closeWeb()
+					if wp.alive() && wp.webGen == generation && wp.webBusy == 0 {
+						wp.closeWeb()
 					}
 				})
 			})
@@ -356,7 +409,7 @@ func (a *app) liveWritePage(ctx context.Context, chat *liveRoomView, gifts bool)
 	}
 	ready, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
-	check := `return location.origin === 'https://live.douyin.com' && location.pathname === ` + strconv.Quote("/"+chat.room.WebRID) +
+	check := `return location.origin === 'https://live.douyin.com' && location.pathname === ` + strconv.Quote("/"+wp.webRID) +
 		` && document.readyState === 'complete' && typeof window.bdms === 'object'`
 	if gifts {
 		check += ` && !!document.querySelector('[data-e2e="gifts-container"] .gift_item_gift_bar')`

@@ -12,6 +12,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"douyin/internal/bili"
+	"douyin/internal/plugin"
 )
 
 var updateContract = flag.Bool("update-contract", false, "rewrite testdata/contract_fixtures.json from Go wire types")
@@ -43,10 +46,17 @@ func contractFixtures() map[string]any {
 	settings := defaultSettings
 	settings.DanmakuBlock = []string{"剧透"}
 	settings.PreferredQuality = "1080P"
-	settings.HideDouyinPicks = true
+	settings.BiliAudioQuality = "flac"
+	settings.YouTubeQuality = 1440
+	settings.DefaultSpeed = 2.5
+	settings.HiddenDouyinChannels = []string{"picks"}
+	settings.HiddenDouyinPickTabs = []int{0}
+	settings.HideDouyinHot = true
 	settings.HiddenModes = []Mode{ModeTikTok}
 	settings.NewModesDisabled = true
 	settings.KnownModes = append([]Mode(nil), AllModes...)
+	settings.TapToPause = TapToPauseSingle
+	settings.BackgroundPlayback = true
 	return map[string]any{
 		"startCoreConfig": Config{
 			DeviceID:        "android-tv-uuid",
@@ -69,6 +79,17 @@ func contractFixtures() map[string]any {
 				Code:    "need_login",
 				Message: "需要登录哔哩哔哩后查看动态",
 				Action:  ActionLogin,
+			},
+		},
+		"errorVerifyBody": map[string]any{
+			"error": Error{
+				Code:    "need_verify",
+				Message: "抖音要求先完成验证",
+				Action:  ActionCompanion,
+				Verify: &VerifyChallenge{
+					PageURL:  "https://www.douyin.com/user/self",
+					ProbeURL: "https://www.douyin.com/aweme/v1/web/comment/list/reply/?device_platform=webapp&aid=6383&channel=channel_pc_web&item_id=1&comment_id=2&cut_version=1&cursor=0&count=20&item_type=0",
+				},
 			},
 		},
 		"modeInfo": ModeInfo{
@@ -100,11 +121,41 @@ func contractFixtures() map[string]any {
 				},
 			},
 		},
+		"pluginModeInfo": ModeInfo{
+			ID:           "notes",
+			Name:         "MyNotes",
+			Label:        "笔记",
+			Group:        plugin.GroupVideoCommunity,
+			AccentColor:  "#FF2442",
+			Ready:        true,
+			Capabilities: []string{"catalog", "detail", "comments", "interact"},
+			IconURL:      "/api/v1/modes/notes/icon",
+			IsPlugin:     true,
+			Layout:       plugin.LayoutWaterfall,
+		},
 		"mediaCard": card,
 		"channelsResponse": map[string]any{
 			"channels": []ChannelTab{
 				{ID: "discover", Title: "发现", Kind: "shelves"},
 				{ID: "live", Title: "直播", Kind: "live"},
+			},
+			"all": []ChannelTab{
+				{ID: "discover", Title: "发现", Kind: "shelves"},
+				{ID: "picks", Title: "精选", Kind: "grid"},
+				{ID: "live", Title: "直播", Kind: "live"},
+			},
+		},
+		"dmInbox": DMInbox{Conversations: []DMConversation{
+			{ID: "0:1:111:222", Name: "小明", Avatar: "http://127.0.0.1:43210/api/v1/image?source=douyin&url=a", LastText: "看这个", LastAt: 1765764000000, Unread: 2},
+			{ID: "group-1", Name: "家人群", Group: true, LastText: "妈妈：吃饭了", LastAt: 1765763000000},
+		}},
+		"dmThread": DMThread{
+			Conversation: DMConversation{ID: "0:1:111:222", Name: "小明", LastText: "看这个", LastAt: 1765764000000},
+			Messages: []DMMessage{
+				{Kind: "text", Text: "在吗", At: 1765763900000},
+				{Kind: "text", Mine: true, Text: "在", At: 1765763950000},
+				{Kind: "share", Text: "看这个", At: 1765764000000, Share: &MediaCard{Source: ModeDouyin, ID: "v42", Title: "猫猫视频", Aspect: Aspect9x16, IsVertical: true}},
+				{Kind: "tip", Text: "对方回复或关注你之前，只能发送一条文字消息", At: 1765764001000},
 			},
 		},
 		"feedPage": FeedPage{
@@ -130,6 +181,14 @@ func contractFixtures() map[string]any {
 			NextCursor: "",
 			HasMore:    false,
 		},
+		"dynamicDetail": Detail{
+			Card: MediaCard{ID: "dyn:202", Source: ModeBili, Title: "图文标题"},
+			PostBody: &bili.PostBody{Title: "图文标题", Images: []string{"https://example.com/post.jpg"}, Blocks: []bili.PostBlock{
+				{Kind: "heading", Runs: []bili.PostRun{{Text: "第一节"}}},
+				{Kind: "image", Ratio: 1.5},
+				{Kind: "quote", Runs: []bili.PostRun{{Text: "来源", URL: "https://example.com/"}}},
+			}},
+		},
 		"detail": Detail{
 			Card:        card,
 			Description: "剧情简介",
@@ -142,7 +201,7 @@ func contractFixtures() map[string]any {
 					ID:   "route-0",
 					Name: "主线路",
 					Episodes: []Episode{
-						{Index: 0, ID: "ep1", Title: "第1集", Ref: 1001, DurationSec: 2700, URL: "", Extra: map[string]any{}},
+						{Index: 0, ID: "ep1", Title: "第1集", Ref: 1001, DurationSec: 2700, URL: "", Extra: map[string]any{}, Watched: true},
 					},
 				},
 			},
@@ -162,6 +221,8 @@ func contractFixtures() map[string]any {
 			EpisodeIndex: 0,
 			EpisodeID:    "",
 			Quality:      "",
+			AudioQuality: "30280",
+			AudioTrack:   "ja.3",
 			Extra:        map[string]any{},
 		},
 		"playSession": PlaySession{
@@ -187,8 +248,11 @@ func contractFixtures() map[string]any {
 			SkipIntroSec:      0,
 			SkipOutroSec:      0,
 			Qualities:         []Quality{{ID: "80", Label: "1080P 高清", Active: true}},
-			Routes:            []RouteRef{{ID: "route-0", Name: "主线路", Active: true}},
+			AudioQualities:    []Quality{{ID: "30251", Label: "Hi-Res 无损"}, {ID: "30280", Label: "高音质 192K", Active: true}},
+			AudioTracks:       []Quality{{ID: "ja.3", Label: "日本語（原声）", Active: true}, {ID: "en.4", Label: "English"}},
+			Routes:            []RouteRef{{ID: "route-0", Name: "主线路", Active: true}, {ID: "season", Name: "合集", Episodes: []Episode{{Index: 0, ID: "BV1", Title: "合集第一个"}}}},
 			Episodes:          []Episode{},
+			Chapters:          []Chapter{{Title: "正文", StartSec: 15, EndSec: 90, Cover: "https://example.com/chapter.jpg"}},
 			Subtitles: []Subtitle{
 				{ID: "zh-en", Label: "中英双语", Lang: "zh-Hans", URL: "http://127.0.0.1:43210/api/v1/subtitle?id=1", Format: "vtt", Bilingual: true},
 			},
@@ -199,16 +263,30 @@ func contractFixtures() map[string]any {
 				WSEndpoint: "",
 			},
 			Actions: PlayActions{
-				CanLike:      true,
-				Liked:        false,
-				CanCollect:   true,
-				Collected:    false,
-				CanFollow:    true,
-				Followed:     false,
-				LikeCount:    1234,
-				CommentCount: 56,
+				CanLike:       true,
+				Liked:         false,
+				CanCollect:    true,
+				Collected:     false,
+				CanFollow:     true,
+				Followed:      false,
+				Coined:        false,
+				LikeCount:     1234,
+				CoinCount:     321,
+				FavoriteCount: 456,
+				ShareCount:    78,
+				CommentCount:  56,
 			},
-			NextCard: nil,
+			NextCard:            nil,
+			SeekPreviewEndpoint: "/api/v1/seek-preview?ep=0&id=BV1xx411c7mD&source=bili",
+		},
+		"seekPreview": SeekPreview{
+			Sheets:  []string{"http://127.0.0.1:43210/api/v1/image?source=bili&url=https%3A%2F%2Fi0.hdslb.com%2Fbfs%2Fvideoshot%2F1.jpg"},
+			Count:   3,
+			Cols:    10,
+			Rows:    10,
+			Width:   160,
+			Height:  90,
+			TimesMs: []int64{0, 4000, 8000},
 		},
 		"progressReport": ProgressReport{
 			SessionID:    "sess-1",
@@ -230,10 +308,36 @@ func contractFixtures() map[string]any {
 		},
 		"commentPage": CommentPage{
 			Items: []Comment{
-				{ID: "c1", Author: "观众", Avatar: "", Text: "不错", TimeText: "刚刚", LikeCount: 3, ReplyCount: 1},
+				{
+					ID: "c1", Author: "观众", Text: "不错", TimeText: "刚刚", Location: "广东", ReplyTo: "作者",
+					LikeCount: 3, Liked: true, ReplyCount: 1, Pinned: true, Level: 6, VIP: true, IsAuthor: true,
+					Images: []string{"https://example.com/comment.jpg"},
+					Segments: []CommentSegment{
+						{Kind: "text", Text: "不错"},
+						{Kind: "emote", Text: "[doge]", URL: "https://example.com/doge.png", Size: 2},
+					},
+					Replies: []CommentReply{{
+						ID: "r1", Author: "作者", Avatar: "https://example.com/avatar.jpg", ReplyTo: "观众",
+						Text: "谢谢", TimeText: "刚刚", Location: "浙江", LikeCount: 2,
+						Images:   []string{"https://example.com/reply.jpg"},
+						Segments: []CommentSegment{{Kind: "mention", Text: "@观众"}, {Kind: "text", Text: " 谢谢"}},
+					}},
+				},
 			},
 			NextCursor: "p2",
 			HasMore:    true,
+			Total:      26000,
+		},
+		"commentPostRequest": CommentPostRequest{ID: "BV1xx411c7mD", Text: "回复一下", ReplyID: "c1", ReplyToReplyID: "r1"},
+		"commentLikeRequest": CommentLikeRequest{ID: "BV1xx411c7mD", CommentID: "c1", Like: true},
+		"commentLikeResult":  map[string]bool{"liked": true},
+		"liveCommentRequest": LiveCommentRequest{Source: ModeLive, ID: "douyin:123456", Text: "主播好"},
+		"liveCommentResult":  LiveCommentResult{Item: DanmakuItem{Text: "主播好", User: "我", Mode: 1}},
+		"emotePanel": map[string]any{
+			"packages": []EmotePackage{
+				{ID: "1", Title: "小黄脸", Icon: "https://example.com/icon.png", Emotes: []Emote{{Text: "[doge]", URL: "https://example.com/doge.png"}}},
+				{ID: "4", Title: "颜文字", Text: true, Emotes: []Emote{{Text: "_(:з」∠)_"}}},
+			},
 		},
 		"searchResponse": map[string]any{
 			"sections": []SearchSection{
@@ -242,7 +346,7 @@ func contractFixtures() map[string]any {
 		},
 		"danmakuPage": map[string]any{
 			"items": []DanmakuItem{
-				{TimeSec: 1.5, Text: "前方高能", Color: "#ff0000", Mode: 5, Size: 25},
+				{TimeSec: 1.5, Text: "前方高能", Color: "#ff0000", Mode: 5, Size: 25, User: "观众A", Badge: "荣誉 8"},
 			},
 		},
 		"qrStart": QRStart{
@@ -261,7 +365,7 @@ func contractFixtures() map[string]any {
 			Account:  "",
 			Message:  "等待扫码",
 		},
-		"settings": settings,
+		"settings": settingsResponse{settings, []FilterOption{{Value: "", Label: "全部"}, {Value: "100000", Label: "公开课"}}},
 		"eventRemoteSearch": Event{
 			Type:    EvRemoteSearch,
 			Payload: map[string]any{"query": "三体", "mode": "all"},
@@ -302,6 +406,22 @@ func contractFixtures() map[string]any {
 			Path:  "/data/user/0/dev.margbug.mydouyin.tv/cache/core/update/1/mydouyin-tv-0.2.91-arm64-v8a.apk",
 			Error: "",
 		},
+		"pluginMarketResponse": map[string]any{
+			"plugins": []MarketPlugin{
+				{
+					ID: "dongpian", Label: "懂片帝", Description: "聚合影视与 AI 找片", Author: "MyDouyin Official",
+					Version: "0.2.0", InstalledVersion: "0.1.0", State: MarketUpdateAvailable, Group: "vod_drama",
+					AccentColor: "#6366F1", Capabilities: []string{"search", "ai_search"}, Tags: []string{"官方精选"},
+					Official: true, IconURL: "/api/v1/modes/dongpian/icon",
+				},
+				{ID: "radio", Label: "网络电台", Version: "0.1.0", State: MarketNotInstalled, Capabilities: []string{}, Tags: []string{}},
+			},
+		},
+		"aiSearchRequest": map[string]any{"prompt": "想看硬科幻"},
+		"aiSearchResponse": map[string]any{
+			"answer": "推荐《三体》",
+			"items":  []MediaCard{card},
+		},
 		"suggestResponse": map[string]any{
 			"suggestions": []string{"三体"},
 			"hot":         []string{"热门"},
@@ -310,17 +430,43 @@ func contractFixtures() map[string]any {
 		"historyResponse": map[string]any{
 			"items": []MediaCard{card},
 		},
+		"tvboxSearch": SearchSection{Source: ModeTVBox, Label: "影视", Items: []MediaCard{}, LocalType3: []string{"本机站"}, SkippedType3: []string{"伴侣站"}},
 		"tvboxSources": map[string]any{
 			"subscriptions": []tvboxSubView{{ID: "sub-1", Name: "主源", URL: "https://example.com/sub.json", Active: true}},
-			"disks":         []tvboxDiskView{},
+			"disks":         []tvboxDiskView{{ID: "d1", Name: "家里 NAS", Kind: "webdav", URL: "http://192.168.1.20:5005", Username: "admin", RootPath: "/影视"}},
 			"lives":         []tvboxLiveView{},
 			"activeSubId":   "sub-1",
 			"tmdbKey":       "",
-			"sites":         []tvboxSiteView{},
+			"sites":         []tvboxSiteView{{Key: "csp_Douban", Name: "豆瓣", Type: "3", Searchable: true, Active: true}},
 			"skippedType3":  []string{},
-			"engineUrl":     "",
+			"localType3":    []string{"本机站"},
+			"engineUrl":     "http://192.168.1.10:43221",
 			"filterAds":     true,
 		},
+		"addSourceRequest": TVSourceInput{Kind: "disk", Name: "家里 NAS", URL: "http://192.168.1.20:5005", Type: "webdav", Username: "admin", Password: "secret", Token: ""},
+		"downloadRequest": DownloadRequest{
+			Source: ModeBili, ID: "BV1xx411c7mD", Title: "标题", Subtitle: "第1集", Author: "UP主",
+			Cover: "https://example.com/cover.jpg", Aspect: "16:9", RouteID: "route-0", EpisodeIndex: 0,
+			EpisodeID: "ep1", Quality: "80", AudioQuality: "30280",
+		},
+		"downloadsResponse": DownloadList{Items: []DownloadItem{{
+			JobID: "dl-1", Source: ModeBili, ID: "BV1xx411c7mD", Title: "标题", Subtitle: "第1集", Author: "UP主",
+			Cover: "https://example.com/cover.jpg", Aspect: "16:9", EpisodeIndex: 0, EpisodeID: "ep1", Quality: "80",
+			MediaType: "video", StreamType: "progressive", Status: DownloadCompleted, Progress: 1,
+			BytesDone: 52428800, BytesTotal: 52428800,
+			FilePath:  "/data/user/0/dev.margbug.mydouyin.tv/files/core/downloads/dl-1.mp4",
+			FileURL:   "http://127.0.0.1:43210/api/v1/downloads/dl-1/file?token=abc",
+			CreatedAt: "2026-12-03T18:00:00Z", UpdatedAt: "2026-12-03T18:05:00Z",
+		}}},
+		"eventDownloadUpdated": Event{
+			Type: EvDownloadUpdated,
+			Payload: DownloadItem{
+				JobID: "dl-2", Source: ModeDouyin, ID: "7300000000000000001", Title: "短视频", MediaType: "video",
+				StreamType: "hls", Status: DownloadDownloading, Progress: 0.42, BytesDone: 4200, BytesTotal: 10000,
+				CreatedAt: "2026-12-03T18:00:00Z", UpdatedAt: "2026-12-03T18:01:00Z",
+			},
+		},
+		"companionSyncResult": syncResult{Files: 3, History: 42},
 		"diskListing": map[string]any{
 			"entries": []map[string]any{
 				{"id": "remote:d1:/a.mp4", "cover": "", "name": "a.mp4", "path": "/a.mp4", "isDir": false, "size": 1024, "isVideo": true, "url": ""},
@@ -333,10 +479,15 @@ func contractFixtures() map[string]any {
 		},
 		"authStatus": map[string]any{
 			"modes": map[Mode]AuthState{
-				ModeBili: {SignedIn: true, Account: "user1", CanQR: true, CanImport: false},
-				ModeLive: {SignedIn: false, Account: "", CanQR: false, CanImport: true},
+				ModeBili:    {SignedIn: true, Account: "user1", CanQR: true, CanImport: false},
+				ModeLive:    {SignedIn: false, Account: "", CanQR: false, CanImport: true},
+				ModeYouTube: {SignedIn: true, Account: "Alice", CanQR: true, MultiAccount: true},
 			},
 		},
+		"authAccounts": accountsResponse{Accounts: []SavedAccount{
+			{ID: "dev-a", Name: "Alice", Handle: "@alice", Avatar: "http://127.0.0.1:43210/api/v1/image?url=a", Active: true},
+			{ID: "dev-b", Name: "Bob"},
+		}},
 		"proxyUpdate": map[string]any{
 			"proxyUrl": "http://127.0.0.1:7890",
 		},
@@ -409,6 +560,26 @@ func contractFixtures() map[string]any {
 			Online:          false,
 			AppliedSnapshot: true,
 			LastSyncAt:      "2026-12-02T10:00:00Z",
+		},
+		"webdavView": WebDAVView{
+			URL:           "https://dav.jianguoyun.com/dav/MyDouyin/",
+			Dir:           "home",
+			User:          "me@example.com",
+			PasswordSet:   true,
+			PassphraseSet: true,
+		},
+		"webdavPatch": WebDAVPatch{
+			URL:        new("https://dav.jianguoyun.com/dav/MyDouyin/"),
+			Passphrase: new("correct horse"),
+		},
+		"webdavResult": WebDAVResult{Logins: 3},
+		"diagnosticsSnapshot": DiagnosticsSnapshot{
+			Report:    "MyDouyin 0.3.12-tv (312)\n设备  Dangbei B3\nAndroid 9  SDK=28",
+			Version:   "0.3.12",
+			Platform:  "Android TV",
+			OSDetail:  "Dangbei B3，Android 9",
+			Mode:      "红果短剧（MyHongguo）",
+			UpdatedAt: 1797177600000,
 		},
 	}
 }

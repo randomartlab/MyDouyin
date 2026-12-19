@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"hash/crc32"
 	"image"
 	"math"
 	"net/http"
@@ -499,6 +500,109 @@ func TestFQReaderBookmarksRoundTrip(t *testing.T) {
 	tt.Frame()
 	if len(a.fq.svc.ListBookmarks(fq.BuiltinSourceID, bookID)) != 0 {
 		t.Fatal("quick bookmark remove failed")
+	}
+}
+
+func newFQPageTurnReader(t *testing.T, mode string) (*app, *ui.Tester) {
+	t.Helper()
+	const book, item = "7200000000000000001", "7200000000000000101"
+	chapter := fqReaderHTMLChapter(book, item, "夜行", "作者", "月光", "", "", makeFQParagraphs(100, "正文"), nil)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, chapter)
+	}))
+	t.Cleanup(srv.Close)
+	a, tt := newFQTestApp(t, srv)
+	tt.SetSize(1280, 760)
+	a.switchMode(modeFanqie)
+	a.fqPageMode = mode
+	a.fqOpenChapter(fq.BuiltinSourceID, book, item, 1)
+	waitFQ(t, a, tt, func() bool { return a.fq.reader.chapter != nil }, "chapter load")
+	tt.Frame()
+	tt.Frame()
+	return a, tt
+}
+
+func TestFQReaderFontAndPageAnimationSettings(t *testing.T) {
+	a, tt := newFQPageTurnReader(t, fqPageModeDouble)
+	a.settingsFile = filepath.Join(t.TempDir(), "settings.json")
+	click := func(label string) {
+		t.Helper()
+		if err := tt.Click(label); err != nil {
+			t.Fatal(err)
+		}
+		tt.Frame()
+	}
+	a.openModeSettings(modeFanqie)
+	tt.Frame()
+	tt.Frame()
+	click("宋体")
+	click("淡入淡出")
+	if a.fqReaderFont != "song" || a.fqPageAnimation != "fade" {
+		t.Fatalf("settings selected %q/%q", a.fqReaderFont, a.fqPageAnimation)
+	}
+	a.settingsOpen = false
+	tt.Frame()
+	click("排版")
+	click("楷体")
+	click("滑动")
+	if err := a.flushSettings(); err != nil {
+		t.Fatal(err)
+	}
+	var restored app
+	restored.loadSettings(a.settingsFile)
+	if restored.fqReaderFont != "kai" || restored.fqPageAnimation != "slide" || restored.fqBodyFont(&a.fq.reader) == "" {
+		t.Fatalf("restored %q/%q", restored.fqReaderFont, restored.fqPageAnimation)
+	}
+	if restored.fqBodyFont(&fqReaderState{fontFamily: "chapter"}) != "chapter" {
+		t.Fatal("lost the chapter's glyph mapping")
+	}
+	click("恢复默认")
+	if err := a.flushSettings(); err != nil {
+		t.Fatal(err)
+	}
+	restored.loadSettings(a.settingsFile)
+	if restored.fqReaderFont != "" || restored.fqPageAnimation != "" {
+		t.Fatal("reset kept the reader font or animation")
+	}
+}
+
+func TestFQReaderPageAnimationFramesAndRapidTurns(t *testing.T) {
+	for _, mode := range []string{fqPageModePaged, fqPageModeDouble} {
+		t.Run(mode, func(t *testing.T) {
+			a, tt := newFQPageTurnReader(t, mode)
+			rd := &a.fq.reader
+			step := onOff(mode == fqPageModeDouble, 2, 1)
+			// Compare the actual body within a run, excluding the progress bars.
+			body := func() uint32 {
+				im := tt.Image()
+				return crc32.ChecksumIEEE(im.Pix[im.PixOffset(0, 120):im.PixOffset(0, 650)])
+			}
+			for _, effect := range []string{"", "fade", "slide"} {
+				a.fqPageAnimation = effect
+				tt.Frame()
+				tt.Advance(300 * time.Millisecond)
+				start, page := body(), rd.pageIdx
+				tt.Key(0, ui.KeyRight)
+				tt.Advance(50 * time.Millisecond)
+				mid := body()
+				tt.Advance(300 * time.Millisecond)
+				end := body()
+				if rd.pageIdx != page+step || mid == start || (mid == end) != (effect == "") {
+					t.Fatalf("%q page %d → %d, frames %x/%x/%x", effect, page, rd.pageIdx, start, mid, end)
+				}
+				tt.Key(0, ui.KeyRight)
+				tt.Key(0, ui.KeyRight)
+				tt.Key(0, ui.KeyLeft)
+				tt.Key(0, ui.KeyLeft)
+				if rd.pageIdx != page+step || rd.turnDir != -1 {
+					t.Fatalf("%q rapid turns ended at %d, dir %d", effect, rd.pageIdx, rd.turnDir)
+				}
+				tt.Advance(400 * time.Millisecond)
+				if body() != end {
+					t.Fatalf("%q did not settle back on the same page", effect)
+				}
+			}
+		})
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"slices"
+	"strings"
 	"testing"
 
 	"douyin/internal/sign"
@@ -217,5 +218,52 @@ func TestLiveRoomSignedRequestAndEndedDetection(t *testing.T) {
 	v, err = c.LiveRoom(context.Background(), "424242")
 	if !errors.Is(err, ErrLiveEnded) || v.Live == nil || !v.Live.Ended {
 		t.Fatalf("status=4: got v=%+v err=%v", v, err)
+	}
+}
+
+// #800: a room only the app plays (viewers on mic) is on air on the web but
+// has no stream_url there; its streams come from the app's reflow API.
+func TestLiveRoomFallsBackToAppStreamWhenWebHasNone(t *testing.T) {
+	const enter = `{"status_code":0,"data":{"room_status":0,
+		"user":{"sec_uid":"sec-user"},
+		"data":[{"id_str":"7719","status":2,"title":"连麦中","owner":{"id_str":"88","nickname":"笑笑","sec_uid":"sec-owner"}}]}}`
+	reflow := `{"status_code":0,"data":{"room":{"id_str":"7719","status":2,"title":"连麦中",
+		"owner":{"id_str":"88","nickname":"笑笑","sec_uid":"sec-owner","web_rid":""},
+		"stream_url":{"flv_pull_url":{"FULL_HD1":"http://pull.test/full.flv","SD1":"http://pull.test/sd.flv"},
+			"hls_pull_url_map":{"FULL_HD1":"http://pull.test/full.m3u8","SD1":"http://pull.test/sd.m3u8"},
+			"hls_pull_url":"http://pull.test/full.m3u8"}}}}`
+	var reflowReq *http.Request
+	c := &Client{
+		signer: sign.New(ua),
+		http: &http.Client{Transport: livePollTransport(func(req *http.Request) (*http.Response, error) {
+			body := enter
+			if req.URL.Host == "webcast.amemv.com" {
+				reflowReq, body = req, reflow
+			}
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader([]byte(body))), Header: make(http.Header)}, nil
+		})},
+	}
+	c.login.Store(&login{cookie: "ttwid=abc"})
+
+	v, err := c.LiveRoom(context.Background(), "424242")
+	if err != nil {
+		t.Fatalf("LiveRoom: %v", err)
+	}
+	if reflowReq == nil || reflowReq.URL.Path != "/webcast/room/reflow/info/" {
+		t.Fatalf("reflow not asked: %v", reflowReq)
+	}
+	if q := reflowReq.URL.Query(); q.Get("room_id") != "7719" || q.Get("sec_user_id") != "sec-owner" || reflowReq.Header.Get("User-Agent") != liveMobileUA {
+		t.Fatalf("reflow request = %v UA=%q", q, reflowReq.Header.Get("User-Agent"))
+	}
+	if v.Live == nil || v.Live.RoomID != "7719" || v.Live.WebRID != "424242" || v.Author != "笑笑" || len(v.Live.Streams) == 0 {
+		t.Fatalf("video = %+v live = %+v", v, v.Live)
+	}
+	if st := v.Live.Streams[0]; st.FLV == "" || st.URL == "" {
+		t.Fatalf("finest stream lacks FLV or HLS: %+v", st)
+	}
+
+	reflow = `{"status_code":0,"data":{"room":{"id_str":"7719","status":2}}}`
+	if _, err := c.LiveRoom(context.Background(), "424242"); err == nil || !strings.Contains(err.Error(), "app stream failed") {
+		t.Fatalf("no stream anywhere: err = %v", err)
 	}
 }

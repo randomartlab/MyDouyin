@@ -1106,6 +1106,70 @@ func TestRRQualityGatingVIPPreRollAndWebRestriction(t *testing.T) {
 	})
 }
 
+func TestRRSkipIntroOutro(t *testing.T) {
+	play := func(id, sid string) rr.Playback {
+		return rr.Playback{DramaID: id, EpisodeSID: sid, URL: "https://cdn.example/" + sid + ".mp4", OpeningLength: 82 * time.Second}
+	}
+	svc := &stubRRService{
+		dramaPageFn: func(_ context.Context, id, _ string, _ bool) (rr.DramaDetail, error) {
+			first := play(id, "a")
+			return rr.DramaDetail{Drama: rr.Drama{ID: id}, InitialPlay: &first,
+				Episodes: []rr.Episode{{SID: "a", EpisodeNo: 1}, {SID: "b", EpisodeNo: 2}}}, nil
+		},
+		resolvePlayFn: func(_ context.Context, id, sid, _ string, _ bool) (rr.Playback, error) {
+			return play(id, sid), nil
+		},
+	}
+	a, tt, opened := newRRTestApp(t, svc, nil)
+	a.switchMode(modeRenren)
+	d := rr.Drama{ID: "series", Title: "追剧"}
+	open := func(resume time.Duration) {
+		a.rrOpenDramaAt(d, "a", 1, resume)
+		waitRRPost(t, a, tt, func() bool { return a.rr.player.pl.vp != nil })
+	}
+	set := func(labels ...string) {
+		t.Helper()
+		bar, _ := tt.Find("进度")
+		tt.Move(bar.X+10, bar.Y+bar.H/2)
+		tt.Advance(5 * time.Second) // allow the stacked skip notices to clear the toolbar
+		tt.Frame()
+		for _, label := range append([]string{"片头片尾"}, labels...) {
+			if err := tt.Click(label); err != nil {
+				t.Fatalf("click %s: %v", label, err)
+			}
+			tt.Frame()
+		}
+	}
+	open(0)
+	opened.at(0).setPos(47 * time.Second)
+	tt.Frame()
+	set("片尾 90s", "以当前进度设为片头（0:47）")
+	open(0)
+	if got := opened.at(1).Position(); got != 47*time.Second {
+		t.Fatalf("reopened at %v, want saved intro instead of server length", got)
+	}
+	tt.Frame()
+	opened.at(1).setPos(44 * time.Minute)
+	waitRRPost(t, a, tt, func() bool { return a.rr.player.epIdx == 1 && a.rr.player.pl.vp != nil })
+	if got := opened.at(2).Position(); got != 47*time.Second {
+		t.Fatalf("next episode started at %v", got)
+	}
+	open(12 * time.Second)
+	if got := opened.at(3).Position(); got != 12*time.Second {
+		t.Fatalf("resume inside intro was overridden: %v", got)
+	}
+	set("使用平台片头时长（1:22）")
+	open(0)
+	if got := opened.at(4).Position(); got != 82*time.Second {
+		t.Fatalf("provider intro started at %v", got)
+	}
+	set("清除片头片尾设置")
+	open(0)
+	if got := opened.at(5).Position(); got != 0 {
+		t.Fatalf("cleared intro still active: %v", got)
+	}
+}
+
 func TestRREpisodeStepDanmakuCommentsAndCheckpoint(t *testing.T) {
 	t.Parallel()
 	svc := &stubRRService{
@@ -1639,7 +1703,7 @@ func TestRRSearchSharedQueryAndClear(t *testing.T) {
 	var searchMu sync.Mutex
 	var searched []string
 	sugStarted := make(chan struct{})
-	sugRelease := make(chan struct{})
+	sugCanceled := make(chan struct{})
 	var sugOnce sync.Once
 
 	svc := &stubRRService{
@@ -1651,10 +1715,13 @@ func TestRRSearchSharedQueryAndClear(t *testing.T) {
 				Items: []rr.Drama{{ID: "58458", Title: keyword + " 第一季"}},
 			}, nil
 		},
-		suggestFn: func(_ context.Context, prefix string) ([]string, error) {
+		suggestFn: func(ctx context.Context, prefix string) ([]string, error) {
 			if prefix == "黑镜" {
-				sugOnce.Do(func() { close(sugStarted) })
-				<-sugRelease
+				sugOnce.Do(func() {
+					close(sugStarted)
+					<-ctx.Done()
+					close(sugCanceled)
+				})
 				return []string{"黑镜第一季"}, nil
 			}
 			return nil, nil
@@ -1720,8 +1787,11 @@ func TestRRSearchSharedQueryAndClear(t *testing.T) {
 	if a.query != "" {
 		t.Fatalf("a.query after clear = %q, want empty", a.query)
 	}
-	close(sugRelease)
-	drainPost(t, a)
+	select {
+	case <-sugCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("clearing search did not cancel the pending request")
+	}
 	if err := tt.Click("搜索人人视频"); err != nil {
 		t.Fatalf("refocus Renren search after clear: %v", err)
 	}

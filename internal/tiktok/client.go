@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"douyin/internal/dy"
+	"douyin/internal/media"
 	ttsign "douyin/internal/sign/tiktok"
 )
 
@@ -142,13 +143,35 @@ func New() (*Client, error) {
 	c := &Client{baseURL: BaseURL}
 	tr := newTransport(c.proxyFor)
 	c.http = &http.Client{Timeout: 45 * time.Second, Transport: tr}
-	c.media = &http.Client{Transport: tr}
+	c.media = &http.Client{Transport: tr, CheckRedirect: keepTikTokCookie}
 	c.region.Store("US")
 	c.lang.Store("en")
 	if err := c.ReloadCookies(); err != nil && !errors.Is(err, os.ErrNotExist) && (errors.Is(err, ErrCookieStore) || !errors.Is(err, os.ErrPermission)) {
 		return c, err
 	}
 	return c, nil
+}
+
+// keepTikTokCookie follows up to 10 redirects, as Go does, and carries the
+// first request's Cookie to the next while every hop is a TikTok host and
+// the next goes over HTTPS. Go drops it on a hop to another host, and
+// www.tiktok.com's play address sends the player on to a CDN host, as
+// v16-webapp-prime.us.tiktok.com, that answers 403 without it (#1063).
+func keepTikTokCookie(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	ck := via[0].Header.Get("Cookie")
+	if ck == "" || req.URL.Scheme != "https" || !media.IsTikTokMediaHost(req.URL.Hostname()) {
+		return nil
+	}
+	for _, r := range via {
+		if !media.IsTikTokMediaHost(r.URL.Hostname()) {
+			return nil
+		}
+	}
+	req.Header.Set("Cookie", ck)
+	return nil
 }
 
 // SetBaseURLForTest overrides the API base URL in tests.

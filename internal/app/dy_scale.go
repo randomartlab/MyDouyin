@@ -3,7 +3,6 @@ package app
 import (
 	"fmt"
 	"math"
-	"sync"
 
 	"github.com/egoist/mygo/ui"
 )
@@ -23,7 +22,7 @@ const (
 
 const (
 	dyZoomMin  float32 = 1.0
-	dyZoomMax  float32 = 3.0
+	dyZoomMax  float32 = 4.0
 	dyZoomStep float32 = 0.1
 )
 
@@ -34,22 +33,15 @@ type dyZoomState struct {
 	dragX    float32
 	dragY    float32
 	dragging bool
+	crop     *dyCropState
 }
 
-var (
-	dyZoomMu     sync.Mutex
-	dyZoomStates = map[*app]*dyZoomState{}
-)
+func (a *app) dyZoom() *dyZoomState { return &a.zoomState }
 
-func (a *app) dyZoom() *dyZoomState {
-	dyZoomMu.Lock()
-	defer dyZoomMu.Unlock()
-	st := dyZoomStates[a]
-	if st == nil {
-		st = &dyZoomState{zoom: dyZoomMin}
-		dyZoomStates[a] = st
-	}
-	return st
+func (st *dyZoomState) pan(dx, dy float32) {
+	st.crop = nil
+	st.panX += dx
+	st.panY += dy
 }
 
 func (a *app) hasCustomZoom() bool {
@@ -64,55 +56,93 @@ func (a *app) effectiveVideoZoom() float32 {
 }
 
 func (a *app) resetVideoZoom() {
-	st := a.dyZoom()
-	st.zoom = dyZoomMin
-	st.panX, st.panY = 0, 0
-	st.dragging = false
+	a.zoomState = dyZoomState{zoom: dyZoomMin}
+	a.dyScale = dyScaleFit
 }
 
-func (a *app) setVideoZoom(z float32) {
-	st := a.dyZoom()
+// zoomTo zooms st to z, within dyZoomMin..dyZoomMax: back at the least
+// zoom, the picture is centered again.
+func (st *dyZoomState) zoomTo(z float32) {
+	st.crop = nil
 	z = max(dyZoomMin, min(dyZoomMax, z))
 	if z <= 1.01 {
 		z = dyZoomMin
 		st.panX, st.panY = 0, 0
-		if a.dyScale.option().zoom > 1 {
-			a.dyScale = dyScaleFit
-		}
 	}
 	st.zoom = float32(math.Round(float64(z)*100) / 100)
-	pct := int(math.Round(float64(st.zoom) * 100))
-	a.toast = fmt.Sprintf("画面缩放：%d%%", pct)
+}
+
+// level is st's zoom, 1 for one never zoomed.
+func (st *dyZoomState) level() float32 { return max(st.zoom, dyZoomMin) }
+
+// zoomed reports whether st shows the picture larger than its stage.
+func (st *dyZoomState) zoomed() bool { return st.zoom > 1.005 }
+
+// unzoom sets the picture back to its stage, centered, for a live room
+// entered or left (#933). 智能去黑边 stays on.
+func (st *dyZoomState) unzoom() {
+	st.zoom, st.panX, st.panY, st.dragging = dyZoomMin, 0, 0, false
+}
+
+func zoomToast(z float32) string {
+	return fmt.Sprintf("画面缩放：%d%%", int(math.Round(float64(z)*100)))
+}
+
+func (a *app) setVideoZoom(z float32) {
+	st := a.dyZoom()
+	st.zoomTo(z)
+	if !st.zoomed() && a.dyScale.option().zoom > 1 {
+		a.dyScale = dyScaleFit
+	}
+	a.toast = zoomToast(st.zoom)
+}
+
+// wheelZoom is the zoom z goes to for ev, a Ctrl/Cmd+Wheel turn or a
+// trackpad pinch (#484, #933), and whether ev is one: a gesture that
+// changes nothing, as a scroll's momentum, still is, and leaves z.
+func wheelZoom(ev ui.InputEvent, z float32) (float32, bool) {
+	switch ev.Kind {
+	case ui.InputZoom:
+		if ev.Scale <= 0 {
+			return z, false
+		}
+		return z * ev.Scale, true
+	case ui.InputScroll:
+		if ev.Mods&(ui.Ctrl|ui.Super) == 0 {
+			return z, false
+		}
+		if ev.Momentum || ev.DY == 0 {
+			return z, true
+		}
+		if ev.Precise {
+			return z - ev.DY/160, true
+		}
+		return z + onOff(ev.DY < 0, dyZoomStep, -dyZoomStep), true
+	default:
+		return z, false
+	}
 }
 
 // handleVideoZoomInput intercepts Ctrl/Cmd+Wheel and trackpad pinch gestures
 // over the Douyin/TikTok video stage so they zoom the video instead of stepping
 // to the previous/next feed item (#484).
 func (a *app) handleVideoZoomInput(ev ui.InputEvent) bool {
-	switch ev.Kind {
-	case ui.InputZoom:
-		if ev.Scale <= 0 {
-			return false
-		}
-		a.setVideoZoom(a.effectiveVideoZoom() * ev.Scale)
-		return true
-	case ui.InputScroll:
-		if ev.Mods&(ui.Ctrl|ui.Super) == 0 {
-			return false
-		}
-		if ev.Momentum || ev.DY == 0 {
-			return true
-		}
-		var delta float32
-		if ev.Precise {
-			delta = -ev.DY / 160
-		} else {
-			delta = onOff(ev.DY < 0, dyZoomStep, -dyZoomStep)
-		}
-		a.setVideoZoom(a.effectiveVideoZoom() + delta)
-		return true
-	default:
-		return false
+	z := a.effectiveVideoZoom()
+	next, ok := wheelZoom(ev, z)
+	if ok && next != z {
+		a.setVideoZoom(next)
+	}
+	return ok
+}
+
+// unzoomLiveRooms sets the picture back to its stage as s shows in place
+// of what showed, if either is a live room (#933): a zoom and pan fit the
+// room they were made in. A video keeps the zoom the one before had.
+func (a *app) unzoomLiveRooms(s *slot) {
+	was := a.zoomSlot
+	a.zoomSlot = s
+	if was != s && (was != nil && was.v.Live != nil || s != nil && s.v.Live != nil) {
+		a.dyZoom().unzoom()
 	}
 }
 
@@ -148,6 +178,9 @@ func (m dyScaleMode) isDefault() bool { return m == dyScaleFit }
 // to the stage bounds.
 func (a *app) renderStageVideo(c *ui.Context, vp videoPlayer, viewport ui.Element, radius float32) {
 	st := a.dyZoom()
+	if st.crop != nil && a.renderSmartCrop(c, vp, viewport, radius) {
+		return
+	}
 	zoom := a.effectiveVideoZoom()
 	renderScaledVideoWithPan(c, &a.mainVideo, vp, a.dyScale.fit(), zoom, &st.panX, &st.panY, viewport, radius)
 }
@@ -191,7 +224,7 @@ func renderScaledVideoWithPan(c *ui.Context, surface *nativeSurface, vp videoPla
 				*panY = max(-limitY, min(*panY, limitY))
 				ox, oy = *panX, *panY
 			}
-			el.Absolute().Left((last.W-zw)/2 + ox).Top((last.H-zh)/2 + oy).Size(zw, zh)
+			el.Absolute().Left((last.W-zw)/2+ox).Top((last.H-zh)/2+oy).Size(zw, zh)
 		} else {
 			el.Fill()
 		}
@@ -217,16 +250,19 @@ func (a *app) scaleMenu(c *ui.Context, w float32, live bool) {
 	opt := a.dyScale.option()
 	customZoom := a.hasCustomZoom()
 	activeLabel := opt.label
-	if customZoom {
+	smart := a.dyZoom().crop != nil
+	if smart {
+		activeLabel = "智能去黑边"
+	} else if customZoom {
 		activeLabel = fmt.Sprintf("%d%%", int(math.Round(float64(a.effectiveVideoZoom())*100)))
 	}
-	active := !a.dyScale.isDefault() || customZoom
+	active := !a.dyScale.isDefault() || customZoom || smart
 	compact := dyScaleCompact(w, live)
 	shown := "画面"
 	if active && !compact {
 		shown = "画面 · " + activeLabel
 	}
-	b := ui.ButtonBase(c.Key("scale")).Height(28).PaddingX(10).Radius(8).Center().FocusRing(false).Label(tl("画面：" + activeLabel))
+	b := ui.ButtonBase(c.Key("scale")).Height(28).PaddingX(10).Radius(8).Center().FocusRing(false).Label(tl("画面：" + activeLabel)).Tooltip(tl("画面：" + activeLabel))
 	if b.Hovered() || a.scaleOpen {
 		b.Background(ui.RGBA(255, 255, 255, 0.12))
 	}
@@ -243,20 +279,57 @@ func (a *app) scaleMenu(c *ui.Context, w float32, live bool) {
 			a.qualityOpen, a.speedOpen, a.volumeOpen, a.dmSettingsOpen, a.chaptersOpen, a.subtitleOpen = false, false, false, false, false, false
 		}
 	}
-	barMenu(c, "scale-menu", b, &a.scaleOpen, 96, func() {
-		if customZoom {
-			if choice(c, "重置缩放", false).Clicked() {
-				a.resetVideoZoom()
-				a.dyScale = dyScaleFit
-				a.scaleOpen = false
+	barMenu(c, "scale-menu", b, &a.scaleOpen, 248, func() {
+		if choice(c, "智能去黑边", smart).Clicked() {
+			a.resetVideoZoom()
+			if !smart {
+				a.dyZoom().crop = &dyCropState{}
 			}
+			a.scaleOpen = false
 		}
-		for _, o := range dyScaleOptions {
-			if choice(c, o.label, !customZoom && o.mode == a.dyScale).Clicked() {
-				a.resetVideoZoom()
-				a.dyScale = o.mode
-				a.scaleOpen = false
+		for _, row := range [][]dyScaleOption{dyScaleOptions[:3], dyScaleOptions[3:]} {
+			ui.Row(c).Children(func() {
+				for _, o := range row {
+					if choice(c, o.label, !smart && !customZoom && o.mode == a.dyScale).Grow(1).Clicked() {
+						a.resetVideoZoom()
+						a.dyScale = o.mode
+						a.scaleOpen = false
+					}
+				}
+			})
+		}
+		zoom := a.effectiveVideoZoom()
+		button := func(label, text string, enabled bool) bool {
+			b := ui.ButtonBase(c.Key(label)).Label(tl(label)).Height(30).Grow(1).Radius(7).Center().Disabled(!enabled)
+			if enabled && (b.Hovered() || b.FocusVisible()) {
+				b.Background(vid.press)
 			}
+			b.Children(func() {
+				ui.Text(c, tl(text)).FontSize(14).TextColor(onOff(enabled, vid.text, vid.faint))
+			})
+			return b.Clicked()
 		}
+		ui.Row(c).AlignItems(ui.Center).Background(ui.RGBA(255, 255, 255, 0.06)).Radius(7).Children(func() {
+			if button("缩小一级", "−", zoom > dyZoomMin) {
+				a.setVideoZoom(zoom - dyZoomStep)
+			}
+			ui.Text(c, fmt.Sprintf("%.0f%%", zoom*100)).Width(60).TextAlign(ui.Center).FontSize(13).TextColor(white)
+			if button("放大一级", "+", zoom < dyZoomMax) {
+				a.setVideoZoom(zoom + dyZoomStep)
+			}
+		})
+		ui.Row(c).Children(func() {
+			for _, dir := range []struct {
+				label string
+				x, y  float32
+			}{{"左", -24, 0}, {"上", 0, -24}, {"下", 0, 24}, {"右", 24, 0}} {
+				if button(dir.label, dir.label, zoom > dyZoomMin) {
+					a.dyZoom().pan(dir.x, dir.y)
+				}
+			}
+			if button("重置缩放", "复位", active) {
+				a.resetVideoZoom()
+			}
+		})
 	})
 }

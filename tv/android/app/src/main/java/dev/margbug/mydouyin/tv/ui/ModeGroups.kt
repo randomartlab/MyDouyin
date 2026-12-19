@@ -28,7 +28,7 @@ enum class ModeGroup(
         if (modeInfos.isEmpty()) return modes
         val out = ArrayList<Mode>(modes.size + 4)
         for (m in modes) {
-            if (of(m, modeInfos) == this) {
+            if (of(m, modeInfos) == this && installed(m, modeInfos)) {
                 out.add(m)
             }
         }
@@ -91,6 +91,10 @@ enum class ModeGroup(
             return byMode[mode] ?: VOD_DRAMA
         }
 
+        /** A preinstalled plugin counts only while the core lists it: once uninstalled it is not a mode (#879). */
+        internal fun installed(mode: Mode, modeInfos: List<ModeInfo>): Boolean =
+            mode !in Mode.removable || modeInfos.any { it.id == mode }
+
         /** Groups that have at least one visible mode after filtering out [hidden]. */
         fun visibleGroups(hidden: Set<Mode> = emptySet(), modeInfos: List<ModeInfo> = emptyList()): List<ModeGroup> =
             if (hidden.isEmpty() && modeInfos.isEmpty()) entries else entries.filter { it.visibleModes(hidden, modeInfos).isNotEmpty() }
@@ -99,7 +103,7 @@ enum class ModeGroup(
         fun allModes(modeInfos: List<ModeInfo> = emptyList()): List<Mode> {
             if (modeInfos.isEmpty()) return Mode.entries
             val out = ArrayList<Mode>(Mode.entries.size + modeInfos.size)
-            out.addAll(Mode.entries)
+            Mode.entries.filterTo(out) { installed(it, modeInfos) }
             for (info in modeInfos) {
                 if (info.id !in out) {
                     out.add(info.id)

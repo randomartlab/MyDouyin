@@ -76,6 +76,17 @@ func TestBiliAccelLines(t *testing.T) {
 	}
 }
 
+func TestBiliAccelOffBeforeFirstVideoCacheWrite(t *testing.T) {
+	t.Parallel()
+	dir := filepath.Join(t.TempDir(), "videos")
+	if err := saveBiliAccelPrefs(dir, biliAccelPrefs{On: false}); err != nil {
+		t.Fatal(err)
+	}
+	if loadBiliAccelPrefs(dir).On {
+		t.Fatal("a new player enabled acceleration again")
+	}
+}
+
 // A video opens accelerated, with the mirrors bili-accel.json asked for;
 // switching 多线程加速 off in the bar's 加速 menu saves that and opens the
 // video again without the accelerator.

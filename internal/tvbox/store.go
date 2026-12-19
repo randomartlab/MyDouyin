@@ -21,10 +21,14 @@ const (
 	maxHistory    = 200
 )
 
+// historySaveDelay is the debounce window for coalescing TVBox history saves.
+var historySaveDelay = 1500 * time.Millisecond
+
 // Store persists TVBox subscriptions, watch history, and favorites in
 // ProfileDir. With an empty dir it keeps everything in memory only.
 type Store struct {
 	dir       string
+	baseDir   string
 	mu        sync.RWMutex
 	state     State
 	history   []HistoryEntry
@@ -32,6 +36,7 @@ type Store struct {
 
 	historyWriteMu sync.Mutex
 	historyTimer   *time.Timer
+	historyGen     uint64
 	historyDirty   bool
 }
 
@@ -40,11 +45,26 @@ type Store struct {
 func NewStore(profileDir string) *Store {
 	s := &Store{dir: profileDir}
 	if profileDir != "" {
+		s.baseDir = existingAncestorDir(profileDir)
 		readJSON(filepath.Join(profileDir, stateFile), &s.state)
 		readJSON(filepath.Join(profileDir, historyFile), &s.history)
 		readJSON(filepath.Join(profileDir, favoritesFile), &s.favorites)
 	}
 	return s
+}
+
+func existingAncestorDir(dir string) string {
+	for cur := filepath.Clean(dir); cur != ""; {
+		if info, err := os.Stat(cur); err == nil && info.IsDir() {
+			return cur
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return ""
 }
 
 func (s *Store) LoadState() State {
@@ -200,12 +220,62 @@ func (s *Store) RemoveLibrary(id string) (State, error) {
 	return cloneState(s.state), s.write(stateFile, s.state)
 }
 
+// MergeLibraries is the library list a device keeps when a sync brings over
+// synced, another device's list: synced's libraries in order, then those only
+// local has. A local library matches a synced one by ID or by address; the
+// synced copy wins but keeps the local ID, which this device's history and
+// play IDs name. A sync never removes a library: one deleted on the other
+// device stays here until it is deleted here too.
+func MergeLibraries(local, synced []RemoteLibrary) []RemoteLibrary {
+	out := slices.Clone(synced)
+	for _, l := range local {
+		i := slices.IndexFunc(out, func(s RemoteLibrary) bool {
+			return l.ID != "" && s.ID == l.ID || libraryAddress(s) == libraryAddress(l)
+		})
+		if i < 0 {
+			out = append(out, l)
+		} else if l.ID != "" {
+			out[i].ID = l.ID
+		}
+	}
+	return out
+}
+
+// libraryAddress names the folder and account a library opens.
+func libraryAddress(l RemoteLibrary) string {
+	kind := l.Kind
+	if kind != RemoteWebDAV {
+		kind = RemoteOpenList
+	}
+	base, err := normalizeBaseURL(l.BaseURL)
+	if err != nil {
+		base = strings.TrimSpace(l.BaseURL)
+	}
+	return string(kind) + "\n" + base + "\n" + strings.TrimSpace(l.Username) + "\n" + cleanRemotePath(l.RootPath)
+}
+
 // SetTMDBKey stores a TMDB v3 API key or v4 read access token (empty clears it).
 func (s *Store) SetTMDBKey(key string) (State, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.state.TMDBKey = strings.TrimSpace(key)
 	return cloneState(s.state), s.write(stateFile, s.state)
+}
+
+func (s *Store) SetDanmakuSource(raw string) (State, error) {
+	source := strings.TrimSpace(raw)
+	if source != "" && !ValidDanmakuSource(source) {
+		return State{}, errors.New("弹幕源地址无效")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next := s.state
+	next.DanmakuSource = source
+	if err := s.write(stateFile, next); err != nil {
+		return State{}, err
+	}
+	s.state = next
+	return cloneState(next), nil
 }
 
 // SetPanCookie persists (or deletes when empty) a unified netdisk cookie so
@@ -357,9 +427,9 @@ func (s *Store) SaveHistory(e HistoryEntry) error {
 	if s.dir != "" {
 		s.historyDirty = true
 		if s.historyTimer == nil {
-			var timer *time.Timer
-			timer = time.AfterFunc(1500*time.Millisecond, func() { _ = s.writeHistory(timer) })
-			s.historyTimer = timer
+			s.historyGen++
+			gen := s.historyGen
+			s.historyTimer = time.AfterFunc(historySaveDelay, func() { _ = s.writeHistory(gen) })
 		}
 	}
 	return nil
@@ -372,7 +442,7 @@ func (s *Store) RemoveHistory(siteKey, vodID string) error {
 	})
 	s.historyDirty = true
 	s.mu.Unlock()
-	return s.writeHistory(nil)
+	return s.writeHistory(0)
 }
 
 func (s *Store) ClearHistory() error {
@@ -380,17 +450,17 @@ func (s *Store) ClearHistory() error {
 	s.history = []HistoryEntry{}
 	s.historyDirty = true
 	s.mu.Unlock()
-	return s.writeHistory(nil)
+	return s.writeHistory(0)
 }
 
-func (s *Store) writeHistory(timer *time.Timer) error {
+func (s *Store) writeHistory(timerGen uint64) error {
 	if s.dir == "" {
 		return nil
 	}
 	s.historyWriteMu.Lock()
 	defer s.historyWriteMu.Unlock()
 	s.mu.Lock()
-	if timer != nil && timer != s.historyTimer || !s.historyDirty {
+	if timerGen != 0 && (s.historyTimer == nil || s.historyGen != timerGen) || !s.historyDirty {
 		s.mu.Unlock()
 		return nil
 	}
@@ -398,9 +468,16 @@ func (s *Store) writeHistory(timer *time.Timer) error {
 		s.historyTimer.Stop()
 		s.historyTimer = nil
 	}
+	s.historyGen++
 	history := slices.Clone(s.history)
 	s.historyDirty = false
+	baseDir := s.baseDir
 	s.mu.Unlock()
+	if timerGen != 0 && baseDir != "" {
+		if _, err := os.Stat(baseDir); errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+	}
 	if err := s.write(historyFile, history); err != nil {
 		s.mu.Lock()
 		s.historyDirty = true
@@ -471,7 +548,7 @@ func (s *Store) Flush() error {
 	s.mu.Lock()
 	err := errors.Join(s.write(stateFile, s.state), s.write(favoritesFile, s.favorites))
 	s.mu.Unlock()
-	return errors.Join(err, s.writeHistory(nil))
+	return errors.Join(err, s.writeHistory(0))
 }
 
 // write atomically replaces name in the profile dir. Callers serialize writes to name.

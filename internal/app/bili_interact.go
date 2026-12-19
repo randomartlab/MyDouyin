@@ -82,6 +82,67 @@ func (a *app) biliLoadPlayerInfo(bp *biliPlayer, cid int64) {
 	}()
 }
 
+// --- 正在看 (/x/player/online/total, #784) ---
+
+// biliOnlineEvery is how often 正在看 is asked again while the video plays.
+const biliOnlineEvery = 45 * time.Second
+
+// biliOnline is 「N 人正在看」 for the part showing: B站's own words for the
+// number ("" while unknown or hidden), the part they are for, when they
+// were last asked for, and the ask in flight.
+type biliOnline struct {
+	total  string
+	cid    int64
+	at     time.Time
+	gen    int
+	cancel context.CancelFunc
+}
+
+// stop drops the ask in flight, to be asked again as the player shows.
+func (o *biliOnline) stop() {
+	if o.cancel != nil {
+		o.cancel()
+		o.cancel, o.at = nil, time.Time{}
+	}
+	o.gen++
+}
+
+// biliPollOnline runs as the player's stage is drawn, so a window
+// minimized, in the tray or closed asks nothing: each part asks once as it
+// shows, paused or not, then every biliOnlineEvery while it plays.
+func (a *app) biliPollOnline(bp *biliPlayer) {
+	b, o := a.bili, &bp.online
+	cid, bvid := bp.currentCID(), bp.video.BVID
+	if b == nil || b.svc == nil || cid <= 0 || !strings.HasPrefix(bvid, "BV") {
+		return
+	}
+	now := a.clockNow()
+	if cid == o.cid && (o.cancel != nil || !o.at.IsZero() && (bp.paused || bp.finished || now.Sub(o.at) < biliOnlineEvery)) {
+		return
+	}
+	if cid != o.cid {
+		o.stop()
+		o.total = ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), biliRequestTimeout)
+	o.gen++
+	o.cid, o.at, o.cancel = cid, now, cancel
+	gen, svc := o.gen, b.svc
+	go func() {
+		total, err := svc.OnlineTotal(ctx, bvid, cid)
+		cancel()
+		a.post(func() {
+			if o.gen != gen {
+				return
+			}
+			o.cancel = nil
+			if err == nil { // a failed ask keeps the number shown
+				o.total = total
+			}
+		})
+	}()
+}
+
 func (a *app) biliSelectSubtitle(bp *biliPlayer, idx int) {
 	b := a.bili
 	if b == nil || b.svc == nil || bp == nil {
@@ -573,6 +634,9 @@ func (a *app) biliWatchActionBar(c *ui.Context, bp *biliPlayer, compact bool) {
 		}
 		a.biliShareButton(c, bp, compact)
 		a.biliWatchDownloadButton(c, bp, compact)
+		if cover := bp.downloadCoverURL(); cover != "" && watchQuiet(c, "bili-act-cover", iconImage, "下载封面").Clicked() {
+			a.downloadCover(cover, platformBili, biliPipTitle(bp), bp.video.BVID, a.bili.img.fetch)
+		}
 	})
 }
 
@@ -913,31 +977,42 @@ func (a *app) biliSendDanmaku(bp *biliPlayer) {
 	}()
 }
 
-func (a *app) biliPostComment(bp *biliPlayer) {
-	if !a.biliRequireLogin("登录后可发表评论") || bp == nil || bp.comments == nil || bp.cmSending {
+func (a *app) biliPostComment(bp biliCommentPanel) {
+	if !a.biliRequireLogin("登录后可发表评论") || bp.comments == nil || bp.comments.sending {
 		return
 	}
 	msg := strings.TrimSpace(bp.cmDraft)
-	if msg == "" || bp.comments.aid <= 0 {
+	if msg == "" || bp.comments.oid <= 0 {
 		return
 	}
 	b := a.bili
-	bp.cmSending = true
-	aid := bp.comments.aid
+	kind, oid := bp.comments.commentType, bp.comments.oid
+	dyn, ok := b.svc.(bili.DynamicCommentInteractions)
+	if kind != 1 && !ok {
+		a.toast = "动态评论暂不可用"
+		return
+	}
+	bp.comments.sending = true
 	rootRPID, parentRPID := bp.cmReplyRoot, bp.cmReplyParent
 	f, svc := bp.comments, b.svc
 
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), biliRequestTimeout)
-		cm, err := svc.PostComment(ctx, aid, rootRPID, parentRPID, msg)
+		var cm bili.Comment
+		var err error
+		if kind == 1 {
+			cm, err = svc.PostComment(ctx, oid, rootRPID, parentRPID, msg)
+		} else {
+			cm, err = dyn.PostCommentByType(ctx, kind, oid, rootRPID, parentRPID, msg)
+		}
 		cancel()
 		a.post(func() {
-			if a.bili != b || !b.ownsPlayer(bp) {
+			if a.bili != b || !b.hasCommentPanel(bp) {
 				return
 			}
-			bp.cmSending = false
+			bp.comments.sending = false
 			if err != nil {
-				a.biliNotify(bp, err.Error())
+				a.biliNotify(bp.player, err.Error())
 				return
 			}
 			bp.cmDraft = ""
@@ -969,13 +1044,13 @@ func (a *app) biliPostComment(bp *biliPlayer) {
 				f.items = append([]bili.Comment{cm}, f.items...)
 				f.total++
 			}
-			a.biliNotify(bp, "评论已发布")
+			a.biliNotify(bp.player, "评论已发布")
 		})
 	}()
 }
 
 func (a *app) biliToggleCommentLike(f *biliCommentFeed, rpid int64) {
-	if !a.biliRequireLogin("登录后可点赞评论") || f == nil || f.aid <= 0 || rpid <= 0 {
+	if !a.biliRequireLogin("登录后可点赞评论") || f == nil || f.oid <= 0 || rpid <= 0 {
 		return
 	}
 	b := a.bili
@@ -983,13 +1058,23 @@ func (a *app) biliToggleCommentLike(f *biliCommentFeed, rpid int64) {
 	if cm == nil {
 		return
 	}
+	kind, oid, svc := f.commentType, f.oid, b.svc
+	dyn, ok := svc.(bili.DynamicCommentInteractions)
+	if kind != 1 && !ok {
+		a.toast = "动态评论暂不可用"
+		return
+	}
 	target := !cm.Liked
 	biliSetLiked(cm, target)
-	aid, svc := f.aid, b.svc
 
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), biliRequestTimeout)
-		err := svc.LikeComment(ctx, aid, rpid, target)
+		var err error
+		if kind == 1 {
+			err = svc.LikeComment(ctx, oid, rpid, target)
+		} else {
+			err = dyn.LikeCommentByType(ctx, kind, oid, rpid, target)
+		}
 		cancel()
 		if err == nil {
 			return

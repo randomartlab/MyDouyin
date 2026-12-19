@@ -161,6 +161,7 @@ type LoadDiagnostics struct {
 	SupportedSites int
 	EnabledType3   int
 	SkippedType3   int
+	SkippedDex     int // of SkippedType3, the DEX JAR spiders an Android engine could run
 	SkippedNames   []string
 	HasAlistPG     bool
 	Hint           string
@@ -359,6 +360,7 @@ type State struct {
 	ExternalPlayerID  string              `json:"externalPlayerId,omitempty"`
 	CustomPlayerPath  string              `json:"customPlayerPath,omitempty"`
 	Libraries         []RemoteLibrary     `json:"libraries,omitempty"`
+	DanmakuSource     string              `json:"danmakuSource,omitempty"`
 	TMDBKey           string              `json:"tmdbKey,omitempty"`
 	FilterAds         *bool               `json:"filterAds,omitempty"`
 	SearchHistory     []string            `json:"searchHistory,omitempty"`

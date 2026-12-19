@@ -265,6 +265,39 @@ func TestWorksPlayingPill(t *testing.T) {
 	}
 }
 
+// With 打开「TA的作品」时优先切换作者作品 off, sorting the grid leaves the wheel
+// on 推荐; on, the works take it (TestWorksStep1003*).
+func TestWorksSortKeepsWheelOnRecommendations(t *testing.T) {
+	rec := stub("推荐", 2)
+	rec.list[0].v = dy.Video{ID: "w1", AuthorID: "au", Author: "作者"}
+	rec.list[1].v = dy.Video{ID: "rec1", AuthorID: "other"}
+	a := withRoots(&app{pages: []*page{rec}, worksStepOff: true})
+	a.comments(rec.list[0])
+	sh := a.sheet
+	f := sh.feed(sheetTabAuthor)
+	f.items, f.done = []dy.Video{rec.list[0].v, {ID: "w2", AuthorID: "au", Likes: 42}}, true
+	tt := newTester(a)
+	tt.Advance(videoSheetMotion.Duration)
+	a.pickSheetTab(sh, sheetTabAuthor)
+	for range 5 {
+		tt.Frame()
+		tt.Advance(videoSheetMotion.Duration)
+	}
+	if !tt.HasText("播放中") || a.cur() != rec || rec.idx != 0 {
+		t.Fatalf("opening the grid changed playback or lost the highlight: %q", tt.Texts())
+	}
+	for _, label := range []string{"最热", "最新"} {
+		if err := tt.Click(label); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tt.Wheel(400, 300, 0, 40)
+	tt.Frame()
+	if a.cur() != rec || rec.idx != 1 {
+		t.Fatalf("wheel played %q on %q, want rec1 on 推荐", a.cur().list[a.cur().idx].v.ID, a.cur().title)
+	}
+}
+
 // #499: After 正在播放 locates the current video in TA的作品, wheel/Up/Down
 // steps along TA的作品 (down = older, up = newer), auto-pages near the end,
 // stops at bounds, and returning via Esc restores normal feed stepping.
@@ -768,5 +801,76 @@ func TestWorksPlayingStepUpAtZeroWaitsForNewerBatch(t *testing.T) {
 	drain(t, a2, func() bool { return !f2.prevBusy })
 	if a2.cur() != rec2 || rec2.idx != 1 {
 		t.Fatalf("closing sheet during pending Up step moved rec2: page=%q idx=%d", a2.cur().title, rec2.idx)
+	}
+}
+
+// #992: after 正在播放 jumps deep into TA的作品, newer works may come a few
+// at a time (Douyin's upward windows top up to six, and fewer once its probes
+// run out). A batch of less than a row leaves the top in view, and scrolling
+// up there moves nothing, so the top keeps loading until the newest work shows.
+func TestWorksPlayingScrollUpReachesNewestThroughSmallBatches(t *testing.T) {
+	t.Parallel()
+	baseSec := int64(1790000000)
+	chrono := make([]timelinePost, 80)
+	for i := range chrono {
+		chrono[i] = timelinePost{id: fmt.Sprintf("v%02d", i), sec: baseSec - int64(i)*86400}
+	}
+	c, _ := fakeDouyin(t, serveAuthorTimeline(nil, chrono))
+	playing := dy.Video{ID: "v60", AuthorID: "au", Author: "作者", Created: time.Unix(chrono[60].sec, 0)}
+	rec := stub("推荐", 2)
+	rec.list[0].v = playing
+	a := withRoots(&app{c: c, pages: []*page{rec}, posted: make(chan func(), 128)})
+	tt := newTester(a)
+
+	sh := &sheet{done: true, v: playing, tab: sheetTabAuthor}
+	a.sheet = sh
+	a.showSheetTab(sh, sheetTabAuthor)
+	f := sh.feed(sheetTabAuthor)
+	f.profile = &dy.User{ID: "au", Name: "作者"}
+	drain(t, a, func() bool { return !f.busy && len(f.items) == 18 })
+	for range 3 {
+		tt.Frame()
+		tt.Advance(videoSheetMotion.Duration)
+	}
+	pill, ok := tt.Find("正在播放")
+	if !ok {
+		t.Fatalf("missing 正在播放 pill: %q", tt.Texts())
+	}
+	tt.ClickAt(pill.X+pill.W/2, pill.Y+pill.H/2)
+	tt.Frame()
+	drain(t, a, func() bool { return !f.busy && !f.seeking })
+
+	// From here newer works come one at a time.
+	var next int
+	fmt.Sscanf(f.items[0].ID, "v%d", &next)
+	next--
+	f.prevDone = false
+	f.prev = func() ([]dy.Video, bool, error) {
+		v := chrono[next]
+		next--
+		return []dy.Video{{ID: v.id, AuthorID: "au", Author: "作者", Created: time.Unix(v.sec, 0)}}, next >= 0, nil
+	}
+	tt.Frame()
+	g, ok := tt.Find("作品v60")
+	if !ok {
+		t.Fatalf("v60 not shown after 正在播放: %q", tt.Texts())
+	}
+	for step := 0; step < 300 && !f.prevDone; step++ {
+		tt.Wheel(g.X+g.W/2, g.Y+g.H/2, 0, -120)
+		tt.Advance(50 * time.Millisecond)
+		tt.Frame()
+		drain(t, a, func() bool { return !f.prevBusy })
+		tt.Frame()
+	}
+	if !f.prevDone || f.items[0].ID != "v00" {
+		t.Fatalf("scrolling up stopped at %q (newer works left: %v), want the newest v00", f.items[0].ID, f.canLoadNewer())
+	}
+	for range 3 {
+		tt.Wheel(g.X+g.W/2, g.Y+g.H/2, 0, -120)
+		tt.Advance(50 * time.Millisecond)
+		tt.Frame()
+	}
+	if first, _ := f.list.Visible(); first != 0 {
+		t.Fatalf("top row %d after reaching the newest, want 0", first)
 	}
 }

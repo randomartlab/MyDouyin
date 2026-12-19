@@ -15,6 +15,7 @@ import (
 
 	"douyin/internal/fq"
 	"douyin/internal/hub"
+	"douyin/internal/media"
 	"douyin/internal/tiktok"
 )
 
@@ -592,6 +593,7 @@ type ReadProgress struct {
 	BookID    string `json:"bookId"`
 	ItemID    string `json:"itemId"`
 	Paragraph int    `json:"paragraph"`
+	Offset    int    `json:"offset,omitempty"`
 }
 
 // Chapter reads itemID of bookID; an empty itemID is where the book was
@@ -724,3 +726,345 @@ func (c *Core) fqProgress(r *http.Request) (any, error) {
 	}
 	return map[string]bool{"ok": true}, nil
 }
+
+// FanqieAudioTone is one official Fanqie AI reading voice in GET /api/v1/fanqie/audio/tones.
+type FanqieAudioTone struct {
+	ID          int64  `json:"id"`
+	Title       string `json:"title"`
+	DisplayName string `json:"displayName"`
+	Description string `json:"description,omitempty"`
+	Badge       string `json:"badge,omitempty"`
+	MultiTone   bool   `json:"multiTone,omitempty"`
+	Gender      int    `json:"gender,omitempty"`
+}
+
+// FanqieAudioTones is GET /api/v1/fanqie/audio/tones.
+type FanqieAudioTones struct {
+	BookID        string            `json:"bookId"`
+	DefaultToneID int64             `json:"defaultToneId"`
+	TTSStatus     string            `json:"ttsStatus,omitempty"`
+	Tones         []FanqieAudioTone `json:"tones"`
+}
+
+// FanqieAudioPlay is GET /api/v1/fanqie/audio/play.
+type FanqieAudioPlay struct {
+	SessionID  string     `json:"sessionId"`
+	BookID     string     `json:"bookId"`
+	ItemID     string     `json:"itemId"`
+	ToneID     int64      `json:"toneId"`
+	ToneTitle  string     `json:"toneTitle"`
+	StreamURL  string     `json:"streamUrl"`
+	DurationMS int64      `json:"durationMs"`
+	Codec      string     `json:"codec,omitempty"`
+	Bitrate    int        `json:"bitrate,omitempty"`
+	Size       int64      `json:"size,omitempty"`
+	ExpiresAt  *time.Time `json:"expiresAt,omitempty"`
+}
+
+// FanqieAudioStreamRequest is POST /api/v1/fanqie/audio/stream.
+type FanqieAudioStreamRequest struct {
+	SessionID               string         `json:"sessionId,omitempty"`
+	BookID                  string         `json:"bookId"`
+	ItemID                  string         `json:"itemId"`
+	ToneID                  int64          `json:"toneId,omitempty"`
+	TaskID                  string         `json:"taskId,omitempty"`
+	StartPoint              map[string]any `json:"startPoint,omitempty"`
+	StartPointV2            map[string]any `json:"startPointV2,omitempty"`
+	IsLocalBook             bool           `json:"isLocalBook,omitempty"`
+	BlockReaderSentencePart bool           `json:"blockReaderSentencePart,omitempty"`
+}
+
+// FanqieAudioStreamSegment is one proxied audio segment inside FanqieAudioStream.
+type FanqieAudioStreamSegment struct {
+	PartNo            int    `json:"partNo"`
+	SentenceIndex     int    `json:"sentenceIndex"`
+	DurationMS        int64  `json:"durationMs"`
+	PredictDurationMS int64  `json:"predictDurationMs,omitempty"`
+	StreamURL         string `json:"streamUrl"`
+	ParaIndex         int    `json:"paraIndex,omitempty"`
+	HasParaIndex      bool   `json:"hasParaIndex,omitempty"`
+	StartOffset       int    `json:"startOffset,omitempty"`
+	EndOffset         int    `json:"endOffset,omitempty"`
+	Text              string `json:"text,omitempty"`
+}
+
+// FanqieAudioStream is the response of POST /api/v1/fanqie/audio/stream.
+type FanqieAudioStream struct {
+	SessionID           string                     `json:"sessionId"`
+	BookID              string                     `json:"bookId"`
+	ItemID              string                     `json:"itemId"`
+	ToneID              int64                      `json:"toneId"`
+	ToneTitle           string                     `json:"toneTitle"`
+	OffAudio            *FanqieAudioPlay           `json:"offAudio,omitempty"`
+	TaskID              string                     `json:"taskId,omitempty"`
+	Segments            []FanqieAudioStreamSegment `json:"segments"`
+	IsEnd               bool                       `json:"isEnd"`
+	Status              int                        `json:"status,omitempty"`
+	ReqGapMS            int                        `json:"reqGapMs,omitempty"`
+	PredictDurationMS   int64                      `json:"predictDurationMs,omitempty"`
+	StartSentenceIndex  int                        `json:"startSentenceIndex,omitempty"`
+	NotSupportAudioSync bool                       `json:"notSupportAudioSync,omitempty"`
+}
+
+func fqAudioError(err error) error {
+	if err == nil {
+		return nil
+	}
+	switch {
+	case errors.Is(err, fq.ErrInvalidID):
+		return errBadRequest("book 或 item 参数无效")
+	case errors.Is(err, fq.ErrAuthRequired):
+		return ErrNeedLogin("请先登录番茄小说账号后再使用逐句流式合成")
+	case errors.Is(err, fq.ErrStreamTTSAccountGate):
+		return ErrNeedLogin("当前番茄账号暂未开放逐句流式合成，请使用整章官方朗读")
+	case errors.Is(err, fq.ErrNoChapterAudio):
+		// The client streams such a chapter instead (POST .../audio/stream).
+		return &Error{Status: http.StatusNotFound, Code: "no_chapter_audio", Message: "这一章暂无该音色的整章音频", Action: ActionNone}
+	case errors.Is(err, fq.ErrNotFound), errors.Is(err, fq.ErrNoAudioProduct), errors.Is(err, fq.ErrToneNotFound):
+		return errNotFound(err.Error())
+	default:
+		return ErrUpstream(err)
+	}
+}
+
+// AudioTones returns the book-level official AI reading tone catalog.
+func (f *fanqieMode) AudioTones(ctx context.Context, bookID string) (FanqieAudioTones, error) {
+	bookID = strings.TrimSpace(bookID)
+	if bookID == "" {
+		return FanqieAudioTones{}, errBadRequest("缺少 book")
+	}
+	info, err := f.svc.AudioToneInfo(ctx, bookID)
+	if err != nil {
+		return FanqieAudioTones{}, fqAudioError(err)
+	}
+	defaultToneID := fq.DefaultAudioToneID
+	if t, ok := fq.ResolveAudioTone(info.TTSTones, fq.DefaultAudioToneID); ok {
+		defaultToneID = t.ID
+	}
+	tones := make([]FanqieAudioTone, 0, len(info.TTSTones))
+	for _, t := range info.TTSTones {
+		tones = append(tones, FanqieAudioTone{
+			ID:          t.ID,
+			Title:       t.Title,
+			DisplayName: t.DisplayName(),
+			Description: t.Description,
+			Badge:       t.Badge,
+			MultiTone:   t.IsMultiTone,
+			Gender:      t.Gender,
+		})
+	}
+	return FanqieAudioTones{
+		BookID:        firstNonEmptyString(info.BookID, bookID),
+		DefaultToneID: defaultToneID,
+		TTSStatus:     info.TTSStatus,
+		Tones:         tones,
+	}, nil
+}
+
+func (f *fanqieMode) exposeAudioPlay(ctx context.Context, scope *PlayScope, bookID, itemID string, info *fq.AudioPlayInfo) (FanqieAudioPlay, error) {
+	opts := media.StreamOptions{
+		Client:     f.svc.MediaClient(),
+		DecryptKey: info.DecryptKey,
+	}
+	if info.BackupURL != "" && info.BackupURL != info.MainURL {
+		opts.FallbackSources = []string{info.BackupURL}
+	}
+	if info.Loudness != 0 || info.Peak != 0 {
+		opts.Loudness = media.NewLoudnessMeta(info.Loudness, info.Peak)
+	}
+	streamURL, err := scope.Stream(ctx, info.MainURL, opts, true)
+	if err != nil {
+		return FanqieAudioPlay{}, err
+	}
+	out := FanqieAudioPlay{
+		SessionID:  scope.id,
+		BookID:     firstNonEmptyString(info.BookID, bookID),
+		ItemID:     firstNonEmptyString(info.ItemID, itemID),
+		ToneID:     info.ToneID,
+		ToneTitle:  info.ToneTitle,
+		StreamURL:  streamURL,
+		DurationMS: info.Duration.Milliseconds(),
+		Codec:      info.Codec,
+		Bitrate:    info.Bitrate,
+		Size:       info.Size,
+	}
+	if !info.ExpiresAt.IsZero() {
+		exp := info.ExpiresAt.UTC()
+		out.ExpiresAt = &exp
+	}
+	return out, nil
+}
+
+// AudioPlay resolves one chapter's official AI reading audio stream and
+// exposes it through scope's loopback proxy (handling CENC-AES-CTR decryption).
+func (f *fanqieMode) AudioPlay(ctx context.Context, scope *PlayScope, bookID, itemID string, toneID int64) (FanqieAudioPlay, error) {
+	bookID = strings.TrimSpace(bookID)
+	itemID = strings.TrimSpace(itemID)
+	if bookID == "" || itemID == "" {
+		return FanqieAudioPlay{}, errBadRequest("缺少 book 或 item")
+	}
+	info, err := f.svc.AudioPlayInfo(ctx, bookID, itemID, toneID)
+	if err != nil {
+		return FanqieAudioPlay{}, fqAudioError(err)
+	}
+	return f.exposeAudioPlay(ctx, scope, bookID, itemID, info)
+}
+
+// AudioStream drives one paginated poll of Fanqie's logged-in streaming TTS
+// endpoint and proxies each returned segment (or off-audio fallback) through
+// scope's loopback media server.
+func (f *fanqieMode) AudioStream(ctx context.Context, scope *PlayScope, req FanqieAudioStreamRequest) (FanqieAudioStream, error) {
+	bookID := strings.TrimSpace(req.BookID)
+	itemID := strings.TrimSpace(req.ItemID)
+	if bookID == "" || itemID == "" {
+		return FanqieAudioStream{}, errBadRequest("缺少 bookId 或 itemId")
+	}
+	if req.ToneID < 0 {
+		return FanqieAudioStream{}, errBadRequest("toneId 参数无效")
+	}
+	res, err := f.svc.StreamTTSItem(ctx, fq.StreamTTSRequest{
+		BookID:                  bookID,
+		ItemID:                  itemID,
+		ToneID:                  req.ToneID,
+		TaskID:                  strings.TrimSpace(req.TaskID),
+		StartPoint:              req.StartPoint,
+		StartPointV2:            req.StartPointV2,
+		IsLocalBook:             req.IsLocalBook,
+		BlockReaderSentencePart: req.BlockReaderSentencePart,
+	})
+	if err != nil {
+		return FanqieAudioStream{}, fqAudioError(err)
+	}
+	out := FanqieAudioStream{
+		SessionID:           scope.id,
+		BookID:              firstNonEmptyString(res.BookID, bookID),
+		ItemID:              firstNonEmptyString(res.ItemID, itemID),
+		ToneID:              res.ToneID,
+		ToneTitle:           res.ToneTitle,
+		Segments:            []FanqieAudioStreamSegment{},
+		NotSupportAudioSync: res.NotSupportAudioSync,
+	}
+	if res.OffAudio != nil {
+		off, err := f.exposeAudioPlay(ctx, scope, out.BookID, out.ItemID, res.OffAudio)
+		if err != nil {
+			return FanqieAudioStream{}, err
+		}
+		out.OffAudio = &off
+	}
+	if sa := res.StreamAudio; sa != nil {
+		out.TaskID = sa.TaskID
+		out.IsEnd = sa.IsEnd
+		out.Status = sa.Status
+		out.ReqGapMS = sa.ReqGapMS
+		out.PredictDurationMS = sa.PredictAudioDurationMS
+		if len(sa.Segments) > 0 {
+			out.Segments = make([]FanqieAudioStreamSegment, 0, len(sa.Segments))
+		}
+		segOpts := media.StreamOptions{
+			Client:     f.svc.MediaClient(),
+			DecryptKey: sa.DecryptKey,
+		}
+		for _, seg := range sa.Segments {
+			segURL := strings.TrimSpace(seg.URL)
+			if segURL == "" {
+				continue
+			}
+			proxied, err := scope.CachedStream(ctx, segURL, segURL, segOpts, true)
+			if err != nil {
+				return FanqieAudioStream{}, err
+			}
+			item := FanqieAudioStreamSegment{
+				PartNo:            seg.PartNo,
+				SentenceIndex:     seg.SentenceIndex,
+				DurationMS:        seg.DurationMS,
+				PredictDurationMS: seg.PredictDurationMS,
+				StreamURL:         proxied,
+			}
+			if sp := seg.SentencePart; sp != nil {
+				item.ParaIndex = sp.ParaIndex
+				item.HasParaIndex = sp.HasParaIndex
+				item.StartOffset = sp.StartOffset
+				item.EndOffset = sp.EndOffset
+				item.Text = sp.Text
+			}
+			out.Segments = append(out.Segments, item)
+		}
+	}
+	if res.UserSelectPoint != nil {
+		out.StartSentenceIndex = res.UserSelectPoint.TTSSentenceIndex
+	}
+	return out, nil
+}
+
+func (c *Core) fqAudioTones(r *http.Request) (any, error) {
+	f, err := c.fanqie()
+	if err != nil {
+		return nil, err
+	}
+	return f.AudioTones(r.Context(), r.URL.Query().Get("book"))
+}
+
+func (c *Core) fqAudioPlay(r *http.Request) (any, error) {
+	f, err := c.fanqie()
+	if err != nil {
+		return nil, err
+	}
+	q := r.URL.Query()
+	var toneID int64
+	if rawTone := strings.TrimSpace(q.Get("tone")); rawTone != "" {
+		v, perr := strconv.ParseInt(rawTone, 10, 64)
+		if perr != nil || v < 0 {
+			return nil, errBadRequest("tone 参数无效")
+		}
+		toneID = v
+	}
+	scope := newScope(c.env)
+	res, err := f.AudioPlay(r.Context(), scope, q.Get("book"), q.Get("item"), toneID)
+	if err != nil {
+		scope.release()
+		return nil, err
+	}
+	if r.Context().Err() != nil {
+		scope.release()
+		return nil, r.Context().Err()
+	}
+	c.addSession(scope, false)
+	return res, nil
+}
+
+func (c *Core) fqAudioStream(r *http.Request) (any, error) {
+	var req FanqieAudioStreamRequest
+	if err := decodeBody(r, &req); err != nil {
+		return nil, err
+	}
+	f, err := c.fanqie()
+	if err != nil {
+		return nil, err
+	}
+	scope := c.sessionScope(req.SessionID)
+	created := false
+	if scope == nil {
+		scope = newScope(c.env)
+		created = true
+	}
+	res, err := f.AudioStream(r.Context(), scope, req)
+	if err != nil {
+		if created {
+			scope.release()
+		}
+		return nil, err
+	}
+	if r.Context().Err() != nil {
+		if created {
+			scope.release()
+		}
+		return nil, r.Context().Err()
+	}
+	if created {
+		c.addSession(scope, false)
+	}
+	return res, nil
+}
+
+// chapterServer conformance (server.go generic chapter endpoints).
+var _ chapterServer = (*fanqieMode)(nil)

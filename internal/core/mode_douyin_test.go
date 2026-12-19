@@ -218,7 +218,86 @@ func TestPreferredQualityPlaysDouyinVideosOnly(t *testing.T) {
 	}
 }
 
+// 最高画质 plays a video's finest definition and a room's finest stream, and
+// Settings.DouyinLiveQuality picks a room's stream unless the player names
+// one, the finest at or below it where the room lacks it (#835).
+func TestDouyinBestQualityAndLiveQualityPreference(t *testing.T) {
+	v := dy.Video{PlayURL: "smart", Qualities: []dy.Quality{{Name: "8K", URL: "8k"}, {Name: "2K", URL: "2k"}, {Name: "720P", URL: "720"}}}
+	if q, ok := vodQuality(v, bestQuality); !ok || q.URL != "8k" {
+		t.Fatalf("最高画质 = %+v, %v", q, ok)
+	}
+	if _, ok := vodQuality(dy.Video{PlayURL: "smart"}, bestQuality); ok {
+		t.Fatal("a video without definitions plays Douyin's pick")
+	}
+
+	path := filepath.Join(t.TempDir(), "settings.json")
+	settings := openSettings(path)
+	for _, bad := range []string{`{"douyinLiveQuality":"1080P"}`, `{"douyinLiveQuality":"智能"}`} {
+		if _, _, err := settings.Patch([]byte(bad)); err == nil {
+			t.Fatalf("%s was accepted", bad)
+		}
+	}
+	if _, _, err := settings.Patch([]byte(`{"preferredQuality":"最高画质","douyinLiveQuality":"蓝光"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if got := openSettings(path).Get(); got.PreferredQuality != bestQuality || got.DouyinLiveQuality != "蓝光" {
+		t.Fatalf("saved preferences read back as %q / %q", got.PreferredQuality, got.DouyinLiveQuality)
+	}
+
+	hls := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\nseg.ts\n")
+	}))
+	t.Cleanup(hls.Close)
+	m := &dyMode{e: &env{profileDir: t.TempDir(), settings: settings}, videos: newVideoCache()}
+	m.videos.put("live:1", dy.Video{ID: "live:1", Live: &dy.Live{RoomID: "1", Streams: []dy.LiveStream{
+		{Name: "原画", URL: hls.URL + "/origin.m3u8"}, {Name: "超清", URL: hls.URL + "/uhd.m3u8"}, {Name: "高清", URL: hls.URL + "/hd.m3u8"},
+	}}})
+	active := func(quality string) string {
+		t.Helper()
+		scope := newScope(m.e)
+		t.Cleanup(scope.release)
+		s, err := m.Play(t.Context(), scope, PlayRequest{Source: ModeDouyin, ID: "live:1", Quality: quality})
+		if err != nil {
+			t.Fatalf("play %q: %v", quality, err)
+		}
+		for _, q := range s.Qualities {
+			if q.Active {
+				return q.ID
+			}
+		}
+		return ""
+	}
+	if got := active(""); got != "超清" {
+		t.Fatalf("蓝光 preferred in a room without it played %q, want 超清", got)
+	}
+	if got := active("高清"); got != "高清" {
+		t.Fatalf("a stream picked in the player played %q", got)
+	}
+	if _, _, err := settings.Patch([]byte(`{"douyinLiveQuality":"最高画质"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if got := active(""); got != "原画" {
+		t.Fatalf("最高画质 played %q", got)
+	}
+}
+
+func TestShortCommentImages(t *testing.T) {
+	e := &env{apiBase: "http://127.0.0.1:43210"}
+	pics := []dy.CommentPic{
+		{Thumb: "https://cdn/thumb", Origin: "https://cdn/full"}, {}, {Thumb: "https://cdn/sticker", Sticker: true},
+	}
+	for _, mode := range []Mode{ModeDouyin, ModeTikTok} {
+		page := shortComments(e, mode, []dy.Comment{{ID: "1", Pics: pics}}, "")
+		want := []string{e.ImageURL(mode, "https://cdn/full"), e.ImageURL(mode, "https://cdn/sticker")}
+		if len(page.Items) != 1 || !slices.Equal(page.Items[0].Images, want) {
+			t.Errorf("%s: expected full-size photo followed by sticker fallback", mode)
+		}
+	}
+}
+
 type fakeDYAPI struct {
+	chats           []dy.Chat
+	chatsCalls      int
 	recommend       []dy.Video
 	picksPages      map[int][][]dy.Video
 	picksErr        error
@@ -254,6 +333,8 @@ type fakeDYAPI struct {
 	profileErr      error
 	postPages       map[string][][]dy.Video
 	postErr         error
+
+	published []dy.PublishCommentReq
 
 	profileCalls  int
 	liveRoomCalls int
@@ -394,6 +475,16 @@ func (f *fakeDYAPI) SetFollowed(uid, secUID string, on bool) (int, error) {
 		return 1, nil
 	}
 	return 0, nil
+}
+
+func (f *fakeDYAPI) Chats() ([]dy.Chat, error) {
+	f.chatsCalls++
+	return f.chats, nil
+}
+
+func (f *fakeDYAPI) PublishComment(req dy.PublishCommentReq) (dy.Comment, error) {
+	f.published = append(f.published, req)
+	return dy.Comment{ID: "c-new", Author: "我", Text: req.Text}, nil
 }
 
 func signInTestDY(t *testing.T, dir string) {
@@ -814,6 +905,10 @@ func (f *tracingDYAPI) Posts(string) dy.Pager[dy.Video] { return slicePager(nil,
 func (f *tracingDYAPI) SetFollowed(string, string, bool) (int, error) {
 	return 0, errors.New("unused")
 }
+func (f *tracingDYAPI) PublishComment(dy.PublishCommentReq) (dy.Comment, error) {
+	return dy.Comment{}, errors.New("unused")
+}
+func (f *tracingDYAPI) Chats() ([]dy.Chat, error) { return nil, errors.New("unused") }
 
 // #459: SearchMulti serializes video -> users -> live instead of fanning out
 // simultaneous signed requests, puts throttled aux endpoints on cooldown when
@@ -1327,6 +1422,7 @@ func TestDouyinFollowLivePlayAndHistoryMerge(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = hlog.Flush() })
 	m.e.hub = hlog
 
 	// 1. 关注 page 1 prepends live followed creator with 直播中 badge ahead of videos.
@@ -1571,59 +1667,141 @@ func TestPlayVODFallsBackToBackupCDNURLs(t *testing.T) {
 	}
 }
 
-func TestDouyinChannelsIncludePicksByDefaultAndRespectHideDouyinPicks(t *testing.T) {
+// 抖音's top tabs show all by default and leave out those hidden, never all
+// of them; 隐藏抖音热搜 empties 热搜 (#753). A file from before keeps 精选
+// hidden through hideDouyinPicks.
+func TestDouyinHiddenChannelsAndHotSearch(t *testing.T) {
 	m := newTestDYMode(t, &fakeDYAPI{}, false)
-
-	channelIDs := func(chs []ChannelTab) []string {
-		ids := make([]string, len(chs))
-		for i, ch := range chs {
-			ids[i] = ch.ID
+	ids := func() []string {
+		t.Helper()
+		chs, err := m.Channels(t.Context())
+		if err != nil {
+			t.Fatal(err)
 		}
-		return ids
+		out := make([]string, len(chs))
+		for i, ch := range chs {
+			out[i] = ch.ID
+		}
+		return out
+	}
+	all := []string{"recommend", "picks", "follow", "follow_live", "live", "history", "mine"}
+	if got := ids(); !slices.Equal(got, all) {
+		t.Fatalf("default channels = %v, want %v", got, all)
 	}
 
-	chs, err := m.Channels(t.Context())
-	if err != nil {
-		t.Fatalf("Channels default: %v", err)
+	if _, _, err := m.e.settings.Patch([]byte(`{"hiddenDouyinChannels":["live","picks","live"],"hideDouyinHot":true}`)); err != nil {
+		t.Fatal(err)
 	}
-	wantWithPicks := []string{"recommend", "picks", "follow", "follow_live", "live", "history", "mine"}
-	if got := channelIDs(chs); !slices.Equal(got, wantWithPicks) {
-		t.Fatalf("default channels = %v, want %v", got, wantWithPicks)
+	reopened := openSettings(m.e.settings.path).Get()
+	if !slices.Equal(reopened.HiddenDouyinChannels, []string{"picks", "live"}) || !reopened.HideDouyinHot {
+		t.Fatalf("reopened hidden=%v hot=%v", reopened.HiddenDouyinChannels, reopened.HideDouyinHot)
 	}
-	if chs[1] != (ChannelTab{ID: "picks", Title: "精选", Kind: "grid"}) {
-		t.Fatalf("picks tab = %+v", chs[1])
+	if got, want := ids(), []string{"recommend", "follow", "follow_live", "history", "mine"}; !slices.Equal(got, want) {
+		t.Fatalf("channels with picks and live hidden = %v, want %v", got, want)
 	}
-	if chs[len(chs)-1] != (ChannelTab{ID: "mine", Title: "我的", Kind: "mine"}) {
-		t.Fatalf("mine tab = %+v", chs[len(chs)-1])
-	}
-
-	if _, _, err := m.e.settings.Patch([]byte(`{"hideDouyinPicks":true}`)); err != nil {
-		t.Fatalf("Patch hideDouyinPicks=true: %v", err)
-	}
-	if !openSettings(m.e.settings.path).Get().HideDouyinPicks {
-		t.Fatal("reopened HideDouyinPicks = false, want true")
-	}
-	chsHidden, err := m.Channels(t.Context())
-	if err != nil {
-		t.Fatalf("Channels hidden: %v", err)
-	}
-	wantWithoutPicks := []string{"recommend", "follow", "follow_live", "live", "history", "mine"}
-	if got := channelIDs(chsHidden); !slices.Equal(got, wantWithoutPicks) {
-		t.Fatalf("hidden channels = %v, want %v", got, wantWithoutPicks)
+	if hot, err := m.Hot(t.Context()); err != nil || hot != nil {
+		t.Fatalf("Hot with 热搜 hidden = %v, %v; want none", hot, err)
 	}
 
-	if _, _, err := m.e.settings.Patch([]byte(`{"hideDouyinPicks":false}`)); err != nil {
-		t.Fatalf("Patch hideDouyinPicks=false: %v", err)
+	for _, patch := range []string{
+		`{"hiddenDouyinChannels":["bogus"]}`,
+		`{"hiddenDouyinChannels":["recommend","picks","follow","follow_live","live","history","mine"]}`,
+	} {
+		if _, _, err := m.e.settings.Patch([]byte(patch)); err == nil {
+			t.Fatalf("Patch %s saved", patch)
+		}
 	}
-	if openSettings(m.e.settings.path).Get().HideDouyinPicks {
-		t.Fatal("reopened HideDouyinPicks = true, want false")
+	if got := m.e.settings.Get().HiddenDouyinChannels; !slices.Equal(got, []string{"picks", "live"}) {
+		t.Fatalf("a refused patch changed hidden to %v", got)
 	}
-	chsRestored, err := m.Channels(t.Context())
+
+	legacy := filepath.Join(t.TempDir(), "settings.json")
+	if err := os.WriteFile(legacy, []byte(`{"hideDouyinPicks":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := openSettings(legacy).Get().HiddenDouyinChannels; !slices.Equal(got, []string{"picks"}) {
+		t.Fatalf("hideDouyinPicks file opened with hidden %v, want [picks]", got)
+	}
+}
+
+func TestDouyinPickTabSettings(t *testing.T) {
+	c := startCore(t, Config{})
+	const path = "/api/v1/settings"
+	var saved struct {
+		Hidden []int          `json:"hiddenDouyinPickTabs"`
+		Tabs   []FilterOption `json:"douyinPickTabs"`
+	}
+	patch := map[string]any{"hiddenDouyinPickTabs": []int{300205, 0, 300205}, "douyinPickTabs": []FilterOption{}}
+	if st := call(t, c, "PUT", path, patch, &saved); st != 200 || !slices.Equal(saved.Hidden, []int{0, 300205}) || len(saved.Tabs) != len(dy.Tabs) {
+		t.Fatalf("PUT status %d, saved %+v", st, saved)
+	}
+	if got := openSettings(c.env.settings.path).Get().HiddenDouyinPickTabs; !slices.Equal(got, saved.Hidden) {
+		t.Fatalf("reopened hidden tabs = %v", got)
+	}
+	var all []int
+	for _, tab := range dy.Tabs {
+		all = append(all, tab.ID)
+	}
+	file := filepath.Join(t.TempDir(), "settings.json")
+	data, err := json.Marshal(Settings{HiddenDouyinPickTabs: all})
 	if err != nil {
-		t.Fatalf("Channels restored: %v", err)
+		t.Fatal(err)
 	}
-	if got := channelIDs(chsRestored); !slices.Equal(got, wantWithPicks) {
-		t.Fatalf("restored channels = %v, want %v", got, wantWithPicks)
+	if err := os.WriteFile(file, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := openSettings(file).Get().HiddenDouyinPickTabs; !slices.Equal(got, all[1:]) {
+		t.Fatalf("recovery from all hidden = %v", got)
+	}
+	for _, hidden := range [][]int{all, {-1}} {
+		if st := call(t, c, "PUT", path, map[string]any{"hiddenDouyinPickTabs": hidden}, nil); st != 400 {
+			t.Fatalf("hiding %v returned %d", hidden, st)
+		}
+	}
+	saved.Hidden, saved.Tabs = nil, nil
+	call(t, c, "GET", path, nil, &saved)
+	if !slices.Equal(saved.Hidden, []int{0, 300205}) || len(saved.Tabs) != len(dy.Tabs) || saved.Tabs[0] != (FilterOption{Value: "", Label: "全部"}) {
+		t.Fatalf("GET after rejected updates = %+v", saved)
+	}
+	var reset Settings
+	if st := call(t, c, "PUT", path, map[string]any{"hiddenDouyinPickTabs": []int{}}, &reset); st != 200 || len(reset.HiddenDouyinPickTabs) != 0 {
+		t.Fatalf("reset returned %d, hidden %v", st, reset.HiddenDouyinPickTabs)
+	}
+}
+
+func TestDouyinPicksHiddenCategoryFallback(t *testing.T) {
+	api := &fakeDYAPI{picksPages: map[int][][]dy.Video{
+		0:      {{{ID: "all"}}},
+		100000: {{{ID: "course"}}},
+		300205: {{{ID: "game"}}, {{ID: "more-games"}}},
+	}}
+	m := newTestDYMode(t, api, false)
+	q := FeedQuery{Channel: "picks", Filter: url.Values{"tab": {"300205"}}}
+	page, err := m.Feed(t.Context(), q)
+	if err != nil || page.NextCursor == "" {
+		t.Fatalf("games page = %+v, %v", page, err)
+	}
+	q.Cursor = page.NextCursor
+	for _, tc := range []struct {
+		hidden, video, first string
+		count                int
+	}{
+		{"[300205]", "all", "全部", len(dy.Tabs) - 1},
+		{"[0,300205]", "course", "公开课", len(dy.Tabs) - 2},
+		{"[]", "game", "全部", len(dy.Tabs)},
+	} {
+		if _, _, err := m.e.settings.Patch([]byte(`{"hiddenDouyinPickTabs":` + tc.hidden + `}`)); err != nil {
+			t.Fatal(err)
+		}
+		page, err := m.Feed(t.Context(), q)
+		if err != nil || len(page.Items) != 1 || page.Items[0].ID != tc.video || len(page.Filters) != 1 {
+			t.Fatalf("hidden %s: page = %+v, %v", tc.hidden, page, err)
+		}
+		opts := page.Filters[0].Options
+		if len(opts) != tc.count || opts[0].Label != tc.first || (tc.hidden != "[]" && slices.ContainsFunc(opts, func(o FilterOption) bool { return o.Value == "300205" })) {
+			t.Fatalf("hidden %s: options = %v", tc.hidden, opts)
+		}
+		q.Cursor = ""
 	}
 }
 
@@ -1730,5 +1908,80 @@ func TestDouyinPicksFeedCategoriesPaginationAndLandscapeCards(t *testing.T) {
 	}
 	if wantCalls := []int{0, 300213, 0}; !slices.Equal(api.picksCalls, wantCalls) {
 		t.Fatalf("picksCalls = %v, want %v", api.picksCalls, wantCalls)
+	}
+}
+
+func TestDouyinShortMetadataFields(t *testing.T) {
+	e := &env{}
+	created := time.Date(2026, 12, 13, 10, 52, 0, 0, time.UTC)
+	v := dy.Video{
+		ID:            "v1",
+		Desc:          "测试标题",
+		Author:        "行者",
+		AuthorID:      "sec-1",
+		Likes:         69000,
+		Comments:      2072,
+		Collects:      41000,
+		Shares:        19000,
+		Pinned:        true,
+		Created:       created,
+		CommentSearch: dy.SearchPrompt{Hint: "大家都在搜", Word: "行者书单"},
+	}
+	card := shortCard(e, ModeDouyin, v)
+	if card.Extra["collects"] != 41000 || card.Extra["shares"] != 19000 || card.Extra["pinned"] != true || card.Extra["pubTime"] != "2026-12-13" || card.Extra["commentSearch"] != "行者书单" {
+		t.Fatalf("shortCard extra = %+v", card.Extra)
+	}
+	act := shortActions(v, true)
+	if act.FavoriteCount != 41000 || act.ShareCount != 19000 || act.LikeCount != 69000 || act.CommentCount != 2072 {
+		t.Fatalf("shortActions = %+v", act)
+	}
+	cm := shortComment(e, ModeDouyin, dy.Comment{
+		ID: "c1", Author: "朝天椒", Text: "哈哈", Place: "陕西", ReplyTo: "没有老实气儿", Likes: 47, Replies: 3, Time: created,
+	})
+	if cm.TimeText != "2026-12-13 10:52" || cm.Location != "陕西" || cm.ReplyTo != "没有老实气儿" {
+		t.Fatalf("shortComment = %+v", cm)
+	}
+	liveSess := shortSession(e, ModeDouyin, dy.Video{ID: "l1", Author: "刚子", Live: &dy.Live{WebRID: "123", Viewers: "1019"}}, true)
+	if !liveSess.IsLive || liveSess.Subtitle != "1019 在看" {
+		t.Fatalf("live shortSession = %+v", liveSess)
+	}
+}
+
+// #864: on a slow phone every page outlives its 12s eval. Creator and SSO fall
+// through, and the last page, still loading in the WebView, must get the next
+// poll instead of failing the login with "context deadline exceeded".
+func TestDouyinQRSlowLastPageKeepsWaiting(t *testing.T) {
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+	webCalls := 0
+	m := &dyMode{
+		e:       &env{profileDir: dir, settings: openSettings(filepath.Join(dir, "settings.json"))},
+		pages:   newCursorPages[dy.Video](),
+		notes:   newCursorPages[dy.Comment](),
+		videos:  newVideoCache(),
+		users:   newUserCache(),
+		nowFunc: func() time.Time { return now },
+		qrEval: func(_ context.Context, pageURL, _ string) (WebResult, error) {
+			now = now.Add(dyQRStageEvalTimeout)
+			if pageURL == dy.LoginURL {
+				webCalls++
+				if webCalls > 1 {
+					return WebResult{Value: []byte(`{"src":"data:image/png;base64,U0xPVw==","scanned":false,"expired":false,"verify":false}`)}, nil
+				}
+			}
+			return WebResult{}, context.DeadlineExceeded
+		},
+	}
+	start, err := m.QRStart(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := m.QRPoll(t.Context(), start.SessionID)
+	if err != nil || first.Status != QRWaiting {
+		t.Fatalf("first poll = %+v, %v; want waiting while the last page loads", first, err)
+	}
+	second, err := m.QRPoll(t.Context(), start.SessionID)
+	if err != nil || second.Status != QRWaiting || second.QRURL != "data:image/png;base64,U0xPVw==" {
+		t.Fatalf("second poll = %+v, %v; want the QR code", second, err)
 	}
 }

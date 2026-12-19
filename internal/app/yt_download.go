@@ -76,6 +76,18 @@ func (y *ytApp) saveDownloads() error {
 	return writeFileAtomic(y.cfg.ProfileDir, filepath.Join(y.cfg.ProfileDir, "youtube-downloads.json"), raw)
 }
 
+// ytForgetDownloads drops from 下载列表 the records drop picks, never a
+// running one (#887). The files they saved stay on disk.
+func (a *app) ytForgetDownloads(drop func(*ytDownloadJob) bool) {
+	y := a.yt
+	old := y.downloads
+	y.downloads = slices.DeleteFunc(slices.Clone(old), func(j *ytDownloadJob) bool { return j.cancel == nil && drop(j) })
+	if err := y.saveDownloads(); err != nil {
+		y.downloads = old
+		a.toast = "无法保存下载任务：" + err.Error()
+	}
+}
+
 func (y *ytApp) downloading(videoID string) bool {
 	return slices.ContainsFunc(y.downloads, func(job *ytDownloadJob) bool {
 		return job.VideoID == videoID && job.cancel != nil
@@ -373,8 +385,12 @@ func (a *app) ytDownloadDialogs(c *ui.Context) {
 	ui.DialogBase(c.Key("yt-downloads"), &y.downloadsOpen, func(back, panel ui.Element) {
 		back.Background(ui.RGBA(0, 0, 0, 0.5))
 		panel.Width(min(660, w-32)).Height(min(540, h-32)).Radius(16).Padding(20).Gap(10).Background(pal.popover).Label(tl("下载列表"))
-		ui.Row(c.Key("yt-downloads-head")).AlignItems(ui.Center).Children(func() {
+		ui.Row(c.Key("yt-downloads-head")).AlignItems(ui.Center).Gap(8).Children(func() {
 			ui.Text(c, tl("下载列表")).FontSize(17).FontWeight(700).TextColor(pal.strong).Grow(1)
+			if slices.ContainsFunc(y.downloads, func(j *ytDownloadJob) bool { return j.cancel == nil }) &&
+				ui.Button(c.Key("yt-downloads-clear"), tl("清除记录")).Tooltip(tl("清除已结束的下载记录，已下载的文件仍保留在磁盘上")).Clicked() {
+				a.ytForgetDownloads(func(*ytDownloadJob) bool { return true })
+			}
 			if iconButton(c.Key("yt-downloads-close"), iconClose, 16, pal.muted, "关闭").Clicked() {
 				y.downloadsOpen = false
 			}
@@ -411,6 +427,9 @@ func (a *app) ytDownloadDialogs(c *ui.Context) {
 						})
 					} else if ui.Button(c.Key(j.Dst+":resume"), tl("继续下载")).Clicked() {
 						a.ytRunDownload(j, nil)
+					}
+					if j.cancel == nil && iconButton(c.Key(j.Dst+":forget"), iconTrash, 15, pal.muted, "删除记录").Tooltip(tl("删除这条下载记录，已下载的文件仍保留在磁盘上")).Clicked() {
+						a.ytForgetDownloads(func(o *ytDownloadJob) bool { return o == j })
 					}
 				})
 			}

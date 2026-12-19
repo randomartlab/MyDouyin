@@ -539,6 +539,10 @@ func TestVideoDetailTags(t *testing.T) {
 				"sub_url": "https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png",
 			}}})
 		case "/x/web-interface/wbi/view":
+			if r.URL.Query().Get("bvid") == "BV1gnCizmEBU" {
+				_, _ = w.Write([]byte(`{"code":0,"data":{"bvid":"BV1gnCizmEBU","cid":44305089213,"redirect_url":"https://www.bilibili.com/bangumi/play/ep8709645?theme=movie"}}`))
+				return
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{
 				"aid": 1, "bvid": "BV1aa411c7m1", "cid": 10, "title": "视频",
 				"pages": []map[string]any{{"cid": 10, "page": 1, "part": "P1", "duration": 60}},
@@ -566,6 +570,10 @@ func TestVideoDetailTags(t *testing.T) {
 		t.Fatalf("tags = %q", d.Tags)
 	}
 
+	movie, err := c.VideoDetail(context.Background(), "BV1gnCizmEBU")
+	if err != nil || movie.EPID != 8709645 || movie.CID != 44305089213 {
+		t.Fatalf("movie redirect: ep%d cid%d err=%v", movie.EPID, movie.CID, err)
+	}
 	tagsFail = true
 	d, err = c.VideoDetail(context.Background(), "BV1aa411c7m1")
 	if err != nil || d.Title != "视频" || len(d.Tags) != 0 {

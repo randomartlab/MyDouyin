@@ -41,10 +41,13 @@ type appClient struct {
 	profilePath    string
 	userAgent      string
 
-	mu         sync.Mutex
-	profile    *appProfile
-	contentKey []byte // uppercase-hex-decoded content key bytes
-	keyTried   map[int64]bool
+	mu             sync.Mutex
+	profile        *appProfile
+	contentKey     []byte // uppercase-hex-decoded anonymous content key bytes
+	keyTried       map[int64]bool
+	authKeyScope   string
+	authContentKey []byte // uppercase-hex-decoded logged-in content key bytes
+	authKeyTried   map[int64]bool
 }
 
 type appClientOptions struct {
@@ -80,6 +83,7 @@ func newAppClient(opts appClientOptions) *appClient {
 		profilePath:    opts.ProfilePath,
 		userAgent:      appUserAgent(device),
 		keyTried:       make(map[int64]bool),
+		authKeyTried:   make(map[int64]bool),
 	}
 }
 
@@ -133,6 +137,9 @@ func (c *appClient) resetProfileLocked() {
 	c.profile = nil
 	c.contentKey = nil
 	c.keyTried = make(map[int64]bool)
+	c.authKeyScope = ""
+	c.authContentKey = nil
+	c.authKeyTried = make(map[int64]bool)
 	if c.profilePath != "" {
 		_ = os.Remove(c.profilePath)
 	}
@@ -173,6 +180,25 @@ func (c *appClient) deviceQueryPairs(p *appProfile) [][2]string {
 		{"is_android_pad_screen", "0"},
 		{"openudid", p.OpenUDID},
 	}
+}
+
+// mergeQueryPairs appends extra to base, an extra key already in base
+// replacing its value in place: Fanqie reads the first of repeated keys.
+func mergeQueryPairs(base, extra [][2]string) [][2]string {
+	out := append([][2]string(nil), base...)
+	for _, kv := range extra {
+		replaced := false
+		for i := range out {
+			if out[i][0] == kv[0] {
+				out[i][1] = kv[1]
+				replaced = true
+			}
+		}
+		if !replaced {
+			out = append(out, kv)
+		}
+	}
+	return out
 }
 
 func (c *appClient) guestCookie(p *appProfile) string {
@@ -235,10 +261,32 @@ type appAPIError struct {
 }
 
 func (e *appAPIError) Error() string {
-	if e.Message != "" {
-		return fmt.Sprintf("fq app api: %s (code=%d) @ %s", e.Message, e.Code, e.Path)
+	msg := e.Message
+	if e.Code == 102049 && (msg == "" || msg == "<UNSET>") {
+		msg = "STREAM_TTS_ACCOUNT_GATE"
+	}
+	if msg != "" {
+		return fmt.Sprintf("fq app api: %s (code=%d) @ %s", msg, e.Code, e.Path)
+	}
+	if e.Code != 0 {
+		return fmt.Sprintf("fq app api: code=%d @ %s", e.Code, e.Path)
 	}
 	return fmt.Sprintf("fq app api: HTTP %d @ %s", e.Status, e.Path)
+}
+
+func (e *appAPIError) Unwrap() error {
+	switch e.Code {
+	case 101019, 102040: // NO_THIS_TONE, STREAM_TTS_TONE_NOT_AVALIABLE
+		return ErrToneNotFound
+	case 101048:
+		return ErrNoAudioTimePoint
+	case 101049:
+		return ErrNoAudioProduct
+	case 102049:
+		return ErrStreamTTSAccountGate
+	default:
+		return nil
+	}
 }
 
 // errEmptyResponse marks the server's empty-body throttle response.
@@ -421,58 +469,107 @@ func binaryLE32(b []byte) uint32 {
 	return uint32(b[0]) | uint32(b[1])<<8 | uint32(b[2])<<16 | uint32(b[3])<<24
 }
 
-func (c *appClient) get(ctx context.Context, path string, extraPairs [][2]string) (json.RawMessage, error) {
+func mergeAppCookies(guestCookie, userCookie string) string {
+	seen := make(map[string]bool)
+	var parts []string
+	addRaw := func(raw string) {
+		for _, seg := range strings.Split(raw, ";") {
+			seg = strings.TrimSpace(seg)
+			if seg == "" {
+				continue
+			}
+			k, _, ok := strings.Cut(seg, "=")
+			if !ok {
+				continue
+			}
+			k = strings.TrimSpace(k)
+			if k == "" || seen[k] {
+				continue
+			}
+			seen[k] = true
+			parts = append(parts, seg)
+		}
+	}
+	// User session cookies take precedence over anonymous guest cookies.
+	addRaw(userCookie)
+	addRaw(guestCookie)
+	return strings.Join(parts, "; ")
+}
+
+func (c *appClient) getWithCookie(ctx context.Context, path string, extraPairs [][2]string, userCookie string) (*http.Response, json.RawMessage, error) {
 	p, err := c.ensureGuest(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	ticket := c.now().UnixMilli()
-	pairs := append(c.deviceQueryPairs(p), extraPairs...)
+	pairs := mergeQueryPairs(c.deviceQueryPairs(p), extraPairs)
 	signed := fqsign.SignGET(pairs, ticket, p.DeviceID, appVersionName, nil)
 	endpoint := c.apiOrigin + path + "?" + signed.Query
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	headers := c.baseHeaders(p, signed.Headers)
 	headers["x-reading-request"] = readingRequestID(ticket)
+	if userCookie != "" {
+		if merged := mergeAppCookies(headers["Cookie"], userCookie); merged != "" {
+			headers["Cookie"] = merged
+		}
+	}
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
 	resp, body, err := c.do(ctx, req)
 	if err != nil {
-		return nil, err
+		return resp, nil, err
 	}
-	return c.parseResponse(path, resp, body)
+	data, err := c.parseResponse(path, resp, body)
+	return resp, data, err
 }
 
-func (c *appClient) post(ctx context.Context, path string, extraPairs [][2]string, bodyObject any) (json.RawMessage, error) {
+func (c *appClient) get(ctx context.Context, path string, extraPairs [][2]string) (json.RawMessage, error) {
+	_, data, err := c.getWithCookie(ctx, path, extraPairs, "")
+	return data, err
+}
+
+func (c *appClient) postWithCookie(ctx context.Context, path string, extraPairs [][2]string, bodyObject any, userCookie string) (*http.Response, json.RawMessage, error) {
 	p, err := c.ensureGuest(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	body, err := json.Marshal(bodyObject)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	ticket := c.now().UnixMilli()
-	pairs := append(c.deviceQueryPairs(p), extraPairs...)
+	pairs := mergeQueryPairs(c.deviceQueryPairs(p), extraPairs)
 	signed := fqsign.SignPOST(path, pairs, ticket, p.DeviceID, appVersionName, body, nil)
 	endpoint := c.apiOrigin + path + "?" + signed.Query
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	headers := c.baseHeaders(p, signed.Headers)
 	headers["x-reading-request"] = readingRequestID(ticket)
+	if userCookie != "" {
+		if merged := mergeAppCookies(headers["Cookie"], userCookie); merged != "" {
+			headers["Cookie"] = merged
+		}
+	}
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
 	resp, respBody, err := c.do(ctx, req)
 	if err != nil {
-		return nil, err
+		return resp, nil, err
 	}
-	return c.parseResponse(path, resp, respBody)
+	data, err := c.parseResponse(path, resp, respBody)
+	return resp, data, err
+}
+
+func (c *appClient) post(ctx context.Context, path string, extraPairs [][2]string, bodyObject any) (json.RawMessage, error) {
+	_, data, err := c.postWithCookie(ctx, path, extraPairs, bodyObject, "")
+	return data, err
 }
 
 // resetDevice re-registers from scratch: used once after errEmptyResponse.
@@ -484,16 +581,28 @@ func (c *appClient) resetDevice() {
 
 // --- content key ---
 
-func (c *appClient) registerContentKey(ctx context.Context, userID string, keyVersion int64) ([]byte, error) {
+func normalizeRegisterKeyUserID(userID string) string {
+	uid := strings.TrimSpace(userID)
+	if uid == "" {
+		return "0"
+	}
+	if _, err := strconv.ParseInt(uid, 10, 64); err != nil {
+		return "0"
+	}
+	return uid
+}
+
+func (c *appClient) registerContentKeyWithAuth(ctx context.Context, userID string, keyVersion int64, userCookie string) ([]byte, error) {
 	p, err := c.ensureGuest(ctx)
 	if err != nil {
 		return nil, err
 	}
+	uid := normalizeRegisterKeyUserID(userID)
 	var iv [16]byte
 	if _, err := rand.Read(iv[:]); err != nil {
 		return nil, err
 	}
-	content, err := buildRegisterKeyContentBase64(p.DeviceID, userID, iv)
+	content, err := buildRegisterKeyContentBase64(p.DeviceID, uid, iv)
 	if err != nil {
 		return nil, err
 	}
@@ -501,7 +610,7 @@ func (c *appClient) registerContentKey(ctx context.Context, userID string, keyVe
 		Content string `json:"content"`
 		Keyver  int64  `json:"keyver"`
 	}{Content: content, Keyver: keyVersion}
-	data, err := c.post(ctx, "/reading/crypt/registerkey", nil, payload)
+	_, data, err := c.postWithCookie(ctx, "/reading/crypt/registerkey", nil, payload, userCookie)
 	if err != nil {
 		return nil, err
 	}
@@ -523,28 +632,68 @@ func (c *appClient) registerContentKey(ctx context.Context, userID string, keyVe
 		return nil, err
 	}
 	c.mu.Lock()
-	c.contentKey = key
+	if userCookie == "" && uid == "0" {
+		c.contentKey = key
+	} else {
+		scope := uid + "\x00" + userCookie
+		if c.authKeyScope != scope {
+			c.authKeyScope = scope
+			c.authKeyTried = make(map[int64]bool)
+		}
+		c.authContentKey = key
+	}
 	c.mu.Unlock()
 	return key, nil
 }
 
-func (c *appClient) ensureContentKey(ctx context.Context, version int64) ([]byte, error) {
+func (c *appClient) registerContentKey(ctx context.Context, userID string, keyVersion int64) ([]byte, error) {
+	return c.registerContentKeyWithAuth(ctx, userID, keyVersion, "")
+}
+
+func (c *appClient) ensureContentKeyWithAuth(ctx context.Context, userID string, version int64, userCookie string) ([]byte, error) {
+	uid := normalizeRegisterKeyUserID(userID)
+	isAnon := userCookie == "" && uid == "0"
+	scope := uid + "\x00" + userCookie
+
 	c.mu.Lock()
-	key := c.contentKey
-	tried := c.keyTried[version]
+	var key []byte
+	var tried bool
+	if isAnon {
+		key = c.contentKey
+		tried = c.keyTried[version]
+	} else {
+		if c.authKeyScope != scope {
+			c.authKeyScope = scope
+			c.authContentKey = nil
+			c.authKeyTried = make(map[int64]bool)
+		}
+		key = c.authContentKey
+		tried = c.authKeyTried[version]
+	}
 	c.mu.Unlock()
+
 	if key != nil && (version == 0 || tried) {
 		return key, nil
 	}
+
 	c.mu.Lock()
-	c.keyTried[version] = true
+	if isAnon {
+		c.keyTried[version] = true
+	} else if c.authKeyScope == scope {
+		c.authKeyTried[version] = true
+	}
 	c.mu.Unlock()
-	key, err := c.registerContentKey(ctx, "0", 0)
+
+	key, err := c.registerContentKeyWithAuth(ctx, uid, 0, userCookie)
 	if err != nil && version != 0 {
-		key, err = c.registerContentKey(ctx, "0", version)
+		key, err = c.registerContentKeyWithAuth(ctx, uid, version, userCookie)
 	}
 	if err != nil {
 		return nil, err
 	}
 	return key, nil
+}
+
+func (c *appClient) ensureContentKey(ctx context.Context, version int64) ([]byte, error) {
+	return c.ensureContentKeyWithAuth(ctx, "0", version, "")
 }

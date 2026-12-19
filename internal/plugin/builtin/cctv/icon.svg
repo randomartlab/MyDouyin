@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="64 64 896 896" width="1024" height="1024">
+  <defs>
+    <clipPath id="sqClip">
+      <rect x="64" y="64" width="896" height="896" rx="206" />
+    </clipPath>
+
+    <!-- Cool porcelain silver-white backdrop matching MyYouTube, MyBili & MyXimalaya -->
+    <linearGradient id="bgGrad" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#D7E0EC" />
+      <stop offset="44%" stop-color="#EEF2F8" />
+      <stop offset="100%" stop-color="#DCE4F0" />
+    </linearGradient>
+
+    <linearGradient id="sqRim" x1="0.2" y1="0" x2="0.8" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.95" />
+      <stop offset="100%" stop-color="#94A3B8" stop-opacity="0.55" />
+    </linearGradient>
+
+    <!-- Elevated sculpted pure-white cushion matching MyYouTube & MyXimalaya -->
+    <linearGradient id="cushionFill" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="76%" stop-color="#FCFDFE" />
+      <stop offset="100%" stop-color="#F2F6FC" />
+    </linearGradient>
+
+    <!-- Deep obsidian ink matching MyBili & MyXimalaya dark accents -->
+    <linearGradient id="inkDark" x1="0.3" y1="0" x2="0.7" y2="1">
+      <stop offset="0%" stop-color="#28344D" />
+      <stop offset="52%" stop-color="#141C2E" />
+      <stop offset="100%" stop-color="#0A0F1A" />
+    </linearGradient>
+
+    <!-- Signature CCTV crimson-red accent for the second C -->
+    <linearGradient id="cctvRed" x1="0.2" y1="0.05" x2="0.8" y2="0.95">
+      <stop offset="0%" stop-color="#FF564A" />
+      <stop offset="48%" stop-color="#E52230" />
+      <stop offset="100%" stop-color="#C41424" />
+    </linearGradient>
+
+    <filter id="cushionShadow" filterUnits="userSpaceOnUse" x="64" y="64" width="896" height="896">
+      <feDropShadow dx="0" dy="22" stdDeviation="26" flood-color="#0F172A" flood-opacity="0.15" />
+      <feDropShadow dx="0" dy="4" stdDeviation="8" flood-color="#0F172A" flood-opacity="0.07" />
+    </filter>
+
+    <filter id="darkShadow" x="-25%" y="-25%" width="150%" height="160%">
+      <feDropShadow dx="0" dy="8" stdDeviation="8" flood-color="#0F172A" flood-opacity="0.14" />
+    </filter>
+
+    <filter id="redShadow" x="-25%" y="-25%" width="150%" height="160%">
+      <feDropShadow dx="0" dy="9" stdDeviation="10" flood-color="#DC2626" flood-opacity="0.28" />
+    </filter>
+  </defs>
+
+  <g clip-path="url(#sqClip)">
+    <rect x="64" y="64" width="896" height="896" fill="url(#bgGrad)" />
+
+    <!-- Elevated white rounded cushion -->
+    <g filter="url(#cushionShadow)">
+      <rect x="136" y="252" width="752" height="520" rx="148" fill="url(#cushionFill)" stroke="#FFFFFF" stroke-width="3" />
+    </g>
+
+    <!-- Minimalist bold italic CCTV wordmark (pure geometric paths, font-independent) -->
+    <g transform="translate(512 512) skewX(-9) translate(-314 -108)">
+      <!-- First C (obsidian) -->
+      <g filter="url(#darkShadow)">
+        <path fill="url(#inkDark)" d="M 142 66 C 134 26 105 0 74 0 C 31 0 0 42 0 108 C 0 174 31 216 74 216 C 107 216 135 190 142 150 L 96 150 C 92 167 84 176 74 176 C 55 176 46 150 46 108 C 46 66 55 40 74 40 C 84 40 92 49 96 66 Z" />
+      </g>
+
+      <!-- Second C (signature CCTV crimson red) -->
+      <g transform="translate(154 0)" filter="url(#redShadow)">
+        <path fill="url(#cctvRed)" d="M 142 66 C 134 26 105 0 74 0 C 31 0 0 42 0 108 C 0 174 31 216 74 216 C 107 216 135 190 142 150 L 96 150 C 92 167 84 176 74 176 C 55 176 46 150 46 108 C 46 66 55 40 74 40 C 84 40 92 49 96 66 Z" />
+      </g>
+
+      <!-- T (obsidian) -->
+      <g transform="translate(308 4)" filter="url(#darkShadow)">
+        <path fill="url(#inkDark)" d="M 0 0 L 142 0 L 142 40 L 94 40 L 94 208 L 48 208 L 48 40 L 0 40 Z" />
+      </g>
+
+      <!-- V (obsidian, optically balanced for italic slant) -->
+      <g transform="translate(464 4)" filter="url(#darkShadow)">
+        <path fill="url(#inkDark)" d="M 0 0 L 49 0 L 79 144 L 116 0 L 164 0 L 103 208 L 55 208 Z" />
+      </g>
+    </g>
+  </g>
+
+  <rect x="66.5" y="66.5" width="891" height="891" rx="203.5" fill="none" stroke="url(#sqRim)" stroke-width="5" />
+</svg>

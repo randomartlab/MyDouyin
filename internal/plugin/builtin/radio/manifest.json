@@ -20,7 +20,8 @@
     "catalog",
     "detail",
     "search",
-    "suggest"
+    "suggest",
+    "audio"
   ],
   "channels": [
     { "id": "home", "title": "推荐", "kind": "shelves" },

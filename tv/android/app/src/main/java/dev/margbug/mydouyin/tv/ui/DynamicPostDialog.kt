@@ -2,7 +2,9 @@ package dev.margbug.mydouyin.tv.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -18,17 +20,23 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -36,6 +44,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.focusRestorer
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
@@ -48,7 +57,13 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -57,7 +72,11 @@ import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
 import coil3.compose.AsyncImage
 import dev.margbug.mydouyin.tv.core.MediaCard
+import dev.margbug.mydouyin.tv.core.PostBlock
 import dev.margbug.mydouyin.tv.core.authorAvatarUrl
+import dev.margbug.mydouyin.tv.image.downloadImages
+import dev.margbug.mydouyin.tv.ui.phone.PhoneDynamicPostSheet
+import dev.margbug.mydouyin.tv.ui.phone.PhoneImageGallery
 import dev.margbug.mydouyin.tv.ui.theme.LocalAccent
 import dev.margbug.mydouyin.tv.ui.theme.TvColors
 import kotlinx.serialization.json.JsonArray
@@ -217,20 +236,25 @@ internal fun DynamicTextCardSurface(card: MediaCard, modifier: Modifier = Modifi
 /** Full-content viewer for a Bilibili dynamic post (image gallery, text, and forwarded posts). */
 @Composable
 internal fun DynamicPostModal(vm: AppViewModel) {
+    if (!LocalIsTv.current) return PhoneDynamicPostSheet(vm)
     val ui = vm.dynamicPost ?: return
     val post = remember(ui.card) { parseDynamicPost(ui.card) }
-    val images = remember(post, vm.client) {
+    val body = ui.body
+    val articleScroll = rememberLazyListState()
+    val images = body?.images ?: remember(post, vm.client) {
         post.allImages.map { vm.imageUrl(it, ui.card.source) }.filter { it.isNotBlank() }
     }
     val selectedIndex = ui.selectedImageIndex.coerceIn(0, (images.size - 1).coerceAtLeast(0))
 
     if (ui.fullscreenImage && images.isNotEmpty()) {
-        DynamicFullscreenImageOverlay(
+        FullscreenImageOverlay(
             images = images,
+            closeLabel = "返回动态",
             selectedIndex = selectedIndex,
             onSelect = { vm.selectDynamicPostImage(it, images.size) },
             onStep = { vm.stepDynamicPostImage(it, images.size) },
             onClose = { vm.setDynamicPostFullscreen(false) },
+            onSave = vm::downloadImages,
         )
         return
     }
@@ -251,7 +275,7 @@ internal fun DynamicPostModal(vm: AppViewModel) {
             val dialogModifier = if (wide) {
                 Modifier
                     .fillMaxWidth(0.92f)
-                    .widthIn(max = if (images.isNotEmpty()) 1040.dp else 720.dp)
+                    .widthIn(max = if (body == null && images.isNotEmpty()) 1040.dp else 720.dp)
                     .fillMaxHeight(if (images.isNotEmpty()) 0.88f else 0.78f)
             } else {
                 Modifier
@@ -279,7 +303,54 @@ internal fun DynamicPostModal(vm: AppViewModel) {
 
                 Box(Modifier.fillMaxWidth().height(1.dp).background(TvColors.border))
 
+                if (!isTv && images.isNotEmpty()) {
+                    PillButton(
+                        if (images.size > 1) "保存全部 ${images.size} 张图片" else "保存图片",
+                        { vm.downloadImages(images) },
+                        leading = "↓",
+                    )
+                }
+
                 when {
+                    body != null -> {
+                        LazyColumn(
+                            state = articleScroll,
+                            modifier = Modifier.weight(1f).fillMaxWidth().focusRequester(stageFocus),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                            contentPadding = PaddingValues(4.dp),
+                        ) {
+                            item {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    if (post.topic.isNotBlank()) Text("#${post.topic}#", color = LocalAccent.current)
+                                    if (post.isForward) {
+                                        if (post.forwardText.isNotBlank()) Text(post.forwardText, color = TvColors.text)
+                                        if (post.origAuthor.isNotBlank()) Text("@${post.origAuthor}", color = LocalAccent.current)
+                                    }
+                                    val title = body.title.ifBlank { if (post.isForward) post.origTitle else post.postTitle }
+                                    if (title.isNotBlank()) Text(title, style = MaterialTheme.typography.titleLarge, color = TvColors.text)
+                                }
+                            }
+                            itemsIndexed(body.blocks, contentType = { _, block -> block.kind }) { _, block ->
+                                if (block.kind == "image") {
+                                    val index = block.imageIndex
+                                    TvSurface(
+                                        onClick = {
+                                            vm.selectDynamicPostImage(index, images.size)
+                                            vm.setDynamicPostFullscreen(true)
+                                        },
+                                        modifier = Modifier.fillMaxWidth()
+                                            .aspectRatio(block.ratio.takeIf { it > 0 } ?: 1f)
+                                            .semantics { contentDescription = "正文图片 ${index + 1}/${images.size}" },
+                                        focusScale = 1f,
+                                    ) {
+                                        GalleryPhoto(images[index], Modifier.fillMaxSize())
+                                    }
+                                } else {
+                                    ArticleParagraph(block)
+                                }
+                            }
+                        }
+                    }
                     images.isNotEmpty() && wide -> {
                         Row(
                             modifier = Modifier.weight(1f).fillMaxWidth(),
@@ -344,13 +415,47 @@ internal fun DynamicPostModal(vm: AppViewModel) {
     }
 
     if (isTv) {
-        LaunchedEffect(ui.card.id, images.isNotEmpty()) {
-            val target = if (images.isNotEmpty()) stageFocus else closeFocus
+        LaunchedEffect(ui.card.id, images.isNotEmpty(), body != null) {
+            val target = if (body != null || images.isNotEmpty()) stageFocus else closeFocus
             repeat(3) {
                 withFrameNanos { }
                 if (runCatching { target.requestFocus() }.getOrDefault(false)) return@LaunchedEffect
             }
         }
+    }
+}
+
+@Composable
+private fun ArticleParagraph(block: PostBlock) {
+    val accent = LocalAccent.current
+    val handler = LocalUriHandler.current
+    val text = remember(block, accent, handler) {
+        buildAnnotatedString {
+            for (run in block.runs) {
+                if (run.url.isBlank()) {
+                    append(run.text)
+                } else {
+                    val link = LinkAnnotation.Url(run.url, TextLinkStyles(SpanStyle(color = accent))) {
+                        runCatching { handler.openUri(run.url) }
+                    }
+                    withLink(link) { append(run.text) }
+                }
+            }
+        }
+    }
+    val quote = block.kind == "quote"
+    val style = if (block.kind == "heading") MaterialTheme.typography.titleMedium else MaterialTheme.typography.bodyLarge.copy(lineHeight = 25.sp)
+    val color = if (quote) TvColors.textDim else TvColors.text
+    val modifier = if (quote) Modifier.background(TvColors.surfaceHigh, RoundedCornerShape(8.dp)).padding(12.dp) else Modifier
+    if (LocalIsTv.current) {
+        var focused by remember { mutableStateOf(false) }
+        Text(
+            text, color = color, style = style,
+            modifier = Modifier.fillMaxWidth().onFocusChanged { focused = it.hasFocus }.focusable()
+                .border(1.dp, if (focused) accent else Color.Transparent, RoundedCornerShape(8.dp)).padding(5.dp).then(modifier),
+        )
+    } else {
+        SelectionContainer { Text(text, color = color, style = style, modifier = modifier) }
     }
 }
 
@@ -574,7 +679,7 @@ private fun DynamicImageGalleryPane(
                     userScrollEnabled = !isTv && images.size > 1,
                     modifier = Modifier.fillMaxSize(),
                 ) { page ->
-                    DynamicPhoto(
+                    GalleryPhoto(
                         url = images[page],
                         modifier = Modifier.fillMaxSize(),
                         contentScale = ContentScale.Fit,
@@ -636,7 +741,7 @@ private fun DynamicImageGalleryPane(
                             container = TvColors.surfaceHigh,
                             focusScale = 1.04f,
                         ) {
-                            DynamicPhoto(url = url, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                            GalleryPhoto(url = url, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
                         }
                     }
                 }
@@ -647,13 +752,21 @@ private fun DynamicImageGalleryPane(
 }
 
 @Composable
-private fun DynamicFullscreenImageOverlay(
+internal fun FullscreenImageOverlay(
     images: List<String>,
+    closeLabel: String,
     selectedIndex: Int,
     onSelect: (Int) -> Unit,
     onStep: (Int) -> Unit,
     onClose: () -> Unit,
+    /** Saves the pictures it is handed to the gallery; touch only, the TV keeps its remote-driven bar (#737). */
+    onSave: ((List<String>) -> Unit)? = null,
 ) {
+    if (!LocalIsTv.current) {
+        val activity = androidx.activity.compose.LocalActivity.current as? dev.margbug.mydouyin.tv.MainActivity
+        val core = activity?.let { androidx.lifecycle.viewmodel.compose.viewModel<AppViewModel>(it).client }
+        return PhoneImageGallery(images, selectedIndex, core, onClose, onSelect, closeLabel, onSaveImages = onSave)
+    }
     val isTv = LocalIsTv.current
     val closeFocus = remember { FocusRequester() }
     val pagerState = rememberPagerState(initialPage = selectedIndex, pageCount = { images.size })
@@ -669,7 +782,7 @@ private fun DynamicFullscreenImageOverlay(
         }
     }
 
-    OverlayFrame(Color(0xF5000000), onClose = onClose, dismissOnBackdropClick = false) {
+    OverlayFrame(Color(0xF5000000), onClose = onClose, dismissOnBackdropClick = false, touchPadding = 0.dp) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -699,7 +812,7 @@ private fun DynamicFullscreenImageOverlay(
                     .fillMaxSize()
                     .padding(vertical = 56.dp, horizontal = if (isTv) 48.dp else 8.dp),
             ) { page ->
-                DynamicPhoto(
+                GalleryPhoto(
                     url = images[page],
                     modifier = Modifier
                         .fillMaxSize()
@@ -711,7 +824,7 @@ private fun DynamicFullscreenImageOverlay(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
-                    .padding(horizontal = 24.dp, vertical = 14.dp),
+                    .padding(horizontal = 12.dp, vertical = 14.dp),
                 horizontalArrangement = Arrangement.Center,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -727,7 +840,16 @@ private fun DynamicFullscreenImageOverlay(
                     PillButton("下一张", { onStep(+1) })
                     Spacer(Modifier.width(16.dp))
                 }
-                PillButton("返回动态", onClose, Modifier.focusRequester(closeFocus))
+                PillButton(closeLabel, onClose, Modifier.focusRequester(closeFocus))
+            }
+            if (!isTv && onSave != null) {
+                Row(
+                    modifier = Modifier.align(Alignment.TopEnd).padding(horizontal = 12.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    PillButton("保存图片", { onSave(listOf(images[selectedIndex.coerceIn(images.indices)])) }, leading = "↓")
+                    if (images.size > 1) PillButton("保存全部", { onSave(images) })
+                }
             }
         }
     }
@@ -743,7 +865,7 @@ private fun DynamicFullscreenImageOverlay(
 }
 
 @Composable
-private fun DynamicPhoto(
+private fun GalleryPhoto(
     url: String,
     modifier: Modifier = Modifier,
     contentScale: ContentScale = ContentScale.Fit,

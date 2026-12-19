@@ -262,6 +262,11 @@ func TestAdminAuthSessionLoginLogoutAndCSRF(t *testing.T) {
 		t.Fatalf("initial session = %+v, err=%v", sess, err)
 	}
 
+	resp, _ = doAdminReq(t, browser, http.MethodGet, srv.AdminURL()+"/admin/api/update?force=1", nil, nil)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated update check returned %d", resp.StatusCode)
+	}
+
 	// 2. Unauthenticated GET /admin/api/status returns 401.
 	resp, _ = doAdminReq(t, browser, http.MethodGet, srv.AdminURL()+"/admin/api/status", nil, nil)
 	if resp.StatusCode != http.StatusUnauthorized {
@@ -703,7 +708,7 @@ func TestAccountsCookieImportsLogoutAndQRFlows(t *testing.T) {
 	var listResp struct {
 		Accounts []AccountView `json:"accounts"`
 	}
-	if err := json.Unmarshal(raw, &listResp); err != nil || len(listResp.Accounts) != 11 {
+	if err := json.Unmarshal(raw, &listResp); err != nil || len(listResp.Accounts) != 12 {
 		t.Fatalf("accounts count = %d, err=%v", len(listResp.Accounts), err)
 	}
 

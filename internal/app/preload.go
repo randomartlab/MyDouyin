@@ -33,6 +33,12 @@ type nextVideo struct {
 	asset *media.WarmVideo
 }
 
+// A list refresh may rebuild the slot. A different signed URL still needs a
+// new route, since the old one would also use its old signature for seeks.
+func (n *nextVideo) matches(s *slot, url string) bool {
+	return n.slot != nil && n.url == url && (n.slot == s || s.v.ID != "" && n.slot.v.ID == s.v.ID)
+}
+
 func (n *nextVideo) close() {
 	if n.asset != nil {
 		n.asset.Close()
@@ -149,7 +155,7 @@ func (a *app) preloadNextVideo(p *page) {
 	if p != nil && p.plays() {
 		a.preloadPosters(p, a.autoStep(p))
 	}
-	if a.paused || !p.plays() || !a.hasAutoNext(p) {
+	if p == nil || a.paused || !p.plays() || !a.hasAutoNext(p) || p.idx+a.autoStep(p) < 0 {
 		a.preload.close()
 		return
 	}
@@ -157,6 +163,12 @@ func (a *app) preloadNextVideo(p *page) {
 	current, next := p.list[p.idx], p.list[p.idx+step]
 	if current.v.Live != nil || !current.opened() || current.vp != nil && current.vp.Err() != nil {
 		a.preload.close()
+		return
+	}
+	if sp, ok := current.vp.(*streamPlayer); ok && sp.engine != nil && a.mode == modeDouyin && !sp.preloadReady {
+		if !a.preload.matches(next, videoQuality(next.v, a.quality).URL) || !a.preload.asset.Ready() {
+			a.preload.close()
+		}
 		return
 	}
 	// Warm the connection for the video two steps ahead (idx + 2*step) via a
@@ -179,7 +191,7 @@ func (a *app) preloadNextVideo(p *page) {
 	}
 	vq := videoQuality(next.v, a.quality)
 	url := vq.URL
-	if a.preload.slot == next && a.preload.url == url {
+	if a.preload.matches(next, url) {
 		return
 	}
 	a.preload.close()
@@ -191,9 +203,20 @@ func (a *app) preloadNextVideo(p *page) {
 }
 
 // vodOptions is videoOptions with the loudness v was measured at and 音量均衡.
+// An on-demand 抖音 or TikTok video plays its sound apart (#33), so that a
+// held → does not stall it.
 func (a *app) vodOptions(v dy.Video) media.StreamOptions {
-	opts := a.videoOptions(v)
-	opts.SplitMP4Audio = a.mode == modeDouyin && v.Live == nil && !v.IsAlbum()
-	opts.Loudness, opts.LoudnessNorm = v.Loudness, loudnessNormNow.Load()
-	return opts
+	return a.vodOptionsFunc()(v)
+}
+
+// vodOptionsFunc is vodOptions as videoOptionsFunc is videoOptions.
+func (a *app) vodOptionsFunc() func(dy.Video) media.StreamOptions {
+	video := a.videoOptionsFunc()
+	split := a.mode == modeDouyin || a.mode == modeTikTok
+	return func(v dy.Video) media.StreamOptions {
+		opts := video(v)
+		opts.SplitMP4Audio = split && v.Live == nil && !v.IsAlbum()
+		opts.Loudness, opts.LoudnessNorm = v.Loudness, loudnessNormNow.Load()
+		return opts
+	}
 }

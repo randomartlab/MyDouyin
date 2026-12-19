@@ -41,7 +41,7 @@ func TestPickTikTokPlayURLHidesHEVCOnlyDefinitions(t *testing.T) {
 		hevc bool
 		want []string
 	}{{true, []string{"4K", "1080P"}}, {false, []string{"1080P"}}} {
-		u, _, _, _, qs := pickTikTokPlayURL(it, tc.hevc)
+		u, _, _, _, _, qs := pickTikTokPlayURL(it, tc.hevc)
 		if u != "https://v16.tiktokcdn.com/1080_h264.mp4" {
 			t.Fatalf("hevc=%v: smart pick %s", tc.hevc, u)
 		}

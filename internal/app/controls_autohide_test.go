@@ -50,7 +50,7 @@ func TestControlsAutoHideAndHoverReveal(t *testing.T) {
 		if _, ok := tt.Find("@作者"); ok {
 			t.Fatalf("%s: author caption should be hidden", ctx)
 		}
-		if tt.HasText(desc) {
+		if tt.HasText(desc) || tt.HasText("@作者  "+desc) {
 			t.Fatalf("%s: description %q should be hidden", ctx, desc)
 		}
 		if _, ok := tt.Find("听抖音"); ok {
@@ -71,7 +71,7 @@ func TestControlsAutoHideAndHoverReveal(t *testing.T) {
 	}
 	assertVisible("initial load", "第一条测试视频")
 
-	// Idle while playing with pointer stationary over the video hides all overlays and cursor.
+	// Idle while playing with pointer stationary over the video hides controls, caption, rail, and cursor.
 	videoX, videoY := bar.X+bar.W/2, bar.Y-200
 	tt.Move(videoX, videoY)
 	settle(controlsHideAfter + 300*time.Millisecond)
@@ -266,9 +266,7 @@ func TestControlsStayWithImmersiveOff(t *testing.T) {
 		t.Fatal(err)
 	}
 	tt.Frame()
-	if err := tt.Click("沉浸播放开关"); err != nil {
-		t.Fatalf("play settings missing 沉浸播放: %v", err)
-	}
+	clickScrolled(t, tt, "沉浸播放开关")
 	a.settingsOpen = false
 	tt.Frame()
 
@@ -378,7 +376,7 @@ func TestClearScreenPurePictureAndSetting(t *testing.T) {
 }
 
 // #544: in 沉浸播放 (keepOverlay == false), manually switching videos via wheel
-// or keyboard and auto-next must not wake the bottom bar, caption, right rail,
+// or keyboard and auto-next must not wake the bottom bar, full caption, right rail,
 // or cursor once idle; pointer movement or pinning still wakes them, and
 // non-immersive mode keeps overlays visible across switches.
 func TestImmersiveVideoSwitchKeepsHUDHidden(t *testing.T) {
@@ -405,7 +403,7 @@ func TestImmersiveVideoSwitchKeepsHUDHidden(t *testing.T) {
 				t.Fatalf("%s: %s should stay hidden", ctx, name)
 			}
 		}
-		if tt.HasText(desc) {
+		if tt.HasText(desc) || tt.HasText("@作者  "+desc) {
 			t.Fatalf("%s: description %q should stay hidden", ctx, desc)
 		}
 		if got := tt.Cursor(); got != ui.CursorNone {

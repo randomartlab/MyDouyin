@@ -30,15 +30,31 @@ func TestWindowsLiveQualityBeforeFormat(t *testing.T) {
 	]}}}`), &payload); err != nil {
 		t.Fatal(err)
 	}
-	p, err := parseBiliLivePlay(1, "windows", payload, 0)
+	p, err := parseBiliLivePlay(1, "windows", payload, 0, false)
 	if err != nil || p.curQN != 10000 || strings.Join(p.urls, " ") != "https://c/high.flv" || fmt.Sprint(p.acceptQN) != "[10000 400 250]" {
 		t.Fatalf("auto selected qn=%d, lines=%v, menu=%v, err=%v", p.curQN, p.urls, p.acceptQN, err)
 	}
 	for _, requested := range []int{250, 400} {
-		p, err = parseBiliLivePlay(1, "windows", payload, requested)
+		p, err = parseBiliLivePlay(1, "windows", payload, requested, false)
 		if err != nil || p.curQN != 400 || strings.Join(p.urls, " ") != "https://a/low.m3u8" {
 			t.Fatalf("manual %d selected %v, %v", requested, p.urls, err)
 		}
+	}
+}
+
+func TestAndroidLivePrefersFMP4AtEqualQuality(t *testing.T) {
+	var payload biliPlayInfoPayload
+	if err := json.Unmarshal([]byte(`{"live_status":1,"playurl_info":{"playurl":{"stream":[
+		{"protocol_name":"http_hls","format":[
+			{"format_name":"ts","codec":[{"codec_name":"avc","current_qn":400,"base_url":"/ts.m3u8","url_info":[{"host":"https://a"}]}]},
+			{"format_name":"fmp4","codec":[{"codec_name":"avc","current_qn":400,"base_url":"/fmp4.m3u8","url_info":[{"host":"https://b"}]}]}]},
+		{"protocol_name":"http_stream","format":[{"format_name":"flv","codec":[{"codec_name":"avc","current_qn":400,"base_url":"/live.flv","url_info":[{"host":"https://c"}]}]}]}
+	]}}}`), &payload); err != nil {
+		t.Fatal(err)
+	}
+	p, err := parseBiliLivePlay(1, "android", payload, 0, false)
+	if err != nil || strings.Join(p.urls, " ") != "https://b/fmp4.m3u8 https://a/ts.m3u8 https://c/live.flv" {
+		t.Fatalf("Android live alternatives = %v, %v", p.urls, err)
 	}
 }
 
@@ -50,7 +66,7 @@ func TestWindowsLiveKeepsAlternativeFormats(t *testing.T) {
 	]}}}`), &payload); err != nil {
 		t.Fatal(err)
 	}
-	p, err := parseBiliLivePlay(1, "windows", payload, 0)
+	p, err := parseBiliLivePlay(1, "windows", payload, 0, false)
 	if err != nil || strings.Join(p.urls, " ") != "https://c/a.flv https://a/a.m3u8 https://b/a.m3u8" {
 		t.Fatalf("Windows live alternatives = %v, %v", p.urls, err)
 	}
@@ -101,6 +117,10 @@ func TestLivePlayURLSilentDowngradeRetryAndCDNScoring(t *testing.T) {
 				t.Errorf("unexpected getRoomPlayInfo params: %v", q)
 			}
 
+			if q.Get("room_id") == "685" && qn == "30000" {
+				_, _ = w.Write([]byte(`{"code":0,"data":{"live_status":1,"playurl_info":{"playurl":{"stream":[]}}}}`))
+				return
+			}
 			// Simulate Bilibili's silent fallback bug on unsupported high tiers:
 			// qn=30000 and qn=20000 silently drop to 150; logged-out qn=400 drops to 150 while qn=250 grants 250;
 			// logged-in qn=10000 grants 10000.
@@ -200,6 +220,22 @@ func TestLivePlayURLSilentDowngradeRetryAndCDNScoring(t *testing.T) {
 	wantAuthQNs := []string{"30000", "20000", "10000"}
 	if strings.Join(authQNs, ",") != strings.Join(wantAuthQNs, ",") {
 		t.Fatalf("authed retry QN sequence = %v, want %v", authQNs, wantAuthQNs)
+	}
+
+	mu.Lock()
+	requestedQN = nil
+	mu.Unlock()
+	if _, err := c.LivePlayURL(ctx, 685, 30000); err == nil {
+		t.Fatal("empty manual tier must not silently change quality")
+	}
+	recovered, err := c.LivePlayURL(ctx, 685, 0)
+	if err != nil || recovered.Quality != 10000 || len(recovered.URLs) == 0 {
+		t.Fatalf("empty auto tier: quality=%d, err=%v", recovered.Quality, err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if got := strings.Join(requestedQN, ","); got != "30000,30000,10000" {
+		t.Fatalf("manual then automatic QNs = %s", got)
 	}
 }
 

@@ -3,7 +3,6 @@ package core
 import (
 	"context"
 	"net/url"
-	"slices"
 	"strings"
 	"sync"
 
@@ -22,6 +21,8 @@ type adapter interface {
 	Feed(ctx context.Context, q FeedQuery) (FeedPage, error)
 	Detail(ctx context.Context, q DetailQuery) (Detail, error)
 	Comments(ctx context.Context, id, cursor string) (CommentPage, error)
+	// PostComment publishes a comment or reply and answers it as posted.
+	PostComment(ctx context.Context, req CommentPostRequest) (Comment, error)
 	// Search answers one page: its items, and in NextCursor the next.
 	Search(ctx context.Context, q, cursor string) (SearchSection, error)
 	Suggest(ctx context.Context, q string) ([]string, error)
@@ -68,6 +69,37 @@ type historyRemover interface {
 	RemoveHistory(id string) error
 }
 
+// commentReplier is an optional adapter capability for modes that page through
+// replies under a single comment thread (GET /modes/{mode}/comments?replyId=...).
+type commentReplier interface {
+	CommentReplies(ctx context.Context, id, replyID, cursor string) (CommentPage, error)
+}
+
+// commentLiker likes or unlikes a comment (POST /modes/{mode}/comments/like).
+type commentLiker interface {
+	LikeComment(ctx context.Context, req CommentLikeRequest) error
+}
+
+// accountSwitcher keeps several logins of a mode (/auth/{mode}/accounts);
+// a QR login while signed in adds one. Switching or removing the active one
+// changes the mode's session, as AuthUpdated tells the clients.
+type accountSwitcher interface {
+	Accounts(ctx context.Context) []SavedAccount
+	SwitchAccount(ctx context.Context, id string) error
+	RemoveAccount(ctx context.Context, id string) error
+}
+
+// seekPreviewer answers a video's seek preview frames (GET /seek-preview), the
+// endpoint its PlaySession names in SeekPreviewEndpoint; nil when it has none.
+type seekPreviewer interface {
+	SeekPreview(ctx context.Context, id string, ep int) (*SeekPreview, error)
+}
+
+// emoteProvider lists the comment emote panel (GET /modes/{mode}/emotes).
+type emoteProvider interface {
+	Emotes(ctx context.Context) ([]EmotePackage, error)
+}
+
 // FeedQuery is GET /modes/{mode}/feed.
 type FeedQuery struct {
 	Channel string
@@ -80,6 +112,25 @@ type DetailQuery struct {
 	ID      string
 	SiteKey string
 	Extra   map[string]any
+}
+
+// authorHero is the creator heading an author:<id> feed, in every mode but
+// Douyin, whose dyUserCard (id user:<secUid>, 3:4) predates it.
+func authorHero(e *env, m Mode, id, name, avatar, subtitle string, extra map[string]any) *MediaCard {
+	return &MediaCard{
+		Source: m, ID: "author:" + id, Title: name, Author: name, AuthorID: id, Subtitle: subtitle,
+		Cover: e.ImageURL(m, avatar), CoverFormat: "auto", Aspect: Aspect1x1, Extra: extra,
+	}
+}
+
+// creatorExtra is a creator card's stats. liked and works are what Android's
+// CreatorScreen reads, likes and worksCount the iOS app's names for them.
+// followers is a count, or YouTube's own text ("1.2M subscribers").
+func creatorExtra(followed, canFollow bool, signature string, followers any, likes, works int64) map[string]any {
+	return map[string]any{
+		"kind": "user", "followed": followed, "canFollow": canFollow, "signature": signature,
+		"followers": followers, "liked": likes, "likes": likes, "works": works, "worksCount": works,
+	}
 }
 
 // base answers ErrUnsupported to everything; modes embed it.
@@ -97,6 +148,9 @@ func (base) Detail(context.Context, DetailQuery) (Detail, error) {
 }
 func (base) Comments(context.Context, string, string) (CommentPage, error) {
 	return CommentPage{}, ErrUnsupported("该模式没有评论")
+}
+func (base) PostComment(context.Context, CommentPostRequest) (Comment, error) {
+	return Comment{}, ErrUnsupported("该平台暂不支持发表评论")
 }
 func (base) Search(context.Context, string, string) (SearchSection, error) {
 	return SearchSection{}, ErrUnsupported("该模式不支持搜索")
@@ -169,9 +223,10 @@ func pluginModeInfo(m plugin.Manifest) ModeInfo {
 		Group:        m.EffectiveGroup(),
 		AccentColor:  m.EffectiveAccent(),
 		IsVertical:   m.IsVertical,
-		Capabilities: slices.Clone(m.Capabilities),
+		Capabilities: m.EffectiveCapabilities(),
 		IconURL:      iconURL,
 		IsPlugin:     true,
+		Layout:       m.Layout,
 	}
 }
 

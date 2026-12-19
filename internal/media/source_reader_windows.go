@@ -11,15 +11,125 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
-	"github.com/egoist/mygo/audio"
 	"github.com/egoist/mygo/ui"
 )
 
 const sourceReaderMaxFile = 512 << 20
 
+// Media Engine can reject a codec in SetSource or later in its error event.
+// Keep the original request for that event, including headers and CENC keys.
+func openWithReaderFallback(ctx context.Context, source, proxyURL string, release func(), vod bool, opts StreamOptions) (*Live, error) {
+	l, err := openProxiedVideo(ctx, proxyURL, release, vod, opts)
+	if !sourceReaderCandidate(vod, proxyURL, opts) {
+		return l, err
+	}
+	open := func(ctx context.Context) (*Live, error) {
+		log.Print("Media Engine could not play the video, trying Source Reader")
+		return openSourceReaderStream(ctx, source, opts)
+	}
+	if err == nil {
+		l.fallback = &readerFallback{open: open}
+	} else if ctx.Err() == nil && readerRecovers(err) {
+		return open(ctx)
+	}
+	return l, err
+}
+
+// Live.mu protects the handoff. Only Sync replaces a player, so a query
+// such as Frame cannot close the engine the view is about to draw.
+type readerFallback struct {
+	open   func(context.Context) (*Live, error)
+	cancel context.CancelFunc
+	ready  *Live
+	err    error
+}
+
+func (r *readerFallback) close() {
+	if r.cancel != nil {
+		r.cancel()
+	}
+	if r.ready != nil {
+		r.ready.Close()
+	}
+}
+
+func (l *Live) retryReader(old *ui.VideoPlayer, cause error) bool {
+	if !readerRecovers(cause) {
+		return false
+	}
+	l.mu.Lock()
+	r := l.fallback
+	if l.closed || l.vp != old || r == nil {
+		l.mu.Unlock()
+		return false
+	}
+	if r.cancel == nil {
+		// Sync logs a failure only when nothing retries it.
+		if route := l.diagRoute; route != nil {
+			l.diagRoute = nil
+			defer route.logMFPlaybackFailure(cause.Error()) // after l.mu
+		}
+		// The opening context expires as soon as OpenVideo returns. Live.Close
+		// owns this operation, including shutdown while the download runs.
+		ctx, cancel := context.WithCancel(context.Background())
+		r.cancel = cancel
+		if l.split != nil && l.split.p != nil {
+			l.split.p.Pause()
+		}
+		playback.jobs.Go(func() {
+			defer cancel()
+			reader, err := r.open(ctx)
+			l.mu.Lock()
+			if l.fallback == r {
+				r.ready, r.err = reader, err
+				l.mu.Unlock()
+				return
+			}
+			l.mu.Unlock()
+			if reader != nil {
+				reader.Close()
+			}
+		})
+	}
+	reader := r.ready
+	if reader == nil {
+		l.mu.Unlock()
+		return true
+	}
+	// Transfer the two decoders together. Keep the original proxy alive
+	// for subtitle consumers that already hold its URL.
+	vp, split := reader.vp, l.split
+	l.vp, l.split, l.fallback = vp, reader.split, nil
+	reader.vp, reader.split = nil, nil
+	l.afterPins = append(l.afterPins, func() {
+		closeWindowsPlayer(old)
+		if split != nil {
+			split.close()
+		}
+		reader.Close()
+	})
+	if l.seeking && !l.hasPending {
+		l.pendingSeek, l.hasPending = l.seekTarget, true
+	}
+	l.vpReady, l.ratePending = true, false
+	loop, muted, paused, speed := l.loop, l.muted, l.paused, l.speed
+	vol := l.volumeLocked()
+	l.mu.Unlock()
+	vp.SetLoop(loop)
+	vp.SetMuted(muted)
+	vp.SetVolume(vol)
+	vp.SetRate(speed)
+	if !paused {
+		vp.Play()
+	}
+	return true
+}
+
 func openSourceReaderStream(ctx context.Context, source string, opts StreamOptions) (*Live, error) {
+	opts.SourceReader = true
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	proxyURL, release, err := localProxy.registerOptions(ctx, source, opts, true)
@@ -132,6 +242,35 @@ func writeSourceReaderDASH(ctx context.Context, dst io.Writer, p *dashPlan) erro
 	return nil
 }
 
+// Subtitle readers receive only the path, and may outlive the player.
+var sourceFiles = struct {
+	sync.Mutex
+	refs map[string]int
+}{refs: make(map[string]int)}
+
+func retainSubtitleSource(path string) bool {
+	sourceFiles.Lock()
+	defer sourceFiles.Unlock()
+	if sourceFiles.refs[path] == 0 {
+		return false
+	}
+	sourceFiles.refs[path]++
+	return true
+}
+
+func releaseSourceFile(path string) {
+	sourceFiles.Lock()
+	defer sourceFiles.Unlock()
+	sourceFiles.refs[path]--
+	if sourceFiles.refs[path] != 0 {
+		return
+	}
+	delete(sourceFiles.refs, path)
+	if err := os.Remove(path); err != nil {
+		VideoDiagf("remove Source Reader file: %v", err)
+	}
+}
+
 func openSourceReaderFile(path string, opts StreamOptions) (*Live, error) {
 	start := time.Now()
 	f, err := Open(path)
@@ -159,7 +298,30 @@ func openSourceReaderFile(path string, opts StreamOptions) (*Live, error) {
 		}
 		sound = &mp4Sound{AudioDecoder: a, first: first[:n]}
 	}
-	vp, err := ui.NewVideoPlayer(dec) // decodes the first picture
+	vp, err := NewSourcePlayer(dec)
+	if sourceReaderRejection(err) {
+		// Keep the native HRESULT for codec repair if the file isn't a
+		// supported HEVC track or software decoding also rejects it.
+		soft, fallbackErr := openHEVCMP4(path)
+		if fallbackErr == nil {
+			dec.soft = soft
+			vp, fallbackErr = NewSourcePlayer(dec)
+			if fallbackErr == nil {
+				vp.stream = func(stop <-chan struct{}, frames chan<- sourceFrame) {
+					dec.mu.Lock()
+					defer dec.mu.Unlock()
+					if !dec.closed {
+						soft.stream(stop, frames)
+					}
+				}
+				log.Print("Source Reader: using built-in HEVC decoder")
+				err = nil
+			}
+		}
+		if fallbackErr != nil {
+			VideoDiagf("software HEVC fallback: %v", fallbackErr)
+		}
+	}
 	if err != nil {
 		dec.Close()
 		if sound != nil {
@@ -171,18 +333,22 @@ func openSourceReaderFile(path string, opts StreamOptions) (*Live, error) {
 	log.Printf("Source Reader: first picture %dx%d after %v", w, h, time.Since(start).Round(time.Millisecond))
 	vp.Pause()
 	vp.SetMuted(true)
-	live := newLive(vp, func() {
-		dec.Close()
-		if sound != nil {
-			sound.Close()
-		}
-		if err := os.Remove(path); err != nil {
-			VideoDiagf("remove Source Reader file: %v", err)
-		}
-	}, true, opts)
+	sourceFiles.Lock()
+	sourceFiles.refs[path] = 1
+	if sound != nil {
+		sourceFiles.refs[path]++
+	}
+	sourceFiles.Unlock()
+	finish := dec.onClose
+	dec.onClose = func() {
+		releaseSourceFile(path)
+		finish()
+	}
+	live := newLive(vp, nil, true, opts)
 	live.subtitleInput.url = path
 	if sound != nil {
-		live.split = &splitAudio{mp4: sound, p: audio.NewPlayer(sound)}
+		sound.onClose = func() { releaseSourceFile(path) }
+		live.split = &splitAudio{mp4: sound, p: newAudioPlayer(sound, &live.boost)}
 		live.split.p.SetPreservesPitch(true)
 		vp.SetVolume(live.volumeLocked()) // live is not shared yet
 	}

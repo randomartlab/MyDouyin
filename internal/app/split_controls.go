@@ -106,7 +106,7 @@ func (a *app) sideClock(sp sidePlay) string {
 	if a.split.seeking && sp.dur > 0 {
 		at = time.Duration(float64(sp.dur) * float64(a.split.seekAt))
 	}
-	return clock(at) + " / " + clock(sp.dur)
+	return playerTime(clock(at), clock(sp.dur))
 }
 
 // speedLabel is speed s as a chip says it: 倍速 at 1x.
@@ -182,8 +182,8 @@ func (a *app) sideControls(c *ui.Context, sp sidePlay, w float32) {
 			}
 			ui.Box(c).Grow(1)
 			if show[sideBarDanmaku] && sp.dmFly != nil {
-				if sideChip(c, "split-side-dm", "弹", onOff(a.dmOff, "副栏开启弹幕", "副栏关闭弹幕"), !a.dmOff, false).Clicked() {
-					a.dmOff = !a.dmOff
+				if sideChip(c, "split-side-dm", "弹", onOff(a.dmHidden(a.split.side), "副栏开启弹幕", "副栏关闭弹幕"), !a.dmHidden(a.split.side), false).Clicked() {
+					a.toggleDanmaku(a.split.side)
 					if sp.dmLoad != nil {
 						sp.dmLoad()
 					}
@@ -318,14 +318,9 @@ func sideEpisodeItem(c *ui.Context, i int, o sideOption) ui.Element {
 func (a *app) sideVolumeButton(c *ui.Context) {
 	silent := a.split.sideMuted || a.sideVolume() == 0
 	label := onOff(silent, "副栏取消静音", "副栏静音")
+	nudge := func(d float64) { a.setSideVolume(a.sideVolume()+d, false) }
 	b := iconButton(c.Key("split-side-volume"), onOff(silent, iconMuted, iconVolume), sideBarIcon+1, pal.text, label).
-		HandleInput(func(ev ui.InputEvent) bool {
-			d, ok := wheelVolume(ev)
-			if ok {
-				a.setSideVolume(a.sideVolume()+d, false)
-			}
-			return ok
-		})
+		HandleInput(a.volumeWheel(nudge))
 	if b.Clicked() {
 		v := a.sideVolume()
 		if silent && v == 0 {
@@ -349,24 +344,10 @@ func (a *app) sideVolumeButton(c *ui.Context) {
 		a.split.volumeRect, a.split.volumeHeld = ui.Rect{}, false
 	}
 	open := a.split.menu == sideMenuVolume
-	barMenuRect(c, "split-side-volume-menu", b, &open, 48, func() {
-		v := onOff(a.split.sideMuted, 0, a.sideVolume())
-		ui.Text(c, tl(strconv.Itoa(int(math.Round(v*100))))).FontSize(12).TextColor(vid.text).AlignSelf(ui.Center).Margin(4, 0)
-		const knob, track = 14, 4
-		sl := ui.SliderBase(c.Key("split-side-volume-slider"), &v, 0, 1).Vertical().Size(knob+12, 110).PaddingY(knob / 2).Step(0.01).
-			AlignSelf(ui.Center).FocusRing(false).Label(tl("副栏音量大小"))
-		_, a.split.volumeHeld = sl.PressedButton()
-		if sl.Changed() {
+	a.volumeMenu(c, "split-side-volume-menu", b, &open, nudge, func() {
+		if v, ok := a.volumeControl(c, "split-side-volume", "副栏音量大小", onOff(a.split.sideMuted, 0, a.sideVolume()), &a.split.volumeHeld); ok {
 			a.setSideVolume(v, false)
 		}
-		sl.Draw(func(p *ui.Painter, r ui.Rect) {
-			top, foot := r.Y+knob/2, r.Y+r.H-knob/2
-			x := r.X + (r.W-track)/2
-			y := foot - (foot-top)*float32(v)
-			p.Fill(ui.Rect{X: x, Y: top - track/2, W: track, H: foot - top + track}, ui.RGBA(255, 255, 255, 0.2), track/2)
-			p.Fill(ui.Rect{X: x, Y: y, W: track, H: foot - y + track/2}, vid.accent, track/2)
-			p.Fill(ui.Rect{X: r.X + (r.W-knob)/2, Y: y - knob/2, W: knob, H: knob}, white, knob/2)
-		})
 	}, &a.split.volumeRect)
 	if !open && a.split.menu == sideMenuVolume {
 		a.split.menu = sideMenuNone
@@ -448,7 +429,7 @@ func (a *app) sideSeekBar(c *ui.Context, sp sidePlay) {
 // stage, while 弹 is on: in the band the picture takes when it shows whole.
 // Its layer is its own, so the main pane's flies on beside it.
 func (a *app) sideDanmaku(c *ui.Context, sp sidePlay, stage ui.Rect) {
-	if sp.dmFly == nil || a.dmOff {
+	if sp.dmFly == nil || a.dmHidden(a.split.side) {
 		return
 	}
 	top, height := float32(0), stage.H

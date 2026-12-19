@@ -1,0 +1,113 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="64 64 896 896" width="1024" height="1024">
+  <defs>
+    <clipPath id="sqClip">
+      <rect x="64" y="64" width="896" height="896" rx="206" />
+    </clipPath>
+
+    <!-- Cool porcelain silver-white backdrop matching MyFanqie, MyBili, MyYouTube & MyXimalaya -->
+    <linearGradient id="bgGrad" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#D7E0EC" />
+      <stop offset="42%" stop-color="#EEF2F8" />
+      <stop offset="100%" stop-color="#DCE4F0" />
+    </linearGradient>
+
+    <linearGradient id="sqRim" x1="0.2" y1="0" x2="0.8" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.95" />
+      <stop offset="100%" stop-color="#94A3B8" stop-opacity="0.55" />
+    </linearGradient>
+
+    <!-- Elevated sculpted pure-white cushion matching MyXimalaya & MyCCTV -->
+    <linearGradient id="porcelainCushion" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="74%" stop-color="#FCFDFE" />
+      <stop offset="100%" stop-color="#F1F5FB" />
+    </linearGradient>
+
+    <!-- Sculpted deep obsidian bookmark ribbon echoing MyFanqie leaves & MyXimalaya band -->
+    <linearGradient id="obsidianTab" x1="0.2" y1="0" x2="0.8" y2="1">
+      <stop offset="0%" stop-color="#354361" />
+      <stop offset="54%" stop-color="#161D2E" />
+      <stop offset="100%" stop-color="#070A12" />
+    </linearGradient>
+
+    <!-- Fanned back & middle book pages in airy WeRead sky-azure -->
+    <linearGradient id="pageBack" x1="0.15" y1="0.1" x2="0.9" y2="0.9">
+      <stop offset="0%" stop-color="#BCE3FF" />
+      <stop offset="100%" stop-color="#7EC4FF" />
+    </linearGradient>
+
+    <linearGradient id="pageMid" x1="0.15" y1="0.08" x2="0.88" y2="0.92">
+      <stop offset="0%" stop-color="#78C4FF" />
+      <stop offset="100%" stop-color="#398FF8" />
+    </linearGradient>
+
+    <!-- Signature WeRead luminous azure-cobalt front cover -->
+    <linearGradient id="coverBlue" x1="0.15" y1="0.05" x2="0.85" y2="0.95">
+      <stop offset="0%" stop-color="#45AAFF" />
+      <stop offset="52%" stop-color="#1B6FF2" />
+      <stop offset="100%" stop-color="#0D4EC2" />
+    </linearGradient>
+
+    <filter id="cushionShadow" filterUnits="userSpaceOnUse" x="64" y="64" width="896" height="896">
+      <feDropShadow dx="0" dy="22" stdDeviation="26" flood-color="#0F172A" flood-opacity="0.16" />
+      <feDropShadow dx="0" dy="4" stdDeviation="8" flood-color="#0F172A" flood-opacity="0.08" />
+    </filter>
+
+    <filter id="bookShadow" filterUnits="userSpaceOnUse" x="64" y="64" width="896" height="896">
+      <feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#1B6FF2" flood-opacity="0.28" />
+    </filter>
+
+    <filter id="pageDrop" filterUnits="userSpaceOnUse" x="64" y="64" width="896" height="896">
+      <feDropShadow dx="6" dy="4" stdDeviation="7" flood-color="#0B3B99" flood-opacity="0.18" />
+    </filter>
+
+    <filter id="coverDrop" filterUnits="userSpaceOnUse" x="64" y="64" width="896" height="896">
+      <feDropShadow dx="8" dy="5" stdDeviation="9" flood-color="#0A348A" flood-opacity="0.24" />
+    </filter>
+
+    <filter id="tabShadow" filterUnits="userSpaceOnUse" x="64" y="64" width="896" height="896">
+      <feDropShadow dx="0" dy="8" stdDeviation="9" flood-color="#0F172A" flood-opacity="0.22" />
+    </filter>
+  </defs>
+
+  <g clip-path="url(#sqClip)">
+    <rect x="64" y="64" width="896" height="896" fill="url(#bgGrad)" />
+
+    <!-- Elevated sculptural pure-white tile -->
+    <g filter="url(#cushionShadow)">
+      <rect x="198" y="198" width="628" height="628" rx="154" fill="url(#porcelainCushion)" stroke="#FFFFFF" stroke-width="3" />
+    </g>
+
+    <!-- Iconic WeRead 3-layer fanned perspective book -->
+    <g filter="url(#bookShadow)">
+      <!-- Outermost back page leaf -->
+      <rect x="344" y="346" width="346" height="344" rx="34" fill="url(#pageBack)" />
+
+      <!-- Middle fanned page leaf -->
+      <g filter="url(#pageDrop)">
+        <path
+          d="M 344 360 C 344 344 356 332 372 330 L 614 318 C 632 317 646 331 646 349 L 646 687 C 646 705 632 719 614 718 L 372 706 C 356 705 344 692 344 676 Z"
+          fill="url(#pageMid)"
+        />
+      </g>
+
+      <!-- Front angled WeRead azure hardcover leaf -->
+      <g filter="url(#coverDrop)">
+        <path
+          d="M 336 352 C 336 335 348 322 365 319 L 562 294 C 581 291 598 306 598 326 L 598 708 C 598 728 581 743 562 740 L 365 715 C 348 712 336 699 336 682 Z"
+          fill="url(#coverBlue)"
+        />
+      </g>
+    </g>
+
+    <!-- Sculpted deep obsidian swallowtail bookmark ribbon tucked over top of cover -->
+    <g filter="url(#tabShadow)">
+      <path
+        d="M 442 280 C 442 271 449 264 458 264 L 496 264 C 505 264 512 271 512 280 L 512 406 C 512 413 504 417 498 412 L 477 394 L 456 412 C 450 417 442 413 442 406 Z"
+        fill="url(#obsidianTab)"
+      />
+    </g>
+  </g>
+
+  <rect x="66.5" y="66.5" width="891" height="891" rx="203.5" fill="none" stroke="url(#sqRim)" stroke-width="5" />
+</svg>

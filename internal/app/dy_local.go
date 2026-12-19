@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"douyin/internal/dy"
+	"douyin/internal/tiktok"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 )
@@ -42,6 +43,62 @@ const localIDPrefix = "local:"
 func isLocalVideo(v dy.Video) bool { return strings.HasPrefix(v.ID, localIDPrefix) }
 
 func localVideoPath(v dy.Video) string { return strings.TrimPrefix(v.ID, localIDPrefix) }
+
+// localSidecars is what a local video's file has beside it, as a download
+// saves them: its bullet comments in time order (<name>.xml, else
+// <name>.ass), and a subtitle track for each <name>[.lang].srt, its cues at
+// the same index.
+type localSidecars struct {
+	danmaku []dy.Danmaku
+	tracks  []dy.SubtitleTrack
+	cues    [][]tiktok.SubtitleCue
+}
+
+// localSidecars is s's sidecars once read, nil meanwhile: the first ask
+// reads them in the background, once for the slot.
+func (a *app) localSidecars(s *slot) *localSidecars {
+	if s.sidecars != nil || s.sidecarsLoading || !isLocalVideo(s.v) {
+		return s.sidecars
+	}
+	s.sidecarsLoading = true
+	path := localVideoPath(s.v)
+	go func() {
+		sc := readLocalSidecars(path)
+		a.post(func() { s.sidecars, s.sidecarsLoading = sc, false })
+	}()
+	return nil
+}
+
+func readLocalSidecars(path string) *localSidecars {
+	sc := &localSidecars{}
+	for _, e := range loadLocalDanmakuSidecar(path) {
+		sc.danmaku = append(sc.danmaku, dy.Danmaku{At: e.At, Text: e.Text})
+	}
+	slices.SortStableFunc(sc.danmaku, func(x, y dy.Danmaku) int { return cmp.Compare(x.At, y.At) })
+	for _, f := range loadLocalSubtitleSidecars(path) {
+		cues := make([]tiktok.SubtitleCue, len(f.Cues))
+		for i, c := range f.Cues {
+			cues[i] = tiktok.SubtitleCue{Start: c.From, End: c.To, Text: c.Text}
+		}
+		sc.tracks = append(sc.tracks, dy.SubtitleTrack{Lang: f.Lang, Label: f.Label, URL: localSubtitleScheme + f.Path})
+		sc.cues = append(sc.cues, cues)
+	}
+	return sc
+}
+
+// localSubtitleScheme marks a local video's subtitle track as one of its
+// sidecars, read with it rather than fetched.
+const localSubtitleScheme = "local://"
+
+// cuesOf is the cues of the track at url.
+func (sc *localSidecars) cuesOf(url string) []tiktok.SubtitleCue {
+	for i, tr := range sc.tracks {
+		if tr.URL == url {
+			return sc.cues[i]
+		}
+	}
+	return nil
+}
 
 // localVideoExts are the files 本地 lists. A file still downloading, as
 // .part or .crdownload, has its own extension and is left out.
@@ -300,16 +357,18 @@ func (a *app) toggleLocal(s *slot, save bool) {
 	if save {
 		st.Saved = !st.Saved
 		s.v.Saved = st.Saved
+		a.sayTurned(true, st.Saved)
 	} else {
 		st.Liked = !st.Liked
 		s.v.Liked = st.Liked
+		a.sayTurned(false, st.Liked)
 	}
 	a.lv.put(path, st)
 }
 
 // localKeys are the 抖音 keys that work over a local video: the rest ask
 // Douyin about it.
-var localKeys = map[keyActionID]bool{actLike: true, actCollect: true, actAutoNext: true, actLocalCategory: true, actLocalTrash: true}
+var localKeys = map[keyActionID]bool{actLike: true, actCollect: true, actAutoNext: true, actLocalCategory: true, actLocalTrash: true, actVideoMute: true}
 
 // cleanCategory is name as a category is named, or "" where it cannot
 // be one: empty, or another's name.
@@ -605,7 +664,7 @@ func (a *app) localGrid(c *ui.Context, p *page) {
 		return
 	}
 	w, _ := a.roomSize(c)
-	inner := w - contentLeft - 24 - barGutter - 16
+	inner := w - a.pageLeft() - 24 - barGutter - 16
 	cols := max(2, int((inner+16)/(180+16)))
 	rows := (len(p.list) + cols - 1) / cols
 	p.gridList.KeepOffset = true

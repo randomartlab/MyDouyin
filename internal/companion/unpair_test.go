@@ -1,12 +1,14 @@
 package companion
 
 import (
+	"context"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"testing"
 	"testing/synctest"
+	"time"
 )
 
 func testTV(t *testing.T, httpClient *http.Client, id string) *Client {
@@ -162,6 +164,76 @@ func TestUnpairRightAfterConnectEndsOffline(t *testing.T) {
 		synctest.Wait()
 		if len(shown) == 0 || shown[len(shown)-1] || tv.Online() {
 			t.Fatalf("statuses shown = %v, online = %v; want offline last", shown, tv.Online())
+		}
+	})
+}
+
+// silentConn is a link to a desktop that lost power: once cut, nothing
+// arrives and what the TV sends goes nowhere, and no FIN ever ends a read.
+type silentConn struct {
+	net.Conn
+	cut  chan struct{}
+	done chan struct{}
+}
+
+func (c *silentConn) Read(p []byte) (int, error) {
+	select {
+	case <-c.cut:
+		<-c.done
+		return 0, net.ErrClosed
+	default:
+		return c.Conn.Read(p)
+	}
+}
+
+func (c *silentConn) Write(p []byte) (int, error) {
+	select {
+	case <-c.cut:
+		return len(p), nil
+	default:
+		return c.Conn.Write(p)
+	}
+}
+
+func (c *silentConn) Close() error {
+	select {
+	case <-c.done:
+	default:
+		close(c.done)
+	}
+	return c.Conn.Close()
+}
+
+// A desktop switched off at the wall goes offline within one ping instead
+// of after TCP's minutes-long timeout, so MyTV stops sending T3 calls to it
+// and falls back to the TV's own engine (#812).
+func TestPoweredOffDesktopGoesOffline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := NewServer(ServerConfig{}, Handlers{})
+		srv := httptest.NewTestServer(t, s.routes())
+		cut := make(chan struct{})
+		tr := srv.Client().Transport.(*http.Transport).Clone()
+		dial := tr.DialContext
+		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			c, err := dial(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			return &silentConn{Conn: c, cut: cut, done: make(chan struct{})}, nil
+		}
+		tv := testTV(t, &http.Client{Transport: tr}, "A")
+		pairTV(t, tv, s, "desktop")
+		var shown []bool
+		go tv.Run(t.Context(), nil, func(online bool) { shown = append(shown, online) })
+		synctest.Wait()
+		if !tv.Online() {
+			t.Fatal("TV did not connect")
+		}
+		close(cut)
+		time.Sleep(clientPingEvery + clientPingWait + time.Second)
+		synctest.Wait()
+		if tv.Online() || len(shown) < 2 || shown[1] {
+			t.Fatalf("online = %v, statuses = %v; want offline after a missed ping", tv.Online(), shown)
 		}
 	})
 }

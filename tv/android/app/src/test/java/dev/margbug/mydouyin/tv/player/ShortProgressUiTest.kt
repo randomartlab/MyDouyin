@@ -1,22 +1,30 @@
 package dev.margbug.mydouyin.tv.player
 
+import android.content.pm.PackageManager
 import android.os.Looper
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.TouchInjectionScope
 import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.doubleClick
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
@@ -34,6 +42,7 @@ import androidx.media3.common.VideoSize
 import androidx.media3.common.text.CueGroup
 import androidx.media3.common.util.Size
 import androidx.media3.exoplayer.ExoPlayer
+import dev.margbug.mydouyin.tv.core.Chapter
 import dev.margbug.mydouyin.tv.core.CoreClient
 import dev.margbug.mydouyin.tv.core.CoreEndpoint
 import dev.margbug.mydouyin.tv.core.Episode
@@ -41,6 +50,7 @@ import dev.margbug.mydouyin.tv.core.MediaCard
 import dev.margbug.mydouyin.tv.core.Mode
 import dev.margbug.mydouyin.tv.core.PlayActions
 import dev.margbug.mydouyin.tv.core.PlayRequest
+import dev.margbug.mydouyin.tv.core.TapToPause
 import dev.margbug.mydouyin.tv.core.PlaySession
 import dev.margbug.mydouyin.tv.remote.KeyInput
 import dev.margbug.mydouyin.tv.remote.KeyPhase
@@ -52,6 +62,8 @@ import dev.margbug.mydouyin.tv.ui.AppRoot
 import dev.margbug.mydouyin.tv.ui.AppViewModel
 import dev.margbug.mydouyin.tv.ui.CoreUi
 import dev.margbug.mydouyin.tv.ui.LocalIsTv
+import dev.margbug.mydouyin.tv.ui.detectIsTvDevice
+import dev.margbug.mydouyin.tv.ui.phone.LONG_STAGE_TAG
 import java.lang.reflect.Proxy
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -70,6 +82,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowLooper
 
@@ -260,8 +273,47 @@ class ShortProgressUiTest {
     @Test
     fun longStagePreviewsUntilReleaseAndCancelsWithoutSeeking() = exerciseStageSeek(short = false)
 
+    @Test
+    @Config(qualifiers = "sw412dp-w412dp-h915dp-port-xhdpi")
+    fun chapterSwitchOnPhone() = exerciseChapterSwitch(tv = false)
+
+    @Test
+    fun chapterSwitchOnTv() = exerciseChapterSwitch(tv = true)
+
+    private fun exerciseChapterSwitch(tv: Boolean) {
+        val vm = createReadyVm()
+        val player = FakePlayerState(45_000L, 180_000L)
+        val session = PlaySession(
+            "chapters", Mode.BILI, "BV123", streamUrl = "", durationSec = 180,
+            chapters = listOf(Chapter("开场", 0, 45), Chapter("正文", 45, 120), Chapter("尾声", 120)),
+        )
+        composeRule.setContent { CompositionLocalProvider(LocalIsTv provides tv) { AppRoot(vm) } }
+        composeRule.runOnIdle {
+            attachPlayer(vm.playback, player.asExoPlayer())
+            vm.intent(UiIntent.PlayLong(live = false))
+            vm.playback.applyOpenedState(session, PlayRequest(session.source, session.id))
+            if (tv) vm.onKey(KeyInput(RemoteKey.MENU, KeyPhase.DOWN))
+        }
+        if (!tv) {
+            // The phone long player keeps its chapters in the 简介 tab, the playing one marked.
+            composeRule.onNodeWithText("00:45/03:00").assertIsDisplayed()
+            composeRule.onNode(hasText("正文") and hasClickAction()).assertIsDisplayed().assertIsSelected()
+            composeRule.onNode(hasText("尾声") and hasClickAction()).performClick()
+            assertEquals(listOf(120_000L), player.seeks)
+            return
+        }
+        composeRule.onNodeWithText("章节").performClick()
+        val current = composeRule.onNodeWithText("00:45  正文").assertIsDisplayed().assertIsSelected()
+        if (tv) current.assertIsFocused()
+        composeRule.onNodeWithText("02:00  尾声").performClick()
+        assertEquals(listOf(120_000L), player.seeks)
+        composeRule.onNodeWithText("00:45  正文").assertDoesNotExist()
+    }
+
     private fun exerciseStageSeek(short: Boolean) {
         val vm = createReadyVm()
+        // The middle tap plays or pauses at once under 单击暂停 (#868).
+        vm.pinTapToPause(TapToPause.SINGLE)
         val player = FakePlayerState(45_000L, 180_000L)
         val session = if (short) douyinSession() else douyinSession().copy(source = Mode.BILI, isVertical = false)
         composeRule.setContent {
@@ -273,24 +325,28 @@ class ShortProgressUiTest {
             vm.playback.applyOpenedState(session, PlayRequest(session.source, session.id))
         }
         val stage = composeRule.onRoot()
+        // Douyin's feed seeks from the bottom quarter of the stage; above it a sideways swipe is the author's (#987).
+        val from: TouchInjectionScope.() -> Offset = { if (short) Offset(centerX, height * 0.8f) else center }
         stage.performTouchInput {
-            down(center)
+            down(from())
             moveBy(Offset(width / 4f, 0f))
         }
-        val preview = composeRule.onNodeWithText("01:00 / 03:00 (+15s)")
+        // The long player scrubs the whole of a video of 3 minutes or less across the screen (iOS).
+        val preview = composeRule.onNodeWithText(if (short) "01:00 / 03:00 (+15s)" else "01:30 / 03:00")
         preview.assertExists()
+        if (!short) composeRule.onNodeWithText("+00:45").assertExists()
         assertTrue(player.seeks.isEmpty())
         stage.performTouchInput { cancel() }
         preview.assertDoesNotExist()
         assertTrue(player.seeks.isEmpty())
         stage.performTouchInput {
-            down(center)
+            down(from())
             moveBy(Offset(-width / 8f, 0f))
             moveBy(Offset(-width / 8f, -height / 3f))
             up()
         }
         composeRule.waitForIdle()
-        assertEquals(listOf(30_000L), player.seeks)
+        assertEquals(listOf(if (short) 30_000L else 0L), player.seeks)
         composeRule.onNodeWithContentDescription("播放进度").assertExists()
         if (short) {
             stage.performTouchInput { down(center) }
@@ -299,9 +355,178 @@ class ShortProgressUiTest {
             stage.performTouchInput { up() }
             composeRule.runOnIdle { assertFalse(vm.playback.boosted) }
         } else {
-            stage.performTouchInput { doubleClick(center) }
+            // A tap in the middle plays or pauses at once (iOS); double taps are for the sides' 10 s seeks.
+            stage.performTouchInput { click(center) }
             composeRule.runOnIdle { assertTrue(player.playing) }
         }
+    }
+
+    /** #985: holding for 2× in the phone 红果 feed showed 「2.0x 倍速播放中」 over 「▶▶ 2× 倍速中」. */
+    @Test
+    @Config(qualifiers = "sw412dp-w412dp-h915dp-port-xhdpi")
+    fun phoneHongguoFeedShowsOneSpeedBadgeWhileHeld() = assertOneSpeedBadge(tv = false, short = true, hongguoSession())
+
+    @Test
+    @Config(qualifiers = "sw412dp-w412dp-h915dp-port-xhdpi")
+    fun phoneDouyinFeedShowsOneSpeedBadgeWhileHeld() = assertOneSpeedBadge(tv = false, short = true, douyinSession())
+
+    @Test
+    @Config(qualifiers = "sw412dp-w412dp-h915dp-port-xhdpi")
+    fun phoneLongPlayerShowsOneSpeedBadgeWhileHeld() =
+        assertOneSpeedBadge(tv = false, short = false, douyinSession().copy(source = Mode.BILI, isVertical = false))
+
+    @Test
+    fun tvShortFeedShowsOneSpeedBadgeWhileHeld() = assertOneSpeedBadge(tv = true, short = true, hongguoSession())
+
+    private fun assertOneSpeedBadge(tv: Boolean, short: Boolean, session: PlaySession) {
+        val vm = createReadyVm()
+        val player = FakePlayerState(45_000L, 180_000L)
+        composeRule.setContent { CompositionLocalProvider(LocalIsTv provides tv) { AppRoot(vm) } }
+        composeRule.runOnIdle {
+            attachPlayer(vm.playback, player.asExoPlayer())
+            vm.intent(if (short) UiIntent.PlayShort else UiIntent.PlayLong(live = false))
+            vm.playback.applyOpenedState(session, PlayRequest(session.source, session.id))
+        }
+        val speedBadge = hasText("倍速中", substring = true) or hasText("倍速播放", substring = true)
+        composeRule.onAllNodes(speedBadge).assertCountEquals(0)
+
+        composeRule.runOnIdle { vm.playback.boost(true) }
+        composeRule.onAllNodes(speedBadge).assertCountEquals(1)
+        composeRule.onNodeWithText("▶▶ 2× 倍速中").assertIsDisplayed()
+
+        composeRule.runOnIdle { vm.playback.boost(false) }
+        composeRule.onAllNodes(speedBadge).assertCountEquals(0)
+    }
+
+    @Test
+    @Config(qualifiers = "sw1136dp-w1704dp-h1136dp-land-xhdpi")
+    fun landscapeTabletSeeksHorizontallyAndSwipesBetweenDouyinVideos() {
+        val app = RuntimeEnvironment.getApplication()
+        Shadows.shadowOf(app.packageManager).setSystemFeature(PackageManager.FEATURE_TOUCHSCREEN, true)
+        val vm = createReadyVm()
+        val player = FakePlayerState(45_000L, 180_000L)
+        val cards = listOf("dy-1", "dy-2").map { MediaCard(Mode.DOUYIN, it, isVertical = true) }
+        composeRule.runOnIdle {
+            vm.openCard(cards.first(), cards)
+            attachPlayer(vm.playback, player.asExoPlayer())
+            vm.playback.applyOpenedState(douyinSession(), PlayRequest(Mode.DOUYIN, "dy-1"))
+        }
+        val tv = mutableStateOf(detectIsTvDevice(app))
+        assertFalse("Both APKs start in touch mode on tablets", tv.value)
+        composeRule.setContent {
+            CompositionLocalProvider(LocalIsTv provides tv.value) { AppRoot(vm) }
+        }
+        val stage = composeRule.onRoot()
+        // The phone layout's Douyin feed seeks from the bottom quarter (#987); the TV tree below seeks anywhere.
+        stage.performTouchInput {
+            down(Offset(centerX, height * 0.8f))
+            moveBy(Offset(width / 4f, 0f))
+            up()
+        }
+        composeRule.runOnIdle { assertEquals(listOf(60_000L), player.seeks) }
+
+        // The first down after remote use hits the TV tree before Compose switches layouts.
+        fun startSwipeAfterRemote() {
+            composeRule.runOnIdle { tv.value = true }
+            stage.performTouchInput { down(center) }
+            composeRule.runOnIdle { tv.value = false }
+        }
+        startSwipeAfterRemote()
+        stage.performTouchInput {
+            moveBy(Offset(-width / 4f, 0f))
+            up()
+        }
+        composeRule.runOnIdle { assertEquals(listOf(60_000L, 45_000L), player.seeks) }
+        startSwipeAfterRemote()
+        stage.performTouchInput {
+            moveBy(Offset(0f, -height / 4f))
+            up()
+        }
+        composeRule.runOnIdle { assertEquals("dy-2", vm.playbackQueue?.current?.id) }
+        stage.performTouchInput {
+            down(center)
+            moveBy(Offset(0f, height / 4f))
+            up()
+        }
+        composeRule.runOnIdle { assertEquals("dy-1", vm.playbackQueue?.current?.id) }
+    }
+
+    @Test
+    fun tapToPauseSettingPicksWhichTapPausesAndWhichTogglesControls() {
+        val vm = createReadyVm()
+        val player = FakePlayerState(0L, 180_000L, playing = true)
+        val pb = vm.playback
+        val mode = mutableStateOf(TapToPause.DOUBLE)
+        var controlTaps = 0
+        composeRule.runOnIdle {
+            attachPlayer(pb, player.asExoPlayer())
+            pb.applyOpenedState(douyinSession(), PlayRequest(Mode.DOUYIN, "dy-1"))
+        }
+        composeRule.setContent {
+            Box(Modifier.fillMaxSize()) {
+                TouchStageGestures(pb, shortFeed = true, live = false, tapToPause = mode.value, onTap = { controlTaps++ }, onStep = {})
+            }
+        }
+        val stage = composeRule.onRoot()
+        fun tap() {
+            stage.performTouchInput { click(center) }
+            composeRule.mainClock.advanceTimeBy(500L)
+        }
+
+        tap()
+        composeRule.runOnIdle { assertEquals(1, controlTaps); assertTrue(player.playing) }
+        stage.performTouchInput { doubleClick(center) }
+        composeRule.runOnIdle { assertEquals(1, controlTaps); assertFalse(player.playing) }
+
+        composeRule.runOnIdle { mode.value = TapToPause.SINGLE }
+        tap()
+        composeRule.runOnIdle { assertEquals(1, controlTaps); assertTrue(player.playing) }
+        stage.performTouchInput { doubleClick(center) }
+        composeRule.runOnIdle { assertEquals(2, controlTaps); assertTrue(player.playing) }
+    }
+
+    @Test
+    @Config(qualifiers = "sw412dp-w412dp-h915dp-port-xhdpi")
+    fun longPlayerTapToPauseSettingPicksTheTapThatPauses() {
+        val vm = createReadyVm()
+        assertEquals(TapToPause.DOUBLE, vm.settings.tapToPause)
+        val player = FakePlayerState(45_000L, 180_000L, playing = true)
+        val session = douyinSession().copy(source = Mode.BILI, isVertical = false)
+        composeRule.setContent { CompositionLocalProvider(LocalIsTv provides false) { AppRoot(vm) } }
+        composeRule.runOnIdle {
+            attachPlayer(vm.playback, player.asExoPlayer())
+            vm.intent(UiIntent.PlayLong(live = false))
+            vm.playback.applyOpenedState(session, PlayRequest(session.source, session.id))
+        }
+        composeRule.waitForIdle()
+        val stage = composeRule.onNodeWithTag(LONG_STAGE_TAG)
+        val progress = composeRule.onNodeWithContentDescription("播放进度")
+        progress.assertExists()
+
+        // 双击暂停: a tap in the middle hides the controls and shows them again, never pausing.
+        stage.performTouchInput { click(center) }
+        composeRule.mainClock.advanceTimeBy(500L)
+        composeRule.waitForIdle()
+        assertTrue(player.playing)
+        progress.assertDoesNotExist()
+        stage.performTouchInput { click(center) }
+        composeRule.mainClock.advanceTimeBy(500L)
+        composeRule.waitForIdle()
+        assertTrue(player.playing)
+        progress.assertExists()
+        // A double tap in the middle pauses; one at the right side still seeks 10 s.
+        stage.performTouchInput { doubleClick(center) }
+        composeRule.waitForIdle()
+        assertFalse(player.playing)
+        stage.performTouchInput { doubleClick(Offset(width * 0.9f, centerY)) }
+        composeRule.waitForIdle()
+        assertEquals(listOf(55_000L), player.seeks)
+        assertFalse(player.playing)
+
+        // 单击暂停: the middle tap plays at once.
+        composeRule.runOnIdle { vm.pinTapToPause(TapToPause.SINGLE) }
+        stage.performTouchInput { click(center) }
+        composeRule.runOnIdle { assertTrue(player.playing) }
     }
 
     @Test
@@ -313,7 +538,7 @@ class ShortProgressUiTest {
         composeRule.runOnIdle { pb.applyOpenedState(douyinSession(), PlayRequest(Mode.DOUYIN, "dy-1")) }
         composeRule.setContent {
             Box(Modifier.fillMaxSize()) {
-                TouchStageGestures(pb, shortFeed = true, live = pb.session!!.isLive,
+                TouchStageGestures(pb, shortFeed = true, live = pb.session!!.isLive, tapToPause = TapToPause.DOUBLE,
                     onTap = { error("drag must not tap") }, onStep = steps::add, onSeek = seeks::add)
             }
         }
@@ -405,8 +630,10 @@ class ShortProgressUiTest {
     }
 
     @Test
-    fun touchShortFeedShowsAmbientProgressWhenControlsHiddenAndHidesInCleanMode() {
+    fun touchShortFeedKeepsTheScrubberWhenPausedAndHidesItInCleanMode() {
         val vm = createReadyVm()
+        // The tap below pauses under 单击暂停; under 双击暂停 it hides the controls (#868).
+        vm.pinTapToPause(TapToPause.SINGLE)
         val hg = hongguoSession(id = "hg-ambient", durationSec = 300, resumeSec = 75)
 
         composeRule.setContent {
@@ -422,26 +649,25 @@ class ShortProgressUiTest {
         }
         composeRule.waitForIdle()
 
-        // Controls visible initially: interactive seek bar shown, ambient hairline hidden.
-        composeRule.onNodeWithContentDescription("播放进度").assertExists()
+        // The hairline scrubber and its readout are always on (iOS has no hidden-chrome state).
+        composeRule.onNodeWithContentDescription("播放进度").assertExists().assert(progressApprox(0.25f))
         composeRule.onNodeWithText("01:15 / 05:00").assertExists()
-        composeRule.onNodeWithContentDescription("播放进度条").assertDoesNotExist()
 
-        // Tap upper stage to hide controls -> ambient hairline appears with current progress.
+        // A tap on the stage no longer hides the chrome: the scrubber stays.
         composeRule.onNodeWithText("加载中…").performTouchInput { click(center) }
+        composeRule.mainClock.advanceTimeBy(400)
         composeRule.waitForIdle()
+        composeRule.onNodeWithContentDescription("播放进度").assertExists()
 
-        composeRule.onNodeWithContentDescription("播放进度").assertDoesNotExist()
-        composeRule.onNodeWithContentDescription("播放进度条").assertExists().assert(progressApprox(0.25f))
-
-        // Tap again to show controls, then enter clean-screen mode -> both indicators hide.
-        composeRule.onNodeWithText("加载中…").performTouchInput { click(center) }
-        composeRule.waitForIdle()
+        // Clean screen from the share / more sheet hides it; 退出清屏 brings it back.
+        composeRule.onNodeWithContentDescription("分享和更多").performClick()
         composeRule.onNodeWithText("清屏").performClick()
         composeRule.waitForIdle()
-
         composeRule.onNodeWithContentDescription("播放进度").assertDoesNotExist()
-        composeRule.onNodeWithContentDescription("播放进度条").assertDoesNotExist()
+        composeRule.onNodeWithText("01:15 / 05:00").assertDoesNotExist()
+        composeRule.onNodeWithText("退出清屏").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithContentDescription("播放进度").assertExists()
     }
 
     @Test
@@ -550,5 +776,58 @@ class ShortProgressUiTest {
         composeRule.onNodeWithContentDescription("播放进度").assertDoesNotExist()
         composeRule.onNode(hasText("» 快进 10s") and hasClickAction()).assertDoesNotExist()
         composeRule.onNode(hasText("« 快退 10s") and hasClickAction()).assertDoesNotExist()
+    }
+
+    /** #886: the right-edge info panel and its scrim hid the drama's captions on every pause and episode change. */
+    @Test
+    fun tvHongguoShowsTheInfoPanelOnlyForLeftOrMenu() {
+        val vm = createReadyVm()
+        val fakePlayer = FakePlayerState(positionMs = 150_000L, durationMs = 600_000L)
+        val hg = hongguoSession(id = "hg-886", durationSec = 600, resumeSec = 150)
+        composeRule.setContent {
+            CompositionLocalProvider(LocalIsTv provides true) {
+                Box(Modifier.size(960.dp, 540.dp)) { AppRoot(vm) }
+            }
+        }
+        fun key(key: RemoteKey) = composeRule.runOnIdle {
+            vm.onKey(KeyInput(key, KeyPhase.DOWN))
+            vm.onKey(KeyInput(key, KeyPhase.UP))
+        }
+        fun assertPanel(shown: Boolean) {
+            composeRule.waitForIdle()
+            for (text in listOf("上下集", "2 倍速")) {
+                val node = composeRule.onNodeWithText(text, substring = true)
+                if (shown) node.assertExists() else node.assertDoesNotExist()
+            }
+        }
+        composeRule.runOnIdle {
+            attachPlayer(vm.playback, fakePlayer.asExoPlayer())
+            vm.intent(UiIntent.PlayShort)
+            vm.playback.applyOpenedState(hg, PlayRequest(Mode.HONGGUO, hg.id), startAtSec = 150)
+        }
+        // The fake player is paused: neither opening nor pausing shows the panel.
+        assertPanel(shown = false)
+        composeRule.onNodeWithContentDescription("播放进度").assertExists()
+        key(RemoteKey.OK)
+        assertPanel(shown = false)
+
+        // ↓ to the next episode keeps the picture clear.
+        composeRule.runOnIdle {
+            vm.playback.applyOpenedState(hg.copy(sessionId = "s-hg-886-2", currentEpisodeIndex = 1), PlayRequest(Mode.HONGGUO, hg.id), startAtSec = 0)
+        }
+        assertPanel(shown = false)
+
+        key(RemoteKey.LEFT)
+        assertEquals(ShortPhase.ACTION_DOCK, (vm.remote as? RemoteState.ShortFeed)?.phase)
+        assertPanel(shown = true)
+        key(RemoteKey.BACK)
+        assertPanel(shown = false)
+        key(RemoteKey.MENU)
+        assertPanel(shown = true)
+
+        // → still opens the episode drawer.
+        key(RemoteKey.MENU)
+        key(RemoteKey.RIGHT)
+        assertEquals(ShortPhase.SIDE_DRAWER, (vm.remote as? RemoteState.ShortFeed)?.phase)
     }
 }

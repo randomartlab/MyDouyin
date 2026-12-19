@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"net/url"
 	"slices"
 	"testing"
@@ -103,6 +104,47 @@ func (a *collectionBili) PlayURL(_ context.Context, bv string, cid int64, _ int)
 	return bili.Playback{URL: a.cdn + "/ok/" + bv[2:] + ".mp4", CID: cid}, nil
 }
 
+type ugcSeasonBili struct{ fakeBili }
+
+func (f *ugcSeasonBili) VideoDetail(ctx context.Context, bv string) (bili.VideoDetail, error) {
+	d, err := f.fakeBili.VideoDetail(ctx, bv)
+	d.Season = &bili.Season{Episodes: []bili.SeasonEpisode{
+		{BVID: "BV1xx411c7mA", CID: 21}, {BVID: "BV1xx411c7mB", CID: 31}, {BVID: fakeBV, CID: 11},
+	}}
+	if bv != fakeBV {
+		d.Pages = []bili.Page{{CID: 21}}
+	}
+	return d, err
+}
+
+func TestBiliSwitchToSeasonKeepsCurrentVideo(t *testing.T) {
+	f := &ugcSeasonBili{fakeBili{cdn: fakeCDN(t).URL}}
+	swap(t, &newBiliService, func(bili.Config) tvBiliService { return f })
+	c := startCore(t, Config{})
+	req := PlayRequest{Source: ModeBili, ID: fakeBV, RouteID: biliRouteSeason}
+	for _, cid := range []string{"11", "12"} {
+		req.EpisodeID = cid
+		s, body := playAndFetch(t, c, req)
+		if body != "FAKE-VIDEO:/ok/bili-"+cid+".mp4" || s.CurrentEpisodeIndex != 2 || !s.Routes[1].Active || s.Episodes[2].ID != fakeBV || fmt.Sprint(s.Episodes[2].Ref) != cid {
+			t.Fatalf("switch from CID %s: %s, index %d", cid, body, s.CurrentEpisodeIndex)
+		}
+	}
+	req.EpisodeID = "BV1xx411c7mA"
+	s, body := playAndFetch(t, c, req)
+	if s.CurrentEpisodeIndex != 0 || body != "FAKE-VIDEO:/ok/bili-21.mp4" {
+		t.Fatalf("explicit episode one: %s, index %d", body, s.CurrentEpisodeIndex)
+	}
+	// The inactive route carries its list: the playing video's 分P while 合集 plays...
+	if parts := s.Routes[0].Episodes; len(parts) != 1 || parts[0].Ref != 21 || s.Routes[1].Episodes != nil {
+		t.Fatalf("season active: routes %+v", s.Routes)
+	}
+	// ...and the 合集 while 选集 plays.
+	s, _ = playAndFetch(t, c, PlayRequest{Source: ModeBili, ID: fakeBV})
+	if season := s.Routes[1].Episodes; len(season) != 3 || season[2].ID != fakeBV || s.Routes[0].Episodes != nil || !s.Routes[0].Active {
+		t.Fatalf("parts active: routes %+v", s.Routes)
+	}
+}
+
 func TestBiliMineCollectionPlayback(t *testing.T) {
 	a := &collectionBili{fakeBili{cdn: fakeCDN(t).URL}}
 	swap(t, &newBiliService, func(bili.Config) tvBiliService { return a })
@@ -116,8 +158,38 @@ func TestBiliMineCollectionPlayback(t *testing.T) {
 	if len(cards) != 2 || cards[0].ID != "ugc_season:42" || cards[1].ID != "fav_folder:42" || cards[0].Author != "UP" || cards[0].TotalEpisodes != 3 {
 		t.Fatalf("cards: %+v", cards)
 	}
-	checkCollectionPlayback(t, c, cards[0], []string{"BV1", "BV2", "BV3"})
-	checkCollectionPlayback(t, c, cards[1], []string{"BV1", "BV2"})
+	var tab FeedPage
+	call(t, c, "GET", biliMineCollectionsPath, nil, &tab)
+	if len(tab.Items) != 2 || tab.Items[0].ID != cards[0].ID || tab.Items[1].ID != cards[1].ID || len(tab.Shelves) != 0 {
+		t.Fatalf("collections tab: %+v", tab)
+	}
+	checkCollectionPlayback(t, c, tab.Items[0], []string{"BV1", "BV2", "BV3"})
+	checkCollectionPlayback(t, c, tab.Items[1], []string{"BV1", "BV2"})
+}
+
+const biliMineCollectionsPath = "/api/v1/modes/bili/feed?channel=mine&filter=tab%3Dcollections"
+
+type emptyCollectionBili struct {
+	collectionBili
+	err error
+}
+
+func (a *emptyCollectionBili) CollectedFolders(context.Context) ([]bili.Collection, error) {
+	return nil, a.err
+}
+
+func TestBiliMineCollectionsEmptyAndFailed(t *testing.T) {
+	a := &emptyCollectionBili{}
+	swap(t, &newBiliService, func(bili.Config) tvBiliService { return a })
+	c := startCore(t, Config{})
+	var page FeedPage
+	if status := call(t, c, "GET", biliMineCollectionsPath, nil, &page); status != http.StatusOK || len(page.Items) != 0 || len(page.Shelves) != 0 {
+		t.Fatalf("empty collections: %d %+v", status, page)
+	}
+	a.err = context.DeadlineExceeded
+	if status := call(t, c, "GET", biliMineCollectionsPath, nil, nil); status < http.StatusBadRequest {
+		t.Fatalf("collection failure returned %d", status)
+	}
 }
 
 func checkCollectionPlayback(t *testing.T, c *Core, card MediaCard, ids []string) {

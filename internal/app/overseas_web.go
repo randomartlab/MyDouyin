@@ -18,10 +18,11 @@ import (
 
 // The UI thread owns the session, including the first cookie import.
 type overseasWeb struct {
-	upstream *url.URL
-	bridge   *webProxy
-	session  *mygo.Session
-	active   bool
+	upstream      *url.URL
+	bridge        *webProxy
+	session       *mygo.Session
+	active        bool
+	proxyFallback bool
 }
 
 func (a *app) changeWebProxy(u *url.URL) {
@@ -30,7 +31,11 @@ func (a *app) changeWebProxy(u *url.URL) {
 	a.ttWeb.title = ""
 	a.ttWeb.destroy()
 	a.ytCloseVerify()
+	if a.ytWeb.v != nil {
+		a.ytWeb.destroy()
+	}
 	o.upstream = u
+	o.proxyFallback = false
 	if o.bridge != nil {
 		o.bridge.set(u)
 	}
@@ -44,12 +49,14 @@ func (a *app) changeWebProxy(u *url.URL) {
 	}
 }
 
+var newOverseasSession = mygo.NewSessionWithOptions
+
 func (o *overseasWeb) pageOptions() (mygo.PageOptions, error) {
 	var opts mygo.PageOptions
 	if runtime.GOOS == "darwin" {
 		opts.UserAgentSuffix = safariUA
 	}
-	if o.upstream == nil {
+	if o.upstream == nil || o.proxyFallback {
 		return opts, nil
 	}
 	// Settings load before App.Run. Start the bridge and touch native cookie
@@ -59,18 +66,24 @@ func (o *overseasWeb) pageOptions() (mygo.PageOptions, error) {
 		if err != nil {
 			return opts, err
 		}
-		s, err := mygo.NewSessionWithOptions(mygo.SessionOptions{
+		s, err := newOverseasSession(mygo.SessionOptions{
 			Name: "overseas", Proxy: &mygo.SessionProxyConfig{HTTPProxy: bridge.endpoint},
 		})
 		if err != nil {
 			bridge.close()
-			return opts, err
+			o.fallback(err)
+			return opts, nil
 		}
 		o.session, o.bridge = s, bridge
 	}
 	if !o.active {
 		for _, site := range []string{"tiktok.com", "youtube.com"} {
 			if err := copyWebCookies(mygo.DefaultSession(), o.session, site); err != nil {
+				// mygo opens the native store lazily on the first cookie read.
+				if strings.Contains(err.Error(), `mygo: session "overseas":`) {
+					o.fallback(err)
+					return opts, nil
+				}
 				return opts, err
 			}
 		}
@@ -78,6 +91,15 @@ func (o *overseasWeb) pageOptions() (mygo.PageOptions, error) {
 	}
 	opts.Session = o.session
 	return opts, nil
+}
+
+func (o *overseasWeb) fallback(err error) {
+	log.Printf("overseas web: proxy session unavailable, falling back to default session: %v", err)
+	o.proxyFallback = true
+	if o.bridge != nil {
+		// The registered session needs this same endpoint on the next attempt.
+		o.bridge.set(nil)
+	}
 }
 
 // Restoring a TikTok account and retrying YouTube playback can both read
@@ -121,6 +143,9 @@ func tikTokWebCookies(cs []dy.Cookie) []mygo.Cookie {
 }
 
 func writeWebCookies(s *mygo.Session, cs []mygo.Cookie) error {
+	if s == nil {
+		s = mygo.DefaultSession()
+	}
 	var first error
 	for _, ck := range cs {
 		if err := setOverseasCookie(s.Cookies, ck); err != nil && first == nil {

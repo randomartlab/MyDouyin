@@ -312,6 +312,10 @@ func TestFQComicHGTrackMergeBadgesFilterAddAndRefresh(t *testing.T) {
 	if err := h.hist.RecordProgress(hg.Series{ID: "7300000000000002002", Title: "两端共有漫剧", EpisodeCount: 30}, hg.Episode{ID: "ep30", Index: 30}, time.Minute); err != nil {
 		t.Fatal(err)
 	}
+	h.updates.byID = map[string]hgTrackSnapshot{
+		"7300000000000002001": {SeenEpisodes: 19, LatestEpisodes: 20},
+		"7300000000000002002": {NewSeasonID: "next"},
+	}
 	h.trackRev++
 
 	a.switchMode(modeHongguo)
@@ -319,7 +323,7 @@ func TestFQComicHGTrackMergeBadgesFilterAddAndRefresh(t *testing.T) {
 	tt.Frame()
 
 	for _, want := range []string{
-		"我的追剧 (3)", "全部 (3)", "未看完 (2)", "已看完 (1)",
+		"我的追剧 (3)", "全部 (3)", "未看完 (2)", "已看完 (1)", "有更新 (2)",
 		"红果 (2)", "番茄 (2)",
 		"红果独有剧", "两端共有漫剧", "番茄独有漫剧",
 		"红果", "两端", "番茄",
@@ -338,7 +342,7 @@ func TestFQComicHGTrackMergeBadgesFilterAddAndRefresh(t *testing.T) {
 	if tt.HasText("红果独有剧") {
 		t.Fatalf("红果独有剧 should be filtered out under 番茄; texts=%q", tt.Texts())
 	}
-	for _, want := range []string{"两端共有漫剧", "番茄独有漫剧", "未看完 (1)", "已看完 (1)"} {
+	for _, want := range []string{"两端共有漫剧", "番茄独有漫剧", "未看完 (1)", "已看完 (1)", "有更新 (1)"} {
 		if !tt.HasText(want) {
 			t.Fatalf("missing %q under 番茄 filter; texts=%q", want, tt.Texts())
 		}

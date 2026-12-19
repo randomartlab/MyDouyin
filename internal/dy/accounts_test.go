@@ -3,9 +3,11 @@ package dy
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 )
@@ -138,5 +140,29 @@ func TestUseLoginSwitchesTheClient(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "cookies.json")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("cookies.json kept after switching to none: %v", err)
+	}
+}
+
+// #941: saves of the accounts at once each succeed; through one shared
+// "accounts.json.tmp" they renamed one another's file away or, on Windows,
+// were denied it.
+func TestSaveAccountsConcurrently(t *testing.T) {
+	c, _ := accountsClient(t)
+	const n = 16
+	errs := make(chan error, n)
+	var wg sync.WaitGroup
+	for i := range n {
+		s := Accounts{Current: fmt.Sprintf("s%d", i), List: []Account{{Session: fmt.Sprintf("s%d", i), SecUID: fmt.Sprintf("sec%d", i)}}}
+		wg.Go(func() { errs <- c.SaveAccounts(s) })
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Errorf("SaveAccounts: %v", err)
+		}
+	}
+	if got := c.Accounts(); len(got.List) != 1 || got.Current != got.List[0].Session {
+		t.Fatalf("accounts kept = %+v, want one save whole", got)
 	}
 }

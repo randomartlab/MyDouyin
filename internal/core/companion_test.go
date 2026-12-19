@@ -346,6 +346,37 @@ func TestCompPairHostPortAndAutoProbe(t *testing.T) {
 	})
 }
 
+func TestCompanionProxyOnlyFillsEmptyDevice(t *testing.T) {
+	c := startCore(t, Config{DeviceID: "phone-proxy"})
+	const desktop = "http://192.168.1.2:7890"
+	snap := companionSnapshot{PeerID: "A", Settings: companionDesktopSettings{
+		HasSettings: true, ProxyURL: desktop, TikTokRegion: "JP",
+	}}
+	apply := func(s companionSnapshot, proxy, region string) {
+		t.Helper()
+		if err := c.applyCompanionSnapshot(s); err != nil {
+			t.Fatal(err)
+		}
+		if got := c.env.settings.Get(); got.ProxyURL != proxy || got.TikTokRegion != region {
+			t.Fatalf("unexpected proxy or region after applying %s", s.PeerID)
+		}
+	}
+	apply(snap, desktop, "JP")
+	apply(companionSnapshot{PeerID: "B"}, desktop, "JP")
+	files := []companion.File{{Path: "Douyin/settings.json", Data: []byte(`{"proxyUrl":"http://192.168.1.3:8080","tiktokRegion":"US"}`)}}
+	if _, err := c.importFiles(files); err != nil {
+		t.Fatal(err)
+	}
+	if got := c.env.settings.Get(); got.ProxyURL != desktop || got.TikTokRegion != "US" {
+		t.Fatal("direct import should keep the existing proxy and sync the region")
+	}
+	if st := call(t, c, "PUT", "/api/v1/settings", map[string]string{"proxyUrl": ""}, nil); st != http.StatusOK {
+		t.Fatalf("clear proxy: %d", st)
+	}
+	apply(companionSnapshot{PeerID: "C", Settings: companionDesktopSettings{HasSettings: true, TikTokRegion: "SG"}}, "", "SG")
+	apply(snap, desktop, "JP")
+}
+
 func TestCompanionMultiHistoryOfflineSnapshotSwitchAndRemove(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 
@@ -410,6 +441,20 @@ func TestCompanionMultiHistoryOfflineSnapshotSwitchAndRemove(t *testing.T) {
 	}
 	_ = readEvent(t, events, EvToast)
 
+	if s := c.env.settings.Get(); s.ProxyURL != "http://127.0.0.1:7891" || s.TikTokRegion != "US" {
+		t.Fatal("A did not populate the empty device proxy and region")
+	}
+	const localProxy = "http://192.168.1.10:8080"
+	if st := call(t, c, "PUT", "/api/v1/settings", map[string]string{"proxyUrl": localProxy}, nil); st != http.StatusOK {
+		t.Fatalf("change device proxy: %d", st)
+	}
+	if _, err := c.syncCompanion(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if c.env.settings.Get().ProxyURL != localProxy {
+		t.Fatal("syncing A again overwrote the device proxy")
+	}
+
 	// 2. Pair and sync Companion C (empty proxyUrl) then Companion B (proxyUrl B + youtube session).
 	codeC, _ := srvC.NewCode()
 	var pairC struct {
@@ -419,8 +464,8 @@ func TestCompanionMultiHistoryOfflineSnapshotSwitchAndRemove(t *testing.T) {
 		t.Fatalf("pair C: %d", st)
 	}
 	_ = readEvent(t, events, EvToast)
-	if got := c.env.settings.Get().ProxyURL; got != "" {
-		t.Fatalf("proxy after syncing no-proxy peer C = %q, want empty", got)
+	if s := c.env.settings.Get(); s.ProxyURL != localProxy || s.TikTokRegion != "SG" {
+		t.Fatal("C should preserve the device proxy and update the region")
 	}
 
 	codeB, _ := srvB.NewCode()
@@ -432,7 +477,7 @@ func TestCompanionMultiHistoryOfflineSnapshotSwitchAndRemove(t *testing.T) {
 	}
 	_ = readEvent(t, events, EvToast)
 
-	if s := c.env.settings.Get(); s.ProxyURL != "http://127.0.0.1:7892" || s.TikTokRegion != "JP" {
+	if s := c.env.settings.Get(); s.ProxyURL != localProxy || s.TikTokRegion != "JP" {
 		t.Fatalf("settings after B = %+v", s)
 	}
 	if _, err := os.Stat(filepath.Join(c.env.profileDir, "bilibili-session.json")); !os.IsNotExist(err) {
@@ -469,7 +514,7 @@ func TestCompanionMultiHistoryOfflineSnapshotSwitchAndRemove(t *testing.T) {
 	}
 
 	// Companion A's cached settings, session, and TVBox subscription must be restored while A is offline.
-	if s := c.env.settings.Get(); s.ProxyURL != "http://127.0.0.1:7891" || s.TikTokRegion != "US" {
+	if s := c.env.settings.Get(); s.ProxyURL != localProxy || s.TikTokRegion != "US" {
 		t.Fatalf("settings after offline switch to A = %+v", s)
 	}
 	if got, err := os.ReadFile(filepath.Join(c.env.profileDir, "bilibili-session.json")); err != nil || string(got) != `{"SESSDATA":"sess-A"}` {
@@ -494,12 +539,12 @@ func TestCompanionMultiHistoryOfflineSnapshotSwitchAndRemove(t *testing.T) {
 		t.Fatal("local hub watch history was cleared on switch")
 	}
 
-	// 4. Switch offline to Companion C (no proxy) and verify proxyUrl clears back to "".
+	// 4. Switch offline to Companion C (no proxy) without clearing the device proxy.
 	var actC activateCompanionResult
 	if st := call(t, c, "POST", "/api/v1/companion/activate", map[string]any{"peerId": pairC.PeerID}, &actC); st != http.StatusOK {
 		t.Fatalf("activate C: %d", st)
 	}
-	if !actC.AppliedSnapshot || c.env.settings.Get().ProxyURL != "" || c.env.settings.Get().TikTokRegion != "SG" {
+	if !actC.AppliedSnapshot || c.env.settings.Get().ProxyURL != localProxy || c.env.settings.Get().TikTokRegion != "SG" {
 		t.Fatalf("offline switch to no-proxy C failed: res=%+v settings=%+v", actC, c.env.settings.Get())
 	}
 

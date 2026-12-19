@@ -67,7 +67,8 @@ type WarmVideo struct {
 	closed   bool
 	opened   bool
 
-	loudness StreamOptions // its Loudness and LoudnessNorm, for the Live opened
+	source string
+	opts   StreamOptions
 }
 
 func PreloadVideo(source string, headers map[string]string) *WarmVideo {
@@ -87,24 +88,14 @@ func PreloadStream(ctx context.Context, source string, opts StreamOptions) *Warm
 	}
 	wctx, cancel := context.WithCancel(ctx)
 	w := &WarmVideo{
-		done:     make(chan struct{}),
-		cancel:   cancel,
-		loudness: StreamOptions{Loudness: opts.Loudness, LoudnessNorm: opts.LoudnessNorm},
+		done:   make(chan struct{}),
+		cancel: cancel,
+		source: norm,
 	}
-	var hdrCopy map[string]string
-	if len(opts.Headers) > 0 {
-		hdrCopy = make(map[string]string, len(opts.Headers))
-		for k, v := range opts.Headers {
-			hdrCopy[k] = v
-		}
-	}
-	var keyCopy []byte
-	if len(opts.DecryptKey) > 0 {
-		keyCopy = append([]byte(nil), opts.DecryptKey...)
-	}
+	w.opts = opts.forPreload()
 	go func() {
 		defer close(w.done)
-		pu, rel, rerr := localProxy.registerOptions(wctx, norm, StreamOptions{Headers: hdrCopy, DecryptKey: keyCopy, Client: opts.Client, SplitMP4Audio: opts.SplitMP4Audio}, true)
+		pu, rel, rerr := localProxy.registerOptions(wctx, norm, w.opts, true)
 		w.mu.Lock()
 		if w.closed {
 			w.mu.Unlock()
@@ -145,6 +136,11 @@ func (w *WarmVideo) OpenContext(ctx context.Context, _ bool) (*Live, error) {
 	if w == nil {
 		return nil, errors.New("media: nil warm video")
 	}
+	ctx, finish := playback.opening(ctx)
+	if finish == nil {
+		return nil, context.Canceled
+	}
+	defer finish()
 	select {
 	case <-w.done:
 	case <-ctx.Done():
@@ -168,10 +164,76 @@ func (w *WarmVideo) OpenContext(ctx context.Context, _ bool) (*Live, error) {
 	w.release = nil
 	w.mu.Unlock()
 
-	return openProxiedVideo(ctx, pu, rel, true, w.loudness)
+	if w.opts.preloadHead && urlExt(pu, "") == ".mp4" {
+		localProxy.routeOf(pu).finishPreloadedMP4(ctx)
+	}
+	return trackLive(openWithReaderFallback(ctx, w.source, pu, rel, true, w.opts))
 }
 
-// Live wraps a mygo/ui/video player (Media Foundation + D3D11 GPU textures)
+// A preload stops at 256 KiB even halfway through moov. Finish the index
+// only when opening the video, before either player sees the route. Otherwise
+// MF plays both tracks and stalls the picture on every rate change (#716).
+func (r *proxyRoute) finishPreloadedMP4(ctx context.Context) {
+	if r == nil || r.mp4 != nil || r.slowMP4 || r.passthrough || r.plan != nil ||
+		!r.headRanges || len(r.headData) != vodHeadCacheSize || r.headTotal <= vodHeadCacheSize {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, vodPreflightIdle)
+	defer cancel()
+	tail := &mp4IndexTail{ctx: ctx, route: r}
+	moov, head := mp4ProgressiveMoov(r.headData, uint64(r.headTotal), tail, mp4SplitMaxHead)
+	if tail.body == nil {
+		return
+	}
+	tail.body.Close()
+	if moov.size != 0 {
+		r.mp4 = newMP4Split(r, head, r.headTotal, r.openMP4Range)
+	}
+}
+
+// Open one range lazily. A complete but unsupported index or a trailing
+// moov needs no extra request.
+type mp4IndexTail struct {
+	ctx   context.Context
+	route *proxyRoute
+	body  io.ReadCloser
+}
+
+func (t *mp4IndexTail) Read(p []byte) (int, error) {
+	if t.body == nil {
+		r := t.route
+		body, err := r.openMP4Range(t.ctx, int64(len(r.headData)), min(r.headTotal, mp4SplitMaxHead)-1)
+		if err != nil {
+			return 0, err
+		}
+		t.body = body
+	}
+	n, err := t.body.Read(p)
+	t.route.noteBytes(n)
+	return n, err
+}
+
+// Both presenters share Live's seek, rate, audio and shutdown protocol.
+type windowsPlayer interface {
+	Play()
+	Pause()
+	Close()
+	Seek(time.Duration)
+	Position() time.Duration
+	Duration() time.Duration
+	PictureCount() uint64
+	Ready() bool
+	Buffering() bool
+	Ended() bool
+	Err() error
+	Size() (int, int)
+	SetLoop(bool) *ui.VideoPlayer
+	SetMuted(bool) *ui.VideoPlayer
+	SetRate(float64) *ui.VideoPlayer
+	SetVolume(float64) *ui.VideoPlayer
+}
+
+// Live wraps a Media Foundation player or a Source Reader presenter
 // and owns any loopback proxy route created for custom HTTP headers / HLS.
 //
 // mu guards Live's own fields only: every call on vp runs with mu unlocked.
@@ -180,8 +242,10 @@ func (w *WarmVideo) OpenContext(ctx context.Context, _ bool) (*Live, error) {
 // thread (#177), which would wait on mu forever.
 type Live struct {
 	mu          sync.Mutex
-	vp          *ui.VideoPlayer
-	release     func()
+	vp          windowsPlayer
+	cancelRoute func()
+	fallback    *readerFallback
+	group       *playbackGroup
 	vod         bool
 	paused      bool
 	closed      bool
@@ -211,8 +275,9 @@ type Live struct {
 
 	// split plays the sound of a stream the proxy split (SplitAudio); nil
 	// while Media Foundation plays it with the picture.
-	split *splitAudio
-	loop  bool
+	split    *splitAudio
+	restored bool // native player took over from split audio
+	loop     bool
 
 	// Loudness levelling (loudness_windows.go): the leveler drives the
 	// engine's volume, from LoudnessMeta or, without it, from the peaks
@@ -223,13 +288,27 @@ type Live struct {
 	leveler     *ScalarLeveler
 	appliedVol  float64       // the volume last handed the engine
 	lastEffVol  atomic.Uint64 // appliedVol's bits, for the meter
+	boost       softBoost     // the split sound's volume over 1 (#922)
 	meterStop   chan struct{} // closes the meter loop; nil while none runs
 }
 
-func newLive(vp *ui.VideoPlayer, release func(), vod bool, opts StreamOptions) *Live {
+func trackLive(l *Live, err error) (*Live, error) {
+	if err != nil {
+		return nil, err
+	}
+	l.group = playback
+	if !l.group.add(l, func() { l.Close() }) {
+		l.group = nil
+		l.Close()
+		return nil, context.Canceled
+	}
+	return l, nil
+}
+
+func newLive(vp windowsPlayer, release func(), vod bool, opts StreamOptions) *Live {
 	l := &Live{
 		vp:          vp,
-		release:     release,
+		cancelRoute: release,
 		vod:         vod,
 		paused:      true,
 		speed:       1,
@@ -261,7 +340,7 @@ func (l *Live) lockOpen() bool {
 // unlockPinned unlocks mu and returns l's player for the caller's calls on
 // it, which end with unpin: a Close meanwhile leaves the player open until
 // then. Call it with mu held, on an open l.
-func (l *Live) unlockPinned() *ui.VideoPlayer {
+func (l *Live) unlockPinned() windowsPlayer {
 	l.pins++
 	vp := l.vp
 	l.mu.Unlock()
@@ -295,9 +374,6 @@ func OpenVideo(ctx context.Context, source string, headers map[string]string) (*
 	return openStreamOptions(ctx, source, StreamOptions{Headers: headers}, true)
 }
 func OpenVideoWithOptions(ctx context.Context, source string, opts StreamOptions) (*Live, error) {
-	if opts.SourceReader {
-		return openSourceReaderStream(ctx, source, opts)
-	}
 	return openStreamOptions(ctx, source, opts, true)
 }
 func OpenNativeWithOptions(ctx context.Context, source string, opts StreamOptions, vod bool) (*Live, error) {
@@ -305,6 +381,11 @@ func OpenNativeWithOptions(ctx context.Context, source string, opts StreamOption
 }
 
 func openStreamOptions(ctx context.Context, source string, opts StreamOptions, vod bool) (*Live, error) {
+	ctx, finish := playback.opening(ctx)
+	if finish == nil {
+		return nil, context.Canceled
+	}
+	defer finish()
 	if source == "" && opts.DASH == nil && opts.SABR == nil {
 		return nil, errors.New("media: empty stream address")
 	}
@@ -335,26 +416,40 @@ func openStreamOptions(ctx context.Context, source string, opts StreamOptions, v
 		}
 		l := newLive(vp, nil, vod, opts)
 		l.subtitleInput.url = norm
-		return l, nil
+		return trackLive(l, nil)
+	}
+	if vod && opts.SourceReader {
+		return trackLive(openSourceReaderStream(ctx, source, opts))
 	}
 	opts.mfRawMP2 = !vod
 	proxyURL, rel, err := localProxy.registerOptions(ctx, norm, opts, vod)
 	if err != nil {
 		return nil, err
 	}
-	return openProxiedVideo(ctx, proxyURL, rel, vod, opts)
+	return trackLive(openWithReaderFallback(ctx, source, proxyURL, rel, vod, opts))
 }
 
 // BytesProgress returns total upstream bytes received on this stream's
 // loopback proxy route and the timestamp of the last received chunk (#408).
 func (l *Live) BytesProgress() (int64, time.Time) {
+	return l.loopbackRoute().progress()
+}
+
+func (l *Live) loopbackRoute() *proxyRoute {
 	if l == nil {
-		return 0, time.Time{}
+		return nil
 	}
 	l.mu.Lock()
-	r := l.route
-	l.mu.Unlock()
-	return r.progress()
+	defer l.mu.Unlock()
+	return l.route
+}
+
+func (l *Live) LoopbackMediaUnreached() bool {
+	return l.loopbackRoute().mediaUnreached()
+}
+
+func (l *Live) LoopbackStallDiagnostic(reason string) (diagLine, userHint string) {
+	return l.loopbackRoute().stallDiagnostic(reason)
 }
 
 // Player returns the underlying mygo/ui/video player so ui.Video presents the
@@ -362,27 +457,50 @@ func (l *Live) BytesProgress() (int64, time.Time) {
 func (l *Live) Player() *ui.VideoPlayer {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.vp
+	if p, ok := l.vp.(*SourcePlayer); ok {
+		return p.VideoPlayer
+	}
+	vp, _ := l.vp.(*ui.VideoPlayer)
+	return vp
 }
 
-// Sync applies deferred seeks once Media Foundation has loaded metadata and
-// settles seeking state as the playhead reaches its target.
+func (l *Live) SourcePlayer() *SourcePlayer {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	p, _ := l.vp.(*SourcePlayer)
+	return p
+}
+
+func (l *Live) UsedSourceReader() bool { return l.SourcePlayer() != nil }
+func (l *Live) IsLiveStream() bool     { return !l.vod }
+
+// A split video (including its native replacement) can report a duration
+// before MF presents its opening picture at zero (#849). Other streams may
+// be audio only and never present a picture (#437).
+func (l *Live) seekOnMetadata() bool { return l.split == nil && !l.restored }
+
+// Sync applies deferred seeks and settles them as the playhead advances.
 func (l *Live) Sync() {
 	if !l.lockOpen() {
 		return
 	}
-	pending, hasSplit := l.hasPending, l.split != nil
+	hasSplit := l.split != nil
+	metadata := l.hasPending && l.seekOnMetadata()
 	needPos := l.seeking || hasSplit || l.heldCheck
 	wasParked := hasSplit && l.split.parked
 	vp := l.unlockPinned()
 	defer l.unpin()
 	err := vp.Err()
-	if l.restoreNative(vp, err) {
-		return // the next frame syncs the player it opened
+	unseen := false
+	if native, ok := vp.(*ui.VideoPlayer); ok {
+		if l.retryReader(native, err) || l.restoreNative(native, err) {
+			return // the next frame syncs the player it opened
+		}
+		unseen = video.Unseen(native)
 	}
-	unseen := video.Unseen(vp)
 	vpReady := vp.Ready()
-	ready := pending && (vpReady || vp.Duration() > 0)
+	// Unseen requires MF's loaded-data event even without a window.
+	ready := vpReady || unseen || metadata && vp.Duration() > 0
 	var (
 		pos         time.Duration
 		dur         time.Duration
@@ -684,7 +802,7 @@ func (l *Live) SetVolume(volume float64) {
 	if !l.lockOpen() {
 		return
 	}
-	l.userVol = max(0, min(MaxVolumeGain, volume))
+	l.userVol = max(0, min(MaxVolumeBoost, volume))
 	vol := l.volumeLocked()
 	vp := l.unlockPinned()
 	defer l.unpin()
@@ -744,15 +862,15 @@ func (l *Live) Seek(at time.Duration) {
 			}
 		}
 	}
-	pending := !ready && dur == 0
-	if pending {
+	ready = ready || l.seekOnMetadata() && dur > 0
+	if !ready {
 		l.pendingSeek = at
 	}
-	l.hasPending = pending
+	l.hasPending = !ready
 	l.seeking, l.seekTarget, l.seekSince = true, at, now
-	l.heldCheck, l.seekPictures = !pending, pictures
+	l.heldCheck, l.seekPictures = ready, pictures
 	l.mu.Unlock()
-	if !pending {
+	if ready {
 		vp.Seek(at)
 	}
 }
@@ -770,7 +888,13 @@ func (l *Live) Frame() (ui.VideoFrame, error) {
 		l.mu.Unlock()
 		return ui.VideoFrame{}, io.EOF
 	}
-	vod := l.vod
+	vod, loop := l.vod, l.loop
+	fallback := l.fallback
+	if fallback != nil && fallback.cancel != nil {
+		err := fallback.err
+		l.mu.Unlock()
+		return ui.VideoFrame{Duration: time.Second / 30}, err
+	}
 	// Sync owns split errors until the native player takes over. Cancelling
 	// the old split reads can itself make Media Foundation fail (#522).
 	split := l.split != nil && l.split.native != ""
@@ -782,7 +906,13 @@ func (l *Live) Frame() (ui.VideoFrame, error) {
 	vp := l.unlockPinned()
 	defer l.unpin()
 	if err := vp.Err(); err != nil && !split {
+		if fallback != nil && readerRecovers(err) { // Sync starts the retry
+			return ui.VideoFrame{Duration: time.Second / 30}, nil
+		}
 		return ui.VideoFrame{}, err
+	}
+	if !vod && !loop && vp.Ended() {
+		return ui.VideoFrame{}, io.ErrUnexpectedEOF
 	}
 	if vod && vp.Ended() { // a looping player never ends
 		l.mu.Lock()
@@ -891,19 +1021,33 @@ func (l *Live) Snapshot() (*image.RGBA, error) {
 	return nil, errors.New("media: Windows video renders directly in the window")
 }
 
-var mtaAnchorOnce sync.Once
-
 // ensureMTAAnchor keeps at least one OS thread initialized in the process COM
 // MTA so Media Foundation engines created on short-lived MTA workers never lose
 // their apartment when a worker exits.
 func ensureMTAAnchor() {
-	mtaAnchorOnce.Do(func() {
-		ready := make(chan struct{})
+	g := playback
+	g.mtaOnce.Do(func() {
+		ready, stop, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		g.stopMTA = func() {
+			close(stop)
+			<-done
+		}
 		go func() {
+			defer close(done)
 			runtime.LockOSThread()
-			procCoInitializeEx.Call(0, 0) // COINIT_MULTITHREADED
+			defer runtime.UnlockOSThread()
+			if hr, _, _ := procCoInitializeEx.Call(0, 0); hr == 0 || hr == 1 {
+				defer procCoUninitialize.Call()
+			}
 			close(ready)
-			select {}
+			<-stop
+			// All jobs have drained. Balance only this group's MFStartup on
+			// the anchor before CoUninitialize, never on an MF worker.
+			if g.mfStarted {
+				if hr, _, _ := procMFShutdown.Call(); mfFailed(hr) {
+					log.Printf("media: MFShutdown failed (%#x)", uint32(hr))
+				}
+			}
 		}()
 		<-ready
 	})
@@ -970,8 +1114,10 @@ func (l *Live) Close() error {
 	noteLiveClose()
 	l.syncMeterLocked()
 	// Detach under mu so concurrent setup/control calls immediately become no-ops.
-	vp, split, rel := l.vp, l.split, l.release
-	l.vp, l.split, l.release, l.route, l.diagRoute = nil, nil, nil, nil, nil
+	vp, split, cancelRoute := l.vp, l.split, l.cancelRoute
+	fallback := l.fallback
+	l.fallback = nil
+	l.vp, l.split, l.cancelRoute, l.route, l.diagRoute = nil, nil, nil, nil, nil
 	// The engine shuts down on the thread of the last call on it: this one,
 	// the UI thread for a player it showed, unless a call is still under way
 	// (unlockPinned). mygo's VideoPlayer has no lock, and the frame after this
@@ -981,8 +1127,21 @@ func (l *Live) Close() error {
 		if split != nil {
 			split.close()
 		}
+		if fallback != nil {
+			fallback.close()
+		}
+		// Release an idle reader immediately. A busy reader closes after Next.
+		if p, ok := vp.(*SourcePlayer); ok {
+			if v, ok := p.dec.VideoSeeker.(*VideoDecoder); ok && v.mu.TryLock() {
+				v.closeLocked()
+				v.mu.Unlock()
+			}
+		}
 		if vp != nil {
-			vp.Close()
+			closeWindowsPlayer(vp)
+		}
+		if l.group != nil {
+			l.group.done(l)
 		}
 	})
 	l.pins++
@@ -990,8 +1149,8 @@ func (l *Live) Close() error {
 	defer l.unpin()
 	// Cancel the loopback proxy route first so a read the engine is blocked
 	// on fails at once.
-	if rel != nil {
-		rel()
+	if cancelRoute != nil {
+		cancelRoute()
 	}
 	return nil
 }
@@ -1009,9 +1168,6 @@ type propVariant struct {
 }
 
 var (
-	mfInitOnce sync.Once
-	mfInitErr  error
-
 	dllOle32       = syscall.NewLazyDLL("ole32.dll")
 	dllMFPlat      = syscall.NewLazyDLL("mfplat.dll")
 	dllMFReadWrite = syscall.NewLazyDLL("mfreadwrite.dll")
@@ -1020,6 +1176,7 @@ var (
 	procCoUninitialize              = dllOle32.NewProc("CoUninitialize")
 	procPropVariantClear            = dllOle32.NewProc("PropVariantClear")
 	procMFStartup                   = dllMFPlat.NewProc("MFStartup")
+	procMFShutdown                  = dllMFPlat.NewProc("MFShutdown")
 	procMFCreateAttributes          = dllMFPlat.NewProc("MFCreateAttributes")
 	procMFCreateMediaType           = dllMFPlat.NewProc("MFCreateMediaType")
 	procMFCreateSourceReaderFromURL = dllMFReadWrite.NewProc("MFCreateSourceReaderFromURL")
@@ -1118,30 +1275,64 @@ func mfRelease(p *uintptr) {
 }
 
 func ensureMF() error {
-	mfInitOnce.Do(func() {
+	g := playback
+	g.mfOnce.Do(func() {
+		ensureMTAAnchor()
 		for _, p := range []*syscall.LazyProc{
 			procCoInitializeEx, procPropVariantClear,
-			procMFStartup, procMFCreateAttributes, procMFCreateMediaType,
+			procMFStartup, procMFShutdown, procMFCreateAttributes, procMFCreateMediaType,
 			procMFCreateSourceReaderFromURL,
 		} {
 			if err := p.Find(); err != nil {
-				mfInitErr = fmt.Errorf("media: Media Foundation unavailable: %w", err)
+				g.mfErr = fmt.Errorf("media: Media Foundation unavailable: %w", err)
 				return
 			}
 		}
 		const mfVersion, mfStartupFull = 0x00020070, 0
 		if hr, _, _ := procMFStartup.Call(mfVersion, mfStartupFull); mfFailed(hr) {
-			mfInitErr = fmt.Errorf("media: MFStartup failed (%#x)", uint32(hr))
+			g.mfErr = fmt.Errorf("media: MFStartup failed (%#x)", uint32(hr))
+			return
 		}
+		g.mfStarted = true
 	})
-	return mfInitErr
+	return g.mfErr
 }
 
+// A canceled open or shutdown can release an engine on a Go worker
+// that never entered COM. Keep the UI thread's existing STA intact.
+func closeWindowsPlayer(vp windowsPlayer) {
+	if leave, err := enterMediaCOM(); err == nil {
+		defer leave()
+	} else {
+		VideoDiagf("player close: %v", err)
+	}
+	vp.Close()
+}
+
+// Media calls move between Go workers. Balance S_OK and S_FALSE
+// on the same thread, leaving an existing STA (RPC_E_CHANGED_MODE) alone.
+func enterMediaCOM() (func(), error) {
+	runtime.LockOSThread()
+	hr, _, _ := procCoInitializeEx.Call(0, 0)
+	switch uint32(hr) {
+	case 0, 1:
+		return func() {
+			procCoUninitialize.Call()
+			runtime.UnlockOSThread()
+		}, nil
+	case 0x80010106:
+		return runtime.UnlockOSThread, nil
+	default:
+		runtime.UnlockOSThread()
+		return nil, fmt.Errorf("media: CoInitializeEx failed (%#x)", uint32(hr))
+	}
+}
+
+// The caller stays in COM through reader setup and any failure cleanup.
 func createSourceReader(path string, enableVideoProc bool) (uintptr, error) {
 	if err := ensureMF(); err != nil {
 		return 0, err
 	}
-	procCoInitializeEx.Call(0, 0) // COINIT_MULTITHREADED (S_FALSE / RPC_E_CHANGED_MODE are fine)
 	return createSourceReaderOnThread(path, enableVideoProc)
 }
 
@@ -1184,10 +1375,20 @@ type File struct {
 }
 
 func Open(path string) (*File, error) {
+	finish := playback.beginJob()
+	if finish == nil {
+		return nil, context.Canceled
+	}
+	defer finish()
 	norm, _, err := normalizeLocalSource(path)
 	if err != nil {
 		return nil, err
 	}
+	leave, err := enterMediaCOM()
+	if err != nil {
+		return nil, err
+	}
+	defer leave()
 	reader, err := createSourceReader(norm, false)
 	if err != nil {
 		return nil, err
@@ -1243,19 +1444,25 @@ func presentationDuration(reader uintptr) time.Duration {
 func (f *File) Close() {}
 
 type VideoDecoder struct {
-	mu     sync.Mutex
-	f      *File
-	reader uintptr
-	w, h   int // the size of the pictures the reader puts out now
-	rows   int // the rows of each in its buffer, the decoder's padding with them
-	stride int32
-	at     time.Duration
-	queued ui.VideoFrame
-	closed bool
+	mu      sync.Mutex
+	f       *File
+	reader  uintptr
+	soft    *hevcMP4
+	w, h    int // the size of the pictures the reader puts out now
+	rows    int // the rows of each in its buffer, the decoder's padding with them
+	stride  int32
+	at      time.Duration
+	queued  ui.VideoFrame
+	closed  bool
+	onClose func()
 }
 
 func (f *File) Video() (*VideoDecoder, error) {
-	return &VideoDecoder{f: f}, nil
+	finish := playback.beginJob()
+	if finish == nil {
+		return nil, context.Canceled
+	}
+	return &VideoDecoder{f: f, onClose: finish}, nil
 }
 
 func (v *VideoDecoder) openLocked() error {
@@ -1342,9 +1549,18 @@ func (v *VideoDecoder) RewindTo(at time.Duration) error {
 	if v.closed {
 		return io.ErrClosedPipe
 	}
+	if v.soft != nil {
+		_, err := v.soft.Seek(at)
+		return err
+	}
 	v.queued = ui.VideoFrame{}
 	v.at = max(0, at)
 	if v.reader != 0 {
+		leave, err := enterMediaCOM()
+		if err != nil {
+			return err
+		}
+		defer leave()
 		return v.seekLocked(v.at)
 	}
 	return nil
@@ -1359,6 +1575,14 @@ func (v *VideoDecoder) Seek(at time.Duration) (time.Duration, error) {
 	if v.closed {
 		return 0, io.ErrClosedPipe
 	}
+	if v.soft != nil {
+		return v.soft.Seek(at)
+	}
+	leave, err := enterMediaCOM()
+	if err != nil {
+		return 0, err
+	}
+	defer leave()
 	v.queued = ui.VideoFrame{}
 	if err := v.openLocked(); err != nil {
 		return 0, err
@@ -1377,11 +1601,19 @@ func (v *VideoDecoder) Next() (ui.VideoFrame, error) {
 	if v.closed {
 		return ui.VideoFrame{}, io.EOF
 	}
+	if v.soft != nil {
+		return v.soft.Next()
+	}
 	if v.queued.Image != nil {
 		f := v.queued
 		v.queued = ui.VideoFrame{}
 		return f, nil
 	}
+	leave, err := enterMediaCOM()
+	if err != nil {
+		return ui.VideoFrame{}, err
+	}
+	defer leave()
 	if err := v.openLocked(); err != nil {
 		return ui.VideoFrame{}, err
 	}
@@ -1494,9 +1726,27 @@ func (v *VideoDecoder) readFrameLocked(target time.Duration) (ui.VideoFrame, tim
 func (v *VideoDecoder) Close() error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	v.closed = true
-	mfRelease(&v.reader)
+	v.closeLocked()
 	return nil
+}
+
+func (v *VideoDecoder) closeLocked() {
+	if v.closed {
+		return
+	}
+	v.closed = true
+	if v.soft != nil {
+		v.soft.file.Close()
+		v.soft = nil
+	}
+	// onClose releases the shutdown waiter's last reference. Leave COM first.
+	if v.onClose != nil {
+		defer v.onClose()
+	}
+	if leave, err := enterMediaCOM(); err == nil {
+		defer leave()
+	}
+	mfRelease(&v.reader)
 }
 
 type AudioDecoder struct {
@@ -1507,13 +1757,18 @@ type AudioDecoder struct {
 	pending []float32
 	eos     bool
 	closed  bool
+	finish  func()
 }
 
 func (f *File) Audio() (*AudioDecoder, error) {
 	if !f.hasAudio {
 		return nil, errors.New("media: no audio track")
 	}
-	return &AudioDecoder{f: f}, nil
+	finish := playback.beginJob()
+	if finish == nil {
+		return nil, context.Canceled
+	}
+	return &AudioDecoder{f: f, finish: finish}, nil
 }
 
 func (a *AudioDecoder) SampleRate() int { return sampleRate }
@@ -1588,6 +1843,11 @@ func (a *AudioDecoder) SetPosition(frame int64) error {
 	a.at = time.Duration(float64(max(0, frame)) / sampleRate * float64(time.Second))
 	a.eos = false
 	if a.reader != 0 {
+		leave, err := enterMediaCOM()
+		if err != nil {
+			return err
+		}
+		defer leave()
 		return a.seekLocked(a.at)
 	}
 	return nil
@@ -1611,6 +1871,11 @@ func (a *AudioDecoder) Read(samples []float32) (int, error) {
 	if a.eos {
 		return 0, io.EOF
 	}
+	leave, err := enterMediaCOM()
+	if err != nil {
+		return 0, err
+	}
+	defer leave()
 	if err := a.openLocked(); err != nil {
 		return 0, err
 	}
@@ -1707,8 +1972,17 @@ func logStalledRead(what string, seek time.Duration) func() {
 func (a *AudioDecoder) Close() error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.closed {
+		return nil
+	}
 	a.closed = true
 	a.pending = nil
+	if a.finish != nil {
+		defer a.finish()
+	}
+	if leave, err := enterMediaCOM(); err == nil {
+		defer leave()
+	}
 	mfRelease(&a.reader)
 	return nil
 }

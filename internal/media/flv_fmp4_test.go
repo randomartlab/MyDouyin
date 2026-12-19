@@ -451,6 +451,87 @@ func TestLiveFLVReconnect(t *testing.T) {
 	}
 }
 
+func TestLiveFLVClockJump(t *testing.T) {
+	d, err := openFLVReader(bytes.NewReader(readFLVFixture(t, "avc_aac.flv")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for v, a := d.tracks(); v == nil || a == nil; v, a = d.tracks() {
+		if _, err := d.next(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		dts  int64
+		key  bool
+	}{
+		{"reset", 0, true},
+		{"jump", 120000, true},
+		{"between keyframes", 120000, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &flvPlan{live: true, frag: true, started: true, grew: make(chan struct{})}
+			c := newFragCutter(p)
+			feed := func(at int64, key bool) {
+				for _, video := range []bool{true, false} {
+					if _, err := c.add(flvFrame{video: video, key: video && key, dts: at, pts: at, data: []byte{1}}, d); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			for i := range 330 {
+				feed(int64(i)*33, i == 0)
+			}
+			// The old audio clock ran ahead. Carrying it across the break
+			// would discard all the audio in the next second.
+			if _, err := c.add(flvFrame{dts: 12500, data: []byte{1}}, d); err != nil {
+				t.Fatal(err)
+			}
+			if !tc.key {
+				feed(tc.dts-33, false)
+			}
+			for i := range 30 {
+				feed(tc.dts+int64(i)*33, i == 0)
+			}
+			c.broke()
+			if pl := p.playlist(false); strings.Count(pl, "#EXT-X-DISCONTINUITY\n") != 1 {
+				t.Fatalf("expected one clock break:\n%s", pl)
+			}
+			var next int64
+			after := false
+			frames := 0
+			for _, seg := range p.segs {
+				runs := readFragment(t, seg.data)
+				v := runs[1]
+				if seg.disc {
+					if len(v.samples) == 0 || !v.samples[0].sync || v.tfdt < next || v.tfdt > next+33*90 {
+						t.Fatalf("restart at %d ms, previous end %d ms", v.tfdt/90, next/90)
+					}
+					after = true
+				} else if next != 0 && v.tfdt != next {
+					t.Fatalf("fragment starts at %d, want %d", v.tfdt, next)
+				}
+				if after {
+					frames += len(v.samples)
+					if len(runs[2].samples) == 0 {
+						t.Fatalf("fragment %d lost audio", seg.seq)
+					}
+				}
+				for _, s := range v.samples {
+					if s.dur != 33*90 {
+						t.Fatalf("fragment %d: frame duration %d ms", seg.seq, s.dur/90)
+					}
+				}
+				next = v.tfdt + int64(len(v.samples))*33*90
+			}
+			if frames != 30 {
+				t.Fatalf("got %d video frames after clock break, want 30", frames)
+			}
+		})
+	}
+}
+
 // Late-arriving audio (past the initial 1 s probe window) switches to a new
 // init.mp4 with audio rather than staying silent for the whole session.
 func TestLiveFLVLateAudio(t *testing.T) {

@@ -15,6 +15,7 @@ import (
 )
 
 const (
+	ProviderFanqie = "fanqie"
 	ProviderSystem = "system"
 	ProviderOpenAI = "openai"
 
@@ -43,6 +44,9 @@ var (
 	ErrInvalidConfig   = errors.New("tts: invalid provider configuration")
 	ErrVoiceNotFound   = errors.New("tts: requested voice not found")
 	ErrPayloadTooLarge = errors.New("tts: synthesized audio exceeds size limit")
+	// ErrNoChapterAudio from a ChapterAudioSource means the chapter has no
+	// prebuilt audio in the tone, so the Engine streams it instead.
+	ErrNoChapterAudio = errors.New("tts: chapter has no prebuilt audio in this tone")
 )
 
 // Voice describes a selectable TTS voice.
@@ -94,6 +98,8 @@ func (c ChapterInput) BookKey() string {
 // NormalizeProvider maps empty or unknown values to ProviderSystem.
 func NormalizeProvider(s string) string {
 	switch strings.ToLower(strings.TrimSpace(s)) {
+	case ProviderFanqie:
+		return ProviderFanqie
 	case ProviderOpenAI:
 		return ProviderOpenAI
 	default:

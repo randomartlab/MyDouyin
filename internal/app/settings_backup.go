@@ -4,10 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"encoding/xml"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -22,6 +20,8 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"douyin/internal/aisub"
+	"douyin/internal/companion"
+	"douyin/internal/davsync"
 	"douyin/internal/fq"
 	livepkg "douyin/internal/live"
 	"douyin/internal/plugin"
@@ -93,6 +93,7 @@ func (s *settings) keepLocal(from settings) {
 		local = *from.AISub
 	}
 	cfg.APIKey, cfg.LLMAPIKey = local.APIKey, local.LLMAPIKey
+	cfg.DownloadDir = local.DownloadDir
 	s.AISub = nil
 	if !cfg.IsZero() {
 		s.AISub = &cfg
@@ -183,23 +184,9 @@ type webdavConfig struct {
 	User          string `json:"user"`
 	Password      string `json:"password"`
 	SyncFanqieOff bool   `json:"syncFanqieOff,omitempty"` // default false: include MyFanqie shelf & sources siblings
-}
-
-// davDirSegments splits a typed folder into its levels: slashes either way,
-// spare and leading or trailing ones dropped. It refuses .., which would
-// climb out of the address.
-func davDirSegments(dir string) ([]string, error) {
-	var segs []string
-	for _, s := range strings.FieldsFunc(strings.TrimSpace(dir), func(r rune) bool { return r == '/' || r == '\\' }) {
-		switch s = strings.TrimSpace(s); s {
-		case "", ".":
-		case "..":
-			return nil, errors.New("WebDAV 目录里不能有 ..")
-		default:
-			segs = append(segs, s)
-		}
-	}
-	return segs, nil
+	// Passphrase seals the logins into davsync.AccountsName (#779); ""
+	// keeps them off the server.
+	Passphrase string `json:"passphrase,omitempty"`
 }
 
 func webdavFile(settingsFile string) string {
@@ -241,203 +228,17 @@ type davClient struct {
 	http *http.Client
 }
 
-// folder is the address's folder and the levels of Dir under it.
-func (d davClient) folder() (*url.URL, []string, error) {
-	raw := strings.TrimSpace(d.cfg.URL)
-	if raw == "" {
-		return nil, nil, errors.New("先填 WebDAV 地址")
-	}
-	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return nil, nil, errors.New("WebDAV 地址要以 http:// 或 https:// 开头")
-	}
-	segs, err := davDirSegments(d.cfg.Dir)
-	if err != nil {
-		return nil, nil, err
-	}
-	if !strings.HasSuffix(u.EscapedPath(), "/") {
-		u.Path += "/"
-		if u.RawPath != "" {
-			u.RawPath += "/"
-		}
-	}
-	// 坚果云's address is its account root, which lists folders but takes
-	// no file: a PUT there is 404 ObjectNotFound (#214). A Dir names the
-	// folder itself.
-	if len(segs) == 0 && strings.EqualFold(u.Hostname(), "dav.jianguoyun.com") && u.EscapedPath() == "/dav/" {
-		u.Path, u.RawPath = "/dav/MyDouyin/", ""
-	}
-	return u, segs, nil
-}
-
-func (d davClient) do(ctx context.Context, method string, u *url.URL, body []byte, header http.Header) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, method, u.String(), bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	for k, v := range header {
-		req.Header[k] = v
-	}
-	if d.cfg.User != "" || d.cfg.Password != "" {
-		req.SetBasicAuth(d.cfg.User, d.cfg.Password)
-	}
+func (d davClient) dav() davsync.Client {
 	client := d.http
 	if client == nil {
 		client = &http.Client{Transport: mygonetproxy.Transport().Clone()}
 	}
-	if method != http.MethodGet {
-		dav := *client
-		dav.CheckRedirect = func(next *http.Request, via []*http.Request) error {
-			from := via[0].URL
-			if !strings.EqualFold(from.Host, next.URL.Host) || (from.Scheme != next.URL.Scheme && next.URL.Scheme != "https") {
-				return errors.New("WebDAV 重定向到其他站点，请直接填写目标文件夹地址")
-			}
-			if len(via) >= 10 {
-				return errors.New("WebDAV 重定向次数过多")
-			}
-			if next.Response.StatusCode == http.StatusSeeOther {
-				return http.ErrUseLastResponse
-			}
-			// net/http changes DAV methods to GET on 301/302 and drops
-			// the body for the rest of the redirect chain.
-			next.Method = req.Method
-			if next.Body == nil || next.Body == http.NoBody {
-				next.Body, _ = req.GetBody()
-				next.GetBody, next.ContentLength = req.GetBody, req.ContentLength
-			}
-			return nil
-		}
-		client = &dav
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("连不上 WebDAV 服务器：%w", err)
-	}
-	return resp, nil
-}
-
-func davError(op string, code int) error {
-	switch code {
-	case http.StatusUnauthorized:
-		return errors.New("WebDAV 用户名或密码不对")
-	case http.StatusForbidden:
-		return errors.New("WebDAV 拒绝访问，看看这个账号有没有这个文件夹的权限")
-	case http.StatusConflict:
-		return errors.New("WebDAV 上一级文件夹不存在，请先在网盘里建好")
-	case http.StatusInsufficientStorage:
-		return errors.New("WebDAV 空间不够了")
-	}
-	return fmt.Errorf("WebDAV %s失败（HTTP %d）", op, code)
-}
-
-const propfindBody = `<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/></d:prop></d:propfind>`
-
-var errNoCloudBackup = errors.New("云端还没有备份，先在一台电脑上「上传备份」")
-
-// probeFolder returns the collection URL that actually answered PROPFIND.
-func (d davClient) probeFolder(ctx context.Context, dir *url.URL) (*url.URL, bool, error) {
-	resp, err := d.do(ctx, "PROPFIND", dir, []byte(propfindBody), http.Header{
-		"Depth":        {"0"},
-		"Content-Type": {"application/xml; charset=utf-8"},
-	})
-	if err != nil {
-		return nil, false, err
-	}
-	defer resp.Body.Close()
-	switch resp.StatusCode {
-	case http.StatusMultiStatus:
-		return resp.Request.URL, true, nil
-	case http.StatusNotFound:
-		return resp.Request.URL, false, nil
-	case http.StatusOK:
-		var dav struct {
-			XMLName xml.Name `xml:"DAV: multistatus"`
-		}
-		if xml.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&dav) == nil {
-			return resp.Request.URL, true, nil
-		}
-		return nil, false, errors.New("服务器没有返回 WebDAV 目录，请填写网盘的 WebDAV 文件夹地址")
-	default:
-		return nil, false, davError("连接", resp.StatusCode)
-	}
-}
-
-// collection is the folder backups go in: the address's, then each level of
-// Dir under where the one above it answered, made when create and missing.
-func (d davClient) collection(ctx context.Context, create bool) (*url.URL, error) {
-	dir, segs, err := d.folder()
-	if err != nil {
-		return nil, err
-	}
-	if dir, err = d.level(ctx, dir, create); err != nil {
-		return nil, err
-	}
-	for _, s := range segs {
-		if dir, err = d.level(ctx, dir.JoinPath(s+"/"), create); err != nil {
-			return nil, err
-		}
-	}
-	return dir, nil
-}
-
-func (d davClient) level(ctx context.Context, dir *url.URL, create bool) (*url.URL, error) {
-	dir, exists, err := d.probeFolder(ctx, dir)
-	if err != nil || exists {
-		return dir, err
-	}
-	if !create {
-		return nil, errNoCloudBackup
-	}
-	resp, err := d.do(ctx, "MKCOL", dir, nil, nil)
-	if err != nil {
-		return nil, err
-	}
-	resp.Body.Close()
-	switch resp.StatusCode {
-	case http.StatusCreated:
-		return resp.Request.URL, nil
-	case http.StatusMethodNotAllowed: // Another client may have made it after the probe.
-		dir, exists, err = d.probeFolder(ctx, dir)
-		if err != nil || exists {
-			return dir, err
-		}
-	}
-	return nil, davError("建文件夹", resp.StatusCode)
-}
-
-func (d davClient) put(ctx context.Context, u *url.URL, data []byte) error {
-	resp, err := d.do(ctx, http.MethodPut, u, data, http.Header{"Content-Type": {"application/json"}})
-	if err != nil {
-		return err
-	}
-	resp.Body.Close()
-	switch resp.StatusCode {
-	case http.StatusOK, http.StatusCreated, http.StatusNoContent:
-		return nil
-	case http.StatusNotFound: // the folder is there: it is one that takes no file
-		return errors.New("WebDAV 这个文件夹放不进文件，请填它下面的子文件夹，如 …/MyDouyin/")
-	}
-	return davError("上传", resp.StatusCode)
-}
-
-// check is 测试连接: the folder answers as WebDAV and takes a file, so an
-// upload goes where the test went.
-func (d davClient) check(ctx context.Context) error {
-	dir, err := d.collection(ctx, true)
-	if err != nil {
-		return err
-	}
-	probe := dir.JoinPath(webdavProbeName)
-	if err := d.put(ctx, probe, []byte("{}")); err != nil {
-		return err
-	}
-	if resp, err := d.do(ctx, http.MethodDelete, probe, nil, nil); err == nil {
-		resp.Body.Close()
-	}
-	return nil
+	return davsync.Client{Config: davsync.Config{URL: d.cfg.URL, Dir: d.cfg.Dir, User: d.cfg.User, Password: d.cfg.Password}, HTTP: client}
 }
 
 type davBackupBundle struct {
+	logins          []davsync.File // opened from davsync.AccountsName
+	loginsLocked    bool           // the folder has sealed logins, and no passphrase was given
 	settings        []byte
 	fqShelf         []byte
 	fqSources       []byte
@@ -453,35 +254,36 @@ func (d davClient) upload(ctx context.Context, data []byte) error {
 }
 
 func (d davClient) uploadBundle(ctx context.Context, bundle davBackupBundle) error {
-	dir, err := d.collection(ctx, true)
+	dav := d.dav()
+	dir, err := dav.Collection(ctx, true)
 	if err != nil {
 		return err
 	}
-	if err := d.put(ctx, dir.JoinPath(webdavBackupName), bundle.settings); err != nil {
+	if err := dav.Put(ctx, dir.JoinPath(webdavBackupName), bundle.settings); err != nil {
 		return err
 	}
 	if len(bundle.fqShelf) > 0 {
-		if err := d.put(ctx, dir.JoinPath(webdavFQShelfName), bundle.fqShelf); err != nil {
+		if err := dav.Put(ctx, dir.JoinPath(webdavFQShelfName), bundle.fqShelf); err != nil {
 			return err
 		}
 	}
 	if len(bundle.fqSources) > 0 {
-		if err := d.put(ctx, dir.JoinPath(webdavFQSourcesName), bundle.fqSources); err != nil {
+		if err := dav.Put(ctx, dir.JoinPath(webdavFQSourcesName), bundle.fqSources); err != nil {
 			return err
 		}
 	}
 	if len(bundle.liveFollows) > 0 {
-		if err := d.put(ctx, dir.JoinPath(webdavLiveFollowsName), bundle.liveFollows); err != nil {
+		if err := dav.Put(ctx, dir.JoinPath(webdavLiveFollowsName), bundle.liveFollows); err != nil {
 			return err
 		}
 	}
 	if len(bundle.xmSubs) > 0 {
-		if err := d.put(ctx, dir.JoinPath(webdavXMSubsName), bundle.xmSubs); err != nil {
+		if err := dav.Put(ctx, dir.JoinPath(webdavXMSubsName), bundle.xmSubs); err != nil {
 			return err
 		}
 	}
 	if len(bundle.tvboxState) > 0 {
-		if err := d.put(ctx, dir.JoinPath(webdavTVBoxStateName), bundle.tvboxState); err != nil {
+		if err := dav.Put(ctx, dir.JoinPath(webdavTVBoxStateName), bundle.tvboxState); err != nil {
 			return err
 		}
 	}
@@ -507,47 +309,24 @@ func (d davClient) uploadBundle(ctx context.Context, bundle davBackupBundle) err
 	slices.Sort(indexIDs)
 	for _, id := range indexIDs {
 		if data := bundle.pluginHistories[id]; len(data) > 0 {
-			if err := d.put(ctx, dir.JoinPath(webdavPluginHistoryName(id)), data); err != nil {
+			if err := dav.Put(ctx, dir.JoinPath(webdavPluginHistoryName(id)), data); err != nil {
 				return err
 			}
 		}
 		if data := bundle.pluginSessions[id]; len(data) > 0 {
-			if err := d.put(ctx, dir.JoinPath(webdavPluginSessionName(id)), data); err != nil {
+			if err := dav.Put(ctx, dir.JoinPath(webdavPluginSessionName(id)), data); err != nil {
 				return err
 			}
 		}
 	}
 	if len(indexIDs) > 0 {
 		if idxJSON, err := json.Marshal(indexIDs); err == nil {
-			if err := d.put(ctx, dir.JoinPath(webdavPluginsIndexName), idxJSON); err != nil {
+			if err := dav.Put(ctx, dir.JoinPath(webdavPluginsIndexName), idxJSON); err != nil {
 				return err
 			}
 		}
 	}
 	return nil
-}
-
-func (d davClient) getOptional(ctx context.Context, u *url.URL, maxBytes int64) ([]byte, bool, error) {
-	resp, err := d.do(ctx, http.MethodGet, u, nil, nil)
-	if err != nil {
-		return nil, false, err
-	}
-	defer resp.Body.Close()
-	switch resp.StatusCode {
-	case http.StatusOK:
-	case http.StatusNotFound:
-		return nil, false, nil
-	default:
-		return nil, false, davError("下载", resp.StatusCode)
-	}
-	b, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
-	if err != nil {
-		return nil, false, fmt.Errorf("下载备份没下完：%w", err)
-	}
-	if int64(len(b)) > maxBytes {
-		return nil, false, fmt.Errorf("云端备份文件过大（超过 %d MiB）", maxBytes>>20)
-	}
-	return b, true, nil
 }
 
 func (d davClient) download(ctx context.Context) ([]byte, error) {
@@ -559,47 +338,48 @@ func (d davClient) download(ctx context.Context) ([]byte, error) {
 }
 
 func (d davClient) downloadBundle(ctx context.Context, includeFQ bool) (davBackupBundle, error) {
-	dir, err := d.collection(ctx, false)
+	dav := d.dav()
+	dir, err := dav.Collection(ctx, false)
 	if err != nil {
 		return davBackupBundle{}, err
 	}
-	settingsData, ok, err := d.getOptional(ctx, dir.JoinPath(webdavBackupName), 1<<20)
+	settingsData, ok, err := dav.GetOptional(ctx, dir.JoinPath(webdavBackupName), 1<<20)
 	if err != nil {
 		return davBackupBundle{}, err
 	}
 	if !ok {
-		return davBackupBundle{}, errNoCloudBackup
+		return davBackupBundle{}, davsync.ErrNoBackup
 	}
 	bundle := davBackupBundle{settings: settingsData}
 	if includeFQ {
 		// Sibling files are optional: remote 404 is treated as absent for older backups.
-		if shelf, exists, err := d.getOptional(ctx, dir.JoinPath(webdavFQShelfName), fqMaxShelfFileBytes); err != nil {
+		if shelf, exists, err := dav.GetOptional(ctx, dir.JoinPath(webdavFQShelfName), fqMaxShelfFileBytes); err != nil {
 			return davBackupBundle{}, err
 		} else if exists {
 			bundle.fqShelf = shelf
 		}
-		if sources, exists, err := d.getOptional(ctx, dir.JoinPath(webdavFQSourcesName), fqMaxSourcesFileBytes); err != nil {
+		if sources, exists, err := dav.GetOptional(ctx, dir.JoinPath(webdavFQSourcesName), fqMaxSourcesFileBytes); err != nil {
 			return davBackupBundle{}, err
 		} else if exists {
 			bundle.fqSources = sources
 		}
-		if follows, exists, err := d.getOptional(ctx, dir.JoinPath(webdavLiveFollowsName), liveMaxFollowsBytes); err != nil {
+		if follows, exists, err := dav.GetOptional(ctx, dir.JoinPath(webdavLiveFollowsName), liveMaxFollowsBytes); err != nil {
 			return davBackupBundle{}, err
 		} else if exists {
 			bundle.liveFollows = follows
 		}
-		if xmSubs, exists, err := d.getOptional(ctx, dir.JoinPath(webdavXMSubsName), xmMaxSubsBytes); err != nil {
+		if xmSubs, exists, err := dav.GetOptional(ctx, dir.JoinPath(webdavXMSubsName), xmMaxSubsBytes); err != nil {
 			return davBackupBundle{}, err
 		} else if exists {
 			bundle.xmSubs = xmSubs
 		}
-		if tvState, exists, err := d.getOptional(ctx, dir.JoinPath(webdavTVBoxStateName), tvboxMaxStateBytes); err != nil {
+		if tvState, exists, err := dav.GetOptional(ctx, dir.JoinPath(webdavTVBoxStateName), tvboxMaxStateBytes); err != nil {
 			return davBackupBundle{}, err
 		} else if exists {
 			bundle.tvboxState = tvState
 		}
 		pluginIDs := slices.Clone(knownPluginIDs())
-		if idxRaw, exists, err := d.getOptional(ctx, dir.JoinPath(webdavPluginsIndexName), 64<<10); err != nil {
+		if idxRaw, exists, err := dav.GetOptional(ctx, dir.JoinPath(webdavPluginsIndexName), 64<<10); err != nil {
 			return davBackupBundle{}, err
 		} else if exists {
 			var remoteIDs []string
@@ -614,7 +394,7 @@ func (d davClient) downloadBundle(ctx context.Context, includeFQ bool) (davBacku
 		}
 		slices.Sort(pluginIDs)
 		for _, id := range pluginIDs {
-			if pHist, exists, err := d.getOptional(ctx, dir.JoinPath(webdavPluginHistoryName(id)), pluginMaxHistoryBytes); err != nil {
+			if pHist, exists, err := dav.GetOptional(ctx, dir.JoinPath(webdavPluginHistoryName(id)), pluginMaxHistoryBytes); err != nil {
 				return davBackupBundle{}, err
 			} else if exists {
 				if bundle.pluginHistories == nil {
@@ -622,7 +402,7 @@ func (d davClient) downloadBundle(ctx context.Context, includeFQ bool) (davBacku
 				}
 				bundle.pluginHistories[id] = pHist
 			}
-			if pSess, exists, err := d.getOptional(ctx, dir.JoinPath(webdavPluginSessionName(id)), pluginMaxSessionBytes); err != nil {
+			if pSess, exists, err := dav.GetOptional(ctx, dir.JoinPath(webdavPluginSessionName(id)), pluginMaxSessionBytes); err != nil {
 				return davBackupBundle{}, err
 			} else if exists {
 				if bundle.pluginSessions == nil {
@@ -631,6 +411,29 @@ func (d davClient) downloadBundle(ctx context.Context, includeFQ bool) (davBacku
 				bundle.pluginSessions[id] = pSess
 			}
 		}
+	}
+	return bundle, nil
+}
+
+// downloadAll is 从云端恢复's download: the settings bundle, and the
+// logins pass opens. Either alone is a backup to restore, as the logins a
+// phone or TV uploaded (#779).
+func (d davClient) downloadAll(ctx context.Context, includeFQ bool, pass string) (davBackupBundle, error) {
+	bundle, err := d.downloadBundle(ctx, includeFQ)
+	if err != nil && !errors.Is(err, davsync.ErrNoBackup) {
+		return davBackupBundle{}, err
+	}
+	acc, ok, accErr := d.dav().DownloadAccounts(ctx, pass)
+	switch {
+	case errors.Is(accErr, davsync.ErrNeedPassphrase) && err == nil:
+		bundle.loginsLocked = true
+	case accErr != nil:
+		return davBackupBundle{}, accErr
+	case ok:
+		bundle.logins = acc.Files
+	}
+	if err != nil && len(bundle.logins) == 0 {
+		return davBackupBundle{}, err
 	}
 	return bundle, nil
 }
@@ -1046,7 +849,17 @@ func (a *app) tvboxStateBackupPayload() ([]byte, error) {
 			return nil, err
 		}
 	}
-	if len(st.Subscriptions) == 0 && len(st.Libraries) == 0 && len(st.SkipRules) == 0 && st.ActiveSubID == "" {
+	if u, err := url.Parse(st.DanmakuSource); err != nil || u.User != nil || u.Fragment != "" {
+		st.DanmakuSource = ""
+	} else {
+		for key := range u.Query() {
+			switch strings.ToLower(key) {
+			case "key", "apikey", "api_key", "access_token", "token", "auth", "password", "sign", "signature", "cookie":
+				st.DanmakuSource = ""
+			}
+		}
+	}
+	if len(st.Subscriptions) == 0 && len(st.Libraries) == 0 && len(st.SkipRules) == 0 && st.ActiveSubID == "" && st.DanmakuSource == "" {
 		return nil, nil
 	}
 	// Strip machine-local paths and credentials before cloud backup.
@@ -1082,6 +895,9 @@ func (a *app) restoreTVBoxStateBackup(payload []byte) error {
 		return err
 	}
 	if a.tv != nil {
+		if merged.DanmakuSource != a.tv.state.DanmakuSource {
+			a.tv.resetDanmakuSource()
+		}
 		a.tv.state = merged
 		if a.tv.activeSubID != merged.ActiveSubID {
 			a.tv.activeSubID = ""
@@ -1146,6 +962,9 @@ func mergeTVBoxStateBackup(local, incoming tvbox.State) tvbox.State {
 	}
 	if strings.TrimSpace(incoming.ExternalPlayerID) != "" {
 		out.ExternalPlayerID = strings.TrimSpace(incoming.ExternalPlayerID)
+	}
+	if tvbox.ValidDanmakuSource(incoming.DanmakuSource) {
+		out.DanmakuSource = incoming.DanmakuSource
 	}
 	if incoming.FilterAds != nil {
 		v := *incoming.FilterAds
@@ -1247,10 +1066,21 @@ func (a *app) webdavBackupBundle(now time.Time) (davBackupBundle, error) {
 	return bundle, nil
 }
 
+// restoreWebDAVBundle puts what the folder held in place: the settings and
+// their siblings, then the logins, platform by platform, a platform they
+// lack keeping this computer's own.
 func (a *app) restoreWebDAVBundle(bundle davBackupBundle) (backupFile, bool, error) {
-	bk, err := a.restoreSettings(bundle.settings)
-	if err != nil {
-		return bk, false, err
+	var bk backupFile
+	if len(bundle.settings) > 0 {
+		var err error
+		if bk, err = a.restoreSettings(bundle.settings); err != nil {
+			return bk, false, err
+		}
+	}
+	if len(bundle.logins) > 0 {
+		if _, _, _, _, err := a.importPCCompanionFilesWithCleanup(bundle.logins, pcCompanionSettings{}, nil, false, false); err != nil {
+			return bk, false, err
+		}
 	}
 	hasFQ := len(bundle.fqShelf) > 0 || len(bundle.fqSources) > 0
 	if hasFQ {
@@ -1303,6 +1133,7 @@ func (a *app) restoreWebDAVBundle(bundle davBackupBundle) (backupFile, bool, err
 type backupState struct {
 	dav, saved                       webdavConfig
 	urlBox, dirBox, userBox, passBox ui.Handle
+	phraseBox                        ui.Handle
 	busy                             string // the key of the action running; "" for none
 }
 
@@ -1400,7 +1231,7 @@ func (a *app) webdavRun(work func(context.Context, davClient) (davBackupBundle, 
 
 func (a *app) webdavTest() {
 	a.webdavRun(func(ctx context.Context, d davClient) (davBackupBundle, error) {
-		return davBackupBundle{}, d.check(ctx)
+		return davBackupBundle{}, d.dav().Check(ctx)
 	}, func(_ davBackupBundle, err error) {
 		a.toast = "WebDAV 连接正常"
 		if err != nil {
@@ -1416,12 +1247,30 @@ func (a *app) webdavUpload() {
 		return
 	}
 	hasFQ := len(bundle.fqShelf) > 0 || len(bundle.fqSources) > 0
+	pass, pluginIDs := a.backup.dav.Passphrase, a.pluginIDs()
+	if pass != "" && len([]rune(pass)) < davsync.MinPassphrase {
+		a.backup.busy, a.toast = "", fmt.Sprintf("上传失败：账号口令至少 %d 个字符", davsync.MinPassphrase)
+		return
+	}
+	var logins int
 	a.webdavRun(func(ctx context.Context, d davClient) (davBackupBundle, error) {
-		return davBackupBundle{}, d.uploadBundle(ctx, bundle)
-	}, func(_ davBackupBundle, err error) {
-		a.toast = onOff(hasFQ, "已上传设置与番茄数据备份到 WebDAV", "已上传设置备份到 WebDAV")
+		if err := d.uploadBundle(ctx, bundle); err != nil || pass == "" {
+			return davBackupBundle{}, err
+		}
+		exp, err := companionExportWithPlugins(ctx, []string{companion.PartSessions}, pluginIDs)
 		if err != nil {
+			return davBackupBundle{}, err
+		}
+		logins, err = d.dav().UploadAccounts(ctx, exp.Files, runtime.GOOS+"/"+runtime.GOARCH, pass, time.Now())
+		return davBackupBundle{}, err
+	}, func(_ davBackupBundle, err error) {
+		switch {
+		case err != nil:
 			a.toast = "上传失败：" + err.Error()
+		case logins > 0:
+			a.toast = onOff(hasFQ, "已上传设置与番茄数据备份，登录账号已加密上传", "已上传设置备份，登录账号已加密上传")
+		default:
+			a.toast = onOff(hasFQ, "已上传设置与番茄数据备份到 WebDAV", "已上传设置备份到 WebDAV")
 		}
 	})
 }
@@ -1429,9 +1278,15 @@ func (a *app) webdavUpload() {
 func (a *app) webdavRestore() {
 	win := a.win
 	includeFQ := !a.backup.dav.SyncFanqieOff
+	pass := a.backup.dav.Passphrase
 	detail := onOff(includeFQ,
 		"登录信息、密钥、代理和这台电脑专属的设置不会变；番茄书架与自定义书源会按合并方式恢复，不会清空本地记录。",
 		"登录信息、密钥、代理和这台电脑专属的设置不会变。")
+	if pass != "" {
+		detail = onOff(includeFQ,
+			"云端加密备份里的登录账号会按平台替换这里的，备份里没有的平台保持不变；密钥、代理和这台电脑专属的设置不会变；番茄书架与自定义书源按合并方式恢复。",
+			"云端加密备份里的登录账号会按平台替换这里的，备份里没有的平台保持不变；密钥、代理和这台电脑专属的设置不会变。")
+	}
 	go func() {
 		r, err := mygo.Dialog.Message(mygo.MessageOptions{
 			Parent:       win,
@@ -1447,7 +1302,7 @@ func (a *app) webdavRestore() {
 				return
 			}
 			a.webdavRun(func(ctx context.Context, d davClient) (davBackupBundle, error) {
-				return d.downloadBundle(ctx, includeFQ)
+				return d.downloadAll(ctx, includeFQ, pass)
 			}, func(b davBackupBundle, err error) {
 				var (
 					bk    backupFile
@@ -1460,9 +1315,16 @@ func (a *app) webdavRestore() {
 					a.toast = "恢复失败：" + err.Error()
 					return
 				}
-				if hasFQ {
+				switch {
+				case len(b.settings) == 0:
+					a.toast = "已从云端恢复登录账号"
+				case len(b.logins) > 0:
+					a.toast = "已从云端恢复设置和登录账号" + restoredNote(bk)
+				case b.loginsLocked:
+					a.toast = "已从云端恢复设置；云端还有加密的登录账号，填上账号口令再恢复一次即可"
+				case hasFQ:
 					a.toast = "已从云端恢复设置并合并番茄数据" + restoredNote(bk)
-				} else {
+				default:
 					a.toast = "已从云端恢复设置" + restoredNote(bk)
 				}
 			})
@@ -1498,9 +1360,9 @@ func (a *app) backupInlineRows(c *ui.Context, row func(string, string, func()), 
 		})
 	})
 	davReady := strings.TrimSpace(b.dav.URL) != ""
-	segs, _ := davDirSegments(b.dav.Dir)
+	segs, _ := davsync.DirSegments(b.dav.Dir)
 	davPill := onOff(davReady, "已配置", "未配置")
-	disclosure("webdav", "WebDAV 云同步", "通过坚果云等网盘在多台电脑间同步设置", davPill, davReady, &a.settingsDAVOpen, func() {
+	disclosure("webdav", "WebDAV 云同步", "通过坚果云等网盘在电脑、手机和电视间同步设置与登录账号", davPill, davReady, &a.settingsDAVOpen, func() {
 		row("地址", "网盘里的文件夹，如坚果云 https://dav.jianguoyun.com/dav/MyDouyin/", func() {
 			input("davURL", &b.urlBox, &b.dav.URL, "https://...", "WebDAV 地址", false)
 		})
@@ -1512,6 +1374,9 @@ func (a *app) backupInlineRows(c *ui.Context, row func(string, string, func()), 
 		})
 		row("密码", "坚果云填第三方应用密码；只存在这台电脑上，不进备份", func() {
 			input("davPass", &b.passBox, &b.dav.Password, "密码", "WebDAV 密码", true)
+		})
+		row("账号口令", "填了才会把登录账号加密（AES-256-GCM）后一起上传和恢复，手机和电视填同一个口令就能互相恢复；只存在这台电脑上，不进备份，忘了就解不开", func() {
+			input("davPassphrase", &b.phraseBox, &b.dav.Passphrase, "留空不同步账号", "账号口令", true)
 		})
 		syncFQ := !b.dav.SyncFanqieOff
 		row("同步范围", "勾选后会附带同步 mydouyin-fanqie-shelf.json（合并恢复，不清空本地）与 mydouyin-fanqie-sources.json", func() {

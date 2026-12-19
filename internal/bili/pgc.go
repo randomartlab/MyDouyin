@@ -14,17 +14,32 @@ import (
 // PGCIndex fetches Bilibili's Bangumi / Guochuang / Documentary / Movie / TV
 // season catalog (/pgc/season/index/result).
 func (c *Client) PGCIndex(ctx context.Context, seasonType int, page int) ([]PGCSeason, bool, error) {
-	if seasonType <= 0 {
-		seasonType = 1
-	}
-	if page < 1 {
-		page = 1
-	}
+	return c.PGCIndexFiltered(ctx, PGCIndexQuery{SeasonType: seasonType, Page: page})
+}
+
+func (c *Client) PGCIndexFiltered(ctx context.Context, q PGCIndexQuery) ([]PGCSeason, bool, error) {
+	seasonType, page := max(1, q.SeasonType), max(1, q.Page)
 	params := map[string]string{
 		"season_type": itoa(seasonType),
+		"st":          itoa(seasonType),
 		"type":        "1",
 		"pagesize":    "20",
 		"page":        itoa(page),
+	}
+	if q.Order != "" {
+		params["order"], params["sort"] = q.Order, "0"
+		if q.Sort != "" {
+			params["sort"] = q.Sort
+		}
+	}
+	for key, value := range map[string]string{"is_finish": q.IsFinish, "season_status": q.SeasonStatus, "area": q.Area, "year": q.Year, "style_id": q.StyleID} {
+		if value != "" {
+			// Film, documentary and TV conditions use timestamp ranges for release_date.
+			if key == "year" && strings.Contains(value, ":") {
+				key = "release_date"
+			}
+			params[key] = value
+		}
 	}
 	data, _, err := c.getAPI(ctx, "/pgc/season/index/result", params, false, defaultReferer)
 	if err != nil {
@@ -64,6 +79,95 @@ func (c *Client) PGCIndex(ctx context.Context, seasonType int, page int) ([]PGCS
 	return out, payload.HasNext == 1 && len(out) > 0, nil
 }
 
+func DefaultPGCConditions(seasonType int) []PGCFilterGroup {
+	return []PGCFilterGroup{
+		{"order", "排序", []PGCFilterOption{{"3", "追番人数"}, {"0", "更新时间"}, {"5", "开播时间"}, {"4", "最高评分"}, {"2", "播放数量"}}},
+		{"is_finish", "状态", []PGCFilterOption{{"", "全部"}, {"1", "完结"}, {"0", "连载"}}},
+		{"season_status", "付费", []PGCFilterOption{{"", "全部"}, {"1", "免费"}, {"2,6", "付费"}, {"6", "大会员"}}},
+		{"year", "年份", []PGCFilterOption{
+			{"", "全部"}, {"[2026,2027)", "2026"}, {"[2025,2026)", "2025"}, {"[2024,2025)", "2024"},
+			{"[2023,2024)", "2023"}, {"[2022,2023)", "2022"}, {"[2021,2022)", "2021"}, {"[2020,2021)", "2020"},
+			{"[2015,2020)", "2019-2015"}, {"[2010,2015)", "2014-2010"}, {"[2000,2010)", "2009-2000"},
+			{"[1990,2000)", "90年代"}, {"[,1990)", "更早"},
+		}},
+	}
+}
+
+// PGCConditions returns read-only options. Only cache successful responses so a
+// transient failure doesn't hide region and style filters for the entire session.
+func (c *Client) PGCConditions(ctx context.Context, seasonType int) ([]PGCFilterGroup, error) {
+	st := max(1, seasonType)
+	c.mu.RLock()
+	cached := c.pgcConds[st]
+	c.mu.RUnlock()
+	if len(cached) != 0 {
+		return cached, nil
+	}
+	data, _, err := c.getAPI(ctx, "/pgc/season/index/condition", map[string]string{"season_type": itoa(st), "type": "1"}, false, defaultReferer)
+	var payload struct {
+		Order []struct {
+			Field flexString
+			Name  string
+		}
+		Filter []struct {
+			Field, Name string
+			Values      []struct {
+				Keyword flexString
+				Name    string
+			}
+		}
+	}
+	defaults := DefaultPGCConditions(st)
+	if err != nil || json.Unmarshal(data, &payload) != nil {
+		return defaults, nil
+	}
+	order := PGCFilterGroup{Key: "order", Label: "排序"}
+	for _, o := range payload.Order {
+		if o.Field != "" && o.Name != "" {
+			order.Options = append(order.Options, PGCFilterOption{string(o.Field), o.Name})
+		}
+	}
+	groups := map[string]PGCFilterGroup{}
+	for _, f := range payload.Filter {
+		key := f.Field
+		switch key {
+		case "release_date":
+			key = "year"
+		case "is_finish", "season_status", "area", "year", "style_id":
+		default:
+			continue
+		}
+		g := PGCFilterGroup{Key: key, Label: f.Name, Options: []PGCFilterOption{{"", "全部"}}}
+		for _, v := range f.Values {
+			if v.Keyword != "-1" && v.Keyword != "" && v.Name != "" {
+				g.Options = append(g.Options, PGCFilterOption{string(v.Keyword), v.Name})
+			}
+		}
+		if len(g.Options) > 1 {
+			groups[key] = g
+		}
+	}
+	if len(order.Options) == 0 {
+		if len(groups) == 0 {
+			return defaults, nil
+		}
+		order = defaults[0]
+	}
+	out := []PGCFilterGroup{order}
+	for _, key := range []string{"is_finish", "season_status", "area", "year", "style_id"} {
+		if g, ok := groups[key]; ok {
+			out = append(out, g)
+		}
+	}
+	c.mu.Lock()
+	if c.pgcConds == nil {
+		c.pgcConds = make(map[int][]PGCFilterGroup)
+	}
+	c.pgcConds[st] = out
+	c.mu.Unlock()
+	return out, nil
+}
+
 // SearchPGC concurrently searches both media_bangumi (anime/guochuang) and
 // media_ft (movies/documentaries/TV) and merges results deduplicated by SeasonID.
 func (c *Client) SearchPGC(ctx context.Context, keyword string, page int) ([]PGCSeason, bool, error) {
@@ -81,7 +185,7 @@ func (c *Client) SearchPGC(ctx context.Context, keyword string, page int) ([]PGC
 			"keyword":     keyword,
 			"page":        itoa(page),
 		}
-		data, _, err := c.getAPI(ctx, "/x/web-interface/wbi/search/type", params, true, searchReferer)
+		data, err := c.searchType(ctx, params)
 		if err != nil || len(data) == 0 || string(data) == "null" {
 			return nil, false, err
 		}

@@ -342,7 +342,7 @@ func TestNativeBackgroundZoomedStageRoundsClipCorners(t *testing.T) {
 	tt := ui.NewTester(func(c *ui.Context) {
 		ui.Box(c).Fill().Children(func() {
 			ui.Box(c).Absolute().Top(0).Bottom(0).Left(0).Right(0).Background(ui.Hex("#ff0000")).ZIndex(-2)
-			surface.background(c, pal.bg)
+			surface.background(c, ui.Hex("#181818"))
 			// Stage viewport at (40, 20) size 120x100; zoomed video element is 180x150 centered over it.
 			surface.viewport = ui.Box(c).Absolute().Left(40).Top(20).Size(120, 100)
 			surface.element = ui.Box(c).Absolute().Left(10).Top(-5).Size(180, 150)

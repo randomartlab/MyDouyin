@@ -1,7 +1,13 @@
 package dev.margbug.mydouyin.tv.player
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.res.Configuration
+import android.os.Build
 import android.os.SystemClock
+import android.widget.Toast
+import androidx.annotation.RequiresApi
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -23,6 +29,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.IntrinsicSize
@@ -38,6 +45,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.safeDrawing
@@ -61,18 +69,21 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
-import androidx.compose.runtime.withFrameMillis
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -103,6 +114,7 @@ import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
@@ -110,6 +122,8 @@ import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextStyle
@@ -120,21 +134,28 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpSize
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
 import dev.margbug.mydouyin.tv.core.Comment
+import dev.margbug.mydouyin.tv.core.CommentReply
 import dev.margbug.mydouyin.tv.core.Episode
 import dev.margbug.mydouyin.tv.core.InteractAction
 import dev.margbug.mydouyin.tv.core.MediaCard
 import dev.margbug.mydouyin.tv.core.Mode
 import dev.margbug.mydouyin.tv.core.PlaySession
 import dev.margbug.mydouyin.tv.core.TvSettings
+import dev.margbug.mydouyin.tv.core.VerifyChallenge
 import dev.margbug.mydouyin.tv.core.VideoScaleMode
 import dev.margbug.mydouyin.tv.core.authorAvatarUrl
 import dev.margbug.mydouyin.tv.core.creatorAuthorId
 import dev.margbug.mydouyin.tv.core.isDouyinShortVideo
+import dev.margbug.mydouyin.tv.image.downloadCover
+import dev.margbug.mydouyin.tv.image.downloadImages
 import dev.margbug.mydouyin.tv.remote.KeyInput
 import dev.margbug.mydouyin.tv.remote.KeyPhase
 import dev.margbug.mydouyin.tv.remote.LongPhase
@@ -146,26 +167,48 @@ import dev.margbug.mydouyin.tv.remote.UiIntent
 import dev.margbug.mydouyin.tv.ui.AppViewModel
 import dev.margbug.mydouyin.tv.ui.BottomScrim
 import dev.margbug.mydouyin.tv.ui.Cover
+import dev.margbug.mydouyin.tv.ui.cardMeta
+import dev.margbug.mydouyin.tv.ui.FullscreenImageOverlay
 import dev.margbug.mydouyin.tv.ui.KeyHint
 import dev.margbug.mydouyin.tv.ui.Load
 import dev.margbug.mydouyin.tv.ui.LocalCoverUrl
 import dev.margbug.mydouyin.tv.ui.LocalImageLoader
 import dev.margbug.mydouyin.tv.ui.LocalIsTv
 import dev.margbug.mydouyin.tv.ui.PillButton
+import dev.margbug.mydouyin.tv.ui.ReplyThread
+import dev.margbug.mydouyin.tv.ui.VideoDownload
+import dev.margbug.mydouyin.tv.ui.WATCHED_LABEL
+import dev.margbug.mydouyin.tv.ui.replyThreadKey
 import dev.margbug.mydouyin.tv.ui.ShortDrawerTab
 import dev.margbug.mydouyin.tv.ui.SleepTimerPreset
 import dev.margbug.mydouyin.tv.ui.SleepTimerState
 import dev.margbug.mydouyin.tv.ui.StatusMessage
+import dev.margbug.mydouyin.tv.ui.TvPlayerClockMode
+import dev.margbug.mydouyin.tv.ui.TvSurface
 import dev.margbug.mydouyin.tv.ui.commentSessionKey
 import dev.margbug.mydouyin.tv.ui.formatTime
+import dev.margbug.mydouyin.tv.ui.hasTouchscreen
 import dev.margbug.mydouyin.tv.ui.sleepTimerButtonLabel
 import dev.margbug.mydouyin.tv.ui.tvPointerClick
 import dev.margbug.mydouyin.tv.ui.valueOrNull
+import dev.margbug.mydouyin.tv.ui.CompactTouchWidth
+import dev.margbug.mydouyin.tv.ui.phone.PhoneAudioPlayerScreen
+import dev.margbug.mydouyin.tv.ui.phone.PhoneLongPlayerScreen
+import dev.margbug.mydouyin.tv.ui.phone.PhoneShortFeedScreen
+import dev.margbug.mydouyin.tv.ui.phone.ShortStageSlots
 import dev.margbug.mydouyin.tv.ui.theme.LocalAccent
 import dev.margbug.mydouyin.tv.ui.theme.TvColors
 import dev.margbug.mydouyin.tv.ui.theme.TvDims
+import java.text.SimpleDateFormat
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Date
+import java.util.Locale
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 private val SIDE_PANEL = 320.dp
 private val DOCK_PREFERRED_MAX = 280.dp
@@ -241,6 +284,8 @@ internal fun shortStageLayout(
 }
 
 internal const val SHORT_STAGE_COVER_TAG = "short_stage_cover"
+internal const val SHORT_SLIDE_NEIGHBOR_TAG = "short_slide_neighbor"
+internal const val DANMAKU_LAYER_TAG = "danmaku_layer"
 internal const val SEAMLESS_LOADING_PILL_DELAY_MS = 350L
 
 internal enum class ShortStageOverlay {
@@ -277,37 +322,74 @@ internal fun shortStageOverlay(
     }
 }
 
-/** Canvas danmaku in the top [TvSettings.danmakuArea] of the video; only draw invalidates per frame. */
+/** The choices for [TvSettings.danmakuLines]: 0 fills the area, the rest hold a big screen to a few rows (#748). */
+internal val DANMAKU_LINES = listOf(0, 2, 3, 4, 5, 6)
+
+internal fun danmakuLinesLabel(lines: Int) = if (lines == 0) "自动" else "$lines 行"
+
+/** The rows that fit in [heightPx], at most [maxLines] when it is set. */
+internal fun danmakuLanes(heightPx: Float, lineHeightPx: Float, maxLines: Int): Int {
+    val fit = (heightPx / lineHeightPx).toInt().coerceAtLeast(1)
+    return if (maxLines > 0) minOf(fit, maxLines) else fit
+}
+
+/**
+ * Canvas danmaku in the top [TvSettings.danmakuArea] of the video; only draw invalidates per frame.
+ * [baseSp] is the TV's 22 sp unless a phone passes its compact size; [paused] holds the bullets still.
+ */
 @Composable
-fun DanmakuLayer(pb: PlaybackController, settings: TvSettings, live: Boolean, modifier: Modifier = Modifier) {
+fun DanmakuLayer(
+    pb: PlaybackController,
+    settings: TvSettings,
+    live: Boolean,
+    modifier: Modifier = Modifier,
+    baseSp: Float = 22f,
+    paused: Boolean = false,
+) {
     if (!settings.danmakuEnabled) return
     val session = pb.session ?: return
     if (!session.danmaku.supported) return
     var bullets by remember { mutableStateOf(emptyList<Bullet>()) }
     var now by remember { mutableLongStateOf(0L) }
     val measurer = rememberTextMeasurer(cacheSize = 256)
+    val held by rememberUpdatedState(paused && !live)
     LaunchedEffect(session.sessionId, live) {
+        // Every display frame (120 Hz where the screen runs it) on a smoothed clock, as iOS's engine.
+        val smoother = DanmakuClockSmoother()
         while (true) {
-            withFrameMillis { }
-            val pos = if (live) SystemClock.uptimeMillis() else pb.positionMs()
-            now = pos
-            bullets = pb.danmaku.tick(pos)
+            val frameNanos = withFrameNanos { it }
+            val pos = when {
+                live -> SystemClock.uptimeMillis()
+                held -> pb.positionMs().also { smoother.reset() }
+                else -> {
+                    val rate = if (pb.isPlaying) pb.player?.playbackParameters?.speed ?: 1f else 0f
+                    smoother.sample(pb.positionMs(), rate, frameNanos)
+                }
+            }
+            if (!held) now = pos
+            bullets = pb.danmaku.tick(pos, held)
         }
     }
-    val baseSp = 22f * settings.danmakuFontScale
-    Canvas(modifier.fillMaxWidth().fillMaxHeight(settings.danmakuArea).clipToBounds()) {
+    val baseSp = baseSp * settings.danmakuFontScale
+    val opacity = settings.danmakuOpacity
+    // Each bullet is laid out once while it is on screen; frames only move it.
+    val layouts = remember(baseSp, opacity, LocalDensity.current) { HashMap<Bullet, TextLayoutResult>() }
+    Canvas(modifier.fillMaxWidth().fillMaxHeight(settings.danmakuArea).clipToBounds().testTag(DANMAKU_LAYER_TAG)) {
         val lineH = baseSp.sp.toPx() * 1.45f
-        pb.danmaku.laneCount = (size.height / lineH).toInt().coerceAtLeast(1)
+        pb.danmaku.laneCount = danmakuLanes(size.height, lineH, settings.danmakuLines)
+        if (layouts.size > bullets.size) layouts.keys.retainAll(bullets.toHashSet())
         bullets.forEach { b ->
-            val layout: TextLayoutResult = measurer.measure(
-                b.text,
-                TextStyle(
-                    color = Color(b.color).copy(alpha = settings.danmakuOpacity),
-                    fontSize = (baseSp * (b.size / 25f).coerceIn(0.7f, 1.6f)).sp,
-                    fontWeight = FontWeight.Medium,
-                    shadow = Shadow(Color.Black.copy(alpha = 0.85f), Offset(1.5f, 1.5f), 3f),
-                ),
-            )
+            val layout: TextLayoutResult = layouts.getOrPut(b) {
+                measurer.measure(
+                    b.text,
+                    TextStyle(
+                        color = Color(b.color).copy(alpha = opacity),
+                        fontSize = (baseSp * (b.size / 25f).coerceIn(0.7f, 1.6f)).sp,
+                        fontWeight = FontWeight.Medium,
+                        shadow = Shadow(Color.Black.copy(alpha = 0.85f), Offset(1.5f, 1.5f), 3f),
+                    ),
+                )
+            }
             val w = layout.size.width.toFloat()
             val x = when (b.kind) {
                 BulletKind.SCROLL -> size.width - (now - b.startMs).toFloat() / pb.danmaku.scrollMs * (size.width + w)
@@ -318,32 +400,88 @@ fun DanmakuLayer(pb: PlaybackController, settings: TvSettings, live: Boolean, mo
     }
 }
 
-/** Current subtitle lines, bilingual when the setting allows. */
+/**
+ * The current caption, its translation under it when the setting allows. TV draws shadowed text at
+ * 24/18 sp; a phone passes compact sizes and [pillBackdrop] for a dark pill behind each line.
+ */
 @Composable
-fun SubtitleLayer(pb: PlaybackController, settings: TvSettings, modifier: Modifier = Modifier) {
+fun SubtitleLayer(
+    pb: PlaybackController,
+    settings: TvSettings,
+    modifier: Modifier = Modifier,
+    primarySp: Float = 24f,
+    secondarySp: Float = 18f,
+    pillBackdrop: Boolean = false,
+) {
     val cues = pb.cues ?: return
     if (!settings.subtitlesEnabled) return
-    var lines by remember { mutableStateOf(emptyList<String>()) }
+    var cue by remember { mutableStateOf<SubtitleDisplayCue?>(null) }
     LaunchedEffect(cues, settings.subtitlesBilingual) {
         while (true) {
-            lines = cues.linesAt(pb.positionMs(), settings.subtitlesBilingual)
+            cue = cues.displayAt(pb.positionMs(), settings.subtitlesBilingual)
             delay(100)
         }
     }
-    if (lines.isEmpty()) return
-    Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
-        lines.forEachIndexed { i, line ->
+    val shown = cue ?: return
+    val backdrop = if (pillBackdrop) {
+        Modifier.background(Color(0x99000000), RoundedCornerShape(6.dp)).padding(horizontal = 8.dp, vertical = 2.dp)
+    } else Modifier
+    Column(modifier, horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(if (pillBackdrop) 3.dp else 0.dp)) {
+        listOfNotNull(shown.primary to true, shown.secondary?.let { it to false }).forEach { (line, primary) ->
             Text(
                 line,
+                modifier = backdrop,
                 textAlign = TextAlign.Center,
                 style = TextStyle(
-                    fontSize = (if (i == 0) 24f else 18f).times(settings.subtitleFontScale).sp,
-                    color = if (i == 0) Color.White else Color(0xFFE5E5EA),
+                    fontSize = (if (primary) primarySp else secondarySp).times(settings.subtitleFontScale).sp,
+                    color = if (primary) Color.White else Color(0xFFE5E5EA),
                     fontWeight = FontWeight.Medium,
-                    shadow = Shadow(Color.Black, Offset(2f, 2f), 4f),
+                    shadow = if (pillBackdrop) null else Shadow(Color.Black, Offset(2f, 2f), 4f),
                 ),
             )
         }
+    }
+}
+
+internal fun shouldShowTvPlayerClock(
+    mode: TvPlayerClockMode,
+    chromeVisible: Boolean,
+    cleanScreen: Boolean = false,
+    rightDrawerOpen: Boolean = false,
+): Boolean = !cleanScreen && !rightDrawerOpen && when (mode) {
+    TvPlayerClockMode.OFF -> false
+    TvPlayerClockMode.WITH_CONTROLS -> chromeVisible
+    TvPlayerClockMode.ALWAYS -> true
+}
+
+@RequiresApi(26)
+internal fun formatWallClockHm(epochMillis: Long, zoneId: ZoneId = ZoneId.systemDefault()): String =
+    Instant.ofEpochMilli(epochMillis).atZone(zoneId).format(DateTimeFormatter.ofPattern("HH:mm", Locale.ROOT))
+
+private fun localClockTime(now: Long): String = if (Build.VERSION.SDK_INT >= 26) {
+    formatWallClockHm(now)
+} else {
+    SimpleDateFormat("HH:mm", Locale.ROOT).format(Date(now))
+}
+
+@Composable
+private fun TvPlayerClockBadge(visible: Boolean, modifier: Modifier = Modifier) {
+    AnimatedVisibility(visible, modifier, enter = fadeIn(), exit = fadeOut()) {
+        var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
+        LaunchedEffect(visible) {
+            while (visible) {
+                now = System.currentTimeMillis()
+                delay(60_000L - now % 60_000L + 50L)
+            }
+        }
+        Text(
+            remember(now) { localClockTime(now) },
+            modifier = Modifier.background(Color(0x88000000), RoundedCornerShape(10.dp))
+                .padding(horizontal = 12.dp, vertical = 5.dp),
+            style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum"),
+            color = Color.White,
+            maxLines = 1,
+        )
     }
 }
 
@@ -359,6 +497,39 @@ private fun rememberChromeVisible(vm: AppViewModel, pinned: Boolean): Boolean {
         }
     }
     return visible
+}
+
+@Composable
+internal fun Modifier.playerWheel(vm: AppViewModel, blocked: () -> Boolean): Modifier {
+    val isBlocked by rememberUpdatedState(blocked)
+    // Keep the cooldown across session changes caused by the wheel itself.
+    return pointerInput(vm) {
+        var lastKey: RemoteKey? = null
+        var lastTime = 0L
+        awaitPointerEventScope {
+            while (true) {
+                val event = awaitPointerEvent()
+                if (event.type != PointerEventType.Scroll || isBlocked() || vm.sleepTimer.state.isExpired) continue
+                val playing = when (val state = vm.remote) {
+                    is RemoteState.ShortFeed -> state.phase == ShortPhase.FEED_PLAYING
+                    is RemoteState.LongPlayer -> state.phase == LongPhase.Playing
+                    else -> false
+                }
+                if (!playing) continue
+                val change = event.changes.firstOrNull { it.type == PointerType.Mouse && !it.isConsumed } ?: continue
+                val (x, y) = change.scrollDelta
+                if (abs(y) < 0.05f || abs(x) > abs(y)) continue
+                // Compose negates Android's AXIS_VSCROLL, so positive Y means next.
+                val key = if (y > 0f) RemoteKey.DOWN else RemoteKey.UP
+                if (key == lastKey && change.uptimeMillis - lastTime < 200L) continue
+                if (vm.onKey(KeyInput(key))) {
+                    change.consume()
+                    lastKey = key
+                    lastTime = change.uptimeMillis
+                }
+            }
+        }
+    }
 }
 
 @Composable
@@ -409,7 +580,8 @@ fun LongPlayerScreen(vm: AppViewModel, state: RemoteState.LongPlayer) {
                 onEnter = { if (overlayBlocking) cancelFocusChange() }
             }
             .focusable()
-            .playerPointerInput(vm),
+            .playerPointerInput(vm)
+            .playerWheel(vm) { pointerSeekMs != null },
     ) {
         if (audio == null) {
             PlayerSurface(pb, Modifier.align(Alignment.Center).size(fittedVideoSize(maxWidth, maxHeight, pb.videoAspect)))
@@ -446,8 +618,23 @@ fun LongPlayerScreen(vm: AppViewModel, state: RemoteState.LongPlayer) {
                 }
             }
             val chrome = rememberChromeVisible(vm, pinned = phase != LongPhase.Playing || !pb.isPlaying || pointerSeekMs != null)
-            AnimatedVisibility(chrome && phase !is LongPhase.ChannelList && phase != LongPhase.BottomDrawer, enter = fadeIn(), exit = fadeOut(), modifier = Modifier.fillMaxSize()) {
+            val panelOpen = phase == LongPhase.ChannelList || phase == LongPhase.BottomDrawer
+            val showClock = shouldShowTvPlayerClock(vm.tvPlayerClockMode, chromeVisible = chrome || panelOpen)
+            AnimatedVisibility(chrome && !panelOpen, enter = fadeIn(), exit = fadeOut(), modifier = Modifier.fillMaxSize()) {
                 PlayerChrome(vm, session, state, pointerSeekMs) { pointerSeekMs = it }
+            }
+            TvPlayerClockBadge(showClock, Modifier.align(Alignment.TopEnd).padding(top = TvDims.overscanV, end = TvDims.overscanH))
+            pb.sponsorSkip?.let { skip ->
+                // 空降助手's skip just made (#758); OK takes it back (AppViewModel.sponsorUndoKey).
+                Text(
+                    "已跳过「${skip.label}」· 按 OK 撤销",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = Color.White,
+                    modifier = Modifier.align(Alignment.BottomEnd)
+                        .padding(end = TvDims.overscanH, bottom = if (chrome) 132.dp else TvDims.overscanV)
+                        .background(Color(0xB3000000), RoundedCornerShape(8.dp))
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                )
             }
             when (phase) {
                 LongPhase.BottomDrawer -> BottomDrawer(vm, session, Modifier.align(Alignment.BottomCenter))
@@ -494,83 +681,19 @@ private fun rememberPlaybackProgress(pb: PlaybackController, sessionId: String, 
 private fun TouchLongPlayer(vm: AppViewModel, state: RemoteState.LongPlayer) {
     val pb = vm.playback
     val session = pb.session
+    if (session != null && session.source == Mode.XIMALAYA) {
+        PhoneAudioPlayerScreen(vm, session)
+        return
+    }
+    // A Ximalaya album still resolving keeps its audio stage rather than flashing the video player.
     val audio = audioStageInfo(session, vm.playOrigin, vm.sessionCoverUrl(session), pb.isPlaying, pb.buffering)
-    val phase = state.phase
-    val showPanel = phase == LongPhase.BottomDrawer || phase == LongPhase.ChannelList
-    var chrome by rememberSaveable { mutableStateOf(true) }
-    var activeTab by rememberSaveable { mutableStateOf<DrawerTab?>(null) }
-    var lock by rememberSaveable { mutableStateOf(TouchLock.OPEN) }
-    Box(Modifier.fillMaxSize().background(Color.Black)) {
-        if (audio == null) {
-            TouchPlayerSurface(pb, Modifier.matchParentSize())
-        } else {
+    if (session == null && audio != null) {
+        Box(Modifier.fillMaxSize().background(Color.Black)) {
             AudioPlayerStage(audio, vm.settings.oledPureBlack, Modifier.matchParentSize())
         }
-        DanmakuLayer(
-            pb, vm.settings, state.live,
-            Modifier.align(Alignment.TopCenter)
-                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)),
-        )
-        SubtitleLayer(
-            pb, vm.settings,
-            Modifier.align(Alignment.BottomCenter)
-                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal))
-                .padding(bottom = if (showPanel) 180.dp else if (chrome) 132.dp else 16.dp, start = 16.dp, end = 16.dp),
-        )
-        if (!showPanel && vm.remote is RemoteState.LongPlayer && !lock.locked) {
-            TouchStageGestures(
-                pb, shortFeed = false, live = state.live,
-                onTap = { chrome = !chrome },
-                onStep = { step -> vm.onKey(KeyInput(if (step > 0) RemoteKey.DOWN else RemoteKey.UP)) },
-            )
-        }
-        if (session == null) {
-            if (audio == null) StatusMessage("正在解析播放地址…", Modifier.align(Alignment.Center))
-            if (phase == LongPhase.BottomDrawer) {
-                LoadingPlayerDrawer(vm, Modifier.align(Alignment.BottomCenter))
-            }
-        } else {
-            if (pb.buffering && audio == null) Text("缓冲中…", color = TvColors.textDim, modifier = Modifier.align(Alignment.Center))
-            pb.error?.let {
-                if (state.live && audio == null) {
-                    LiveErrorOverlay(
-                        message = it,
-                        isTv = false,
-                        onRetry = vm::reconnectLive,
-                        modifier = Modifier.align(Alignment.Center),
-                    )
-                } else {
-                    val errMod = if (audio != null) {
-                        Modifier.align(Alignment.BottomCenter)
-                            .safeDrawingPadding()
-                            .padding(bottom = if (showPanel || chrome) 148.dp else 28.dp)
-                            .background(Color(0xD91A1210), RoundedCornerShape(12.dp))
-                            .padding(horizontal = 16.dp, vertical = 8.dp)
-                    } else {
-                        Modifier.align(Alignment.Center).padding(top = 60.dp)
-                    }
-                    Text(it, color = TvColors.danger, modifier = errMod)
-                }
-            }
-            when (phase) {
-                LongPhase.BottomDrawer -> {
-                    Box(Modifier.matchParentSize().pointerInput(Unit) { detectTapGestures { vm.intent(UiIntent.PickedFromList) } })
-                    BottomDrawer(vm, session, Modifier.align(Alignment.BottomCenter), activeTab)
-                }
-                LongPhase.ChannelList -> ChannelList(vm, Modifier.align(Alignment.CenterStart))
-                else -> if (chrome && !lock.locked) TouchLongControls(vm, session, Modifier.align(Alignment.BottomCenter)) { tab ->
-                    activeTab = tab
-                    vm.onKey(KeyInput(RemoteKey.MENU))
-                }
-            }
-        }
-        TouchPlayerHeader(pb, (session?.title ?: audio?.albumTitle).orEmpty(), (chrome || showPanel || session == null) && !lock.locked,
-            Modifier.align(Alignment.TopCenter), autoLandscape = true) { vm.onKey(KeyInput(RemoteKey.BACK)) }
-        TouchLockLayer(lock, controlsShown = chrome && !showPanel && session != null) { next ->
-            if (next.locked != lock.locked) chrome = !next.locked
-            lock = next
-        }
+        return
     }
+    PhoneLongPlayerScreen(vm, state)
 }
 
 internal data class AudioStageInfo(
@@ -827,55 +950,17 @@ private fun XimalayaArtworkFallback(modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun TouchLongControls(vm: AppViewModel, s: PlaySession, modifier: Modifier, openTab: (DrawerTab) -> Unit) {
-    val pb = vm.playback
-    Column(
-        modifier.fillMaxWidth().background(BottomScrim)
-            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal))
-            .padding(start = 16.dp, end = 16.dp, bottom = 12.dp, top = 20.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        if (!s.isLive) {
-            TouchSeekBar(rememberPlaybackPosition(pb, s.sessionId), pb.durationMs(), pb::seekTo)
-        } else {
-            Text("● 直播中", color = TvColors.danger, style = MaterialTheme.typography.titleSmall)
-        }
-        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            item { PillButton(if (pb.isPlaying) "暂停" else "播放", pb::togglePlayPause, Modifier.heightIn(min = 48.dp)) }
-            if (s.isLive && vm.liveList != null) {
-                item { PillButton("频道列表", { vm.onKey(KeyInput(RemoteKey.LEFT)) }, Modifier.heightIn(min = 48.dp)) }
-            }
-            items(drawerTabs(s)) { tab ->
-                val tabLabel = tab.labelFor(s.source)
-                val text = when (tab) {
-                    DrawerTab.ROUTES -> s.routes.firstOrNull { it.active }?.let { "$tabLabel ${it.name}" } ?: tabLabel
-                    DrawerTab.QUALITY -> s.qualities.firstOrNull { it.active }?.let { "$tabLabel ${it.label}" } ?: tabLabel
-                    DrawerTab.SPEED -> "倍速 ${speedText(pb.speed)}"
-                    DrawerTab.COMMENTS -> commentTabLabel(s.actions.commentCount)
-                    DrawerTab.SLEEP -> sleepTimerButtonLabel(vm.sleepTimer.state)
-                    else -> tabLabel
-                }
-                PillButton(
-                    text,
-                    { openTab(tab) },
-                    Modifier.heightIn(min = 48.dp),
-                    selected = tab == DrawerTab.SLEEP && vm.sleepTimer.state.isActive,
-                )
-            }
-        }
-    }
-}
-
-@Composable
 private fun PlayerChrome(vm: AppViewModel, s: PlaySession, state: RemoteState.LongPlayer, pointerSeekMs: Long?, onPointerSeek: (Long?) -> Unit) {
     val pb = vm.playback
     val pos = rememberPlaybackPosition(pb, s.sessionId)
     val dur = pb.durationMs()
     val preview = (state.phase as? LongPhase.SeekPreview)?.offsetSec
+    val seekPreview by rememberSeekPreview(vm.client, s.seekPreviewEndpoint)
     Box(Modifier.fillMaxSize()) {
         Column(
             Modifier.fillMaxWidth().background(Brush.verticalGradient(listOf(Color(0xCC000000), Color.Transparent)))
-                .padding(horizontal = TvDims.overscanH, vertical = TvDims.overscanV),
+                .padding(horizontal = TvDims.overscanH, vertical = TvDims.overscanV)
+                .padding(end = if (vm.tvPlayerClockMode == TvPlayerClockMode.OFF) 0.dp else 96.dp),
         ) {
             Text(s.title, style = MaterialTheme.typography.headlineSmall, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
             val sub = listOf(s.subtitle, s.author).filter { it.isNotEmpty() }.joinToString(" · ")
@@ -894,6 +979,14 @@ private fun PlayerChrome(vm: AppViewModel, s: PlaySession, state: RemoteState.Lo
                 }
             } else {
                 val shown = pointerSeekMs ?: if (preview != null) (pos + preview * 1000L).coerceIn(0, dur.coerceAtLeast(0)) else pos
+                if ((preview != null || pointerSeekMs != null) && seekPreview != null) {
+                    // The frame rides above the bar where the seek would land (#758: YouTube's storyboards too).
+                    BoxWithConstraints(Modifier.fillMaxWidth()) {
+                        val frameWidth = 240.dp
+                        val at = (shown.toFloat() / dur.coerceAtLeast(1)).coerceIn(0f, 1f)
+                        SeekPreviewThumb(seekPreview, shown, Modifier.padding(bottom = 8.dp).offset(x = (maxWidth - frameWidth) * at), frameWidth)
+                    }
+                }
                 if (preview != null) {
                     Text(
                         "${if (preview >= 0) "+" else ""}${preview}s → ${formatTime(shown / 1000)}",
@@ -913,10 +1006,15 @@ private fun PlayerChrome(vm: AppViewModel, s: PlaySession, state: RemoteState.Lo
                     val corner = CornerRadius(thick / 2)
                     drawRoundRect(Color(0x44FFFFFF), Offset(0f, top), Size(size.width, thick), corner)
                     drawRoundRect(accent, Offset(0f, top), Size(size.width * fraction, thick), corner)
+                    if (vm.youtubeSponsorBlock) drawSkipSegments(s.skipSegments, dur, thick)
+                    drawChapterMarks(s.chapters, dur)
                     if (lit) drawCircle(accent, 8.dp.toPx(), Offset(size.width * fraction, center.y))
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("${formatTime(shown / 1000)} / ${formatTime(dur / 1000)}", style = MaterialTheme.typography.labelLarge, color = Color.White)
+                    s.chapters.getOrNull(s.chapters.activeChapterIndex(shown))?.let {
+                        Text(" · ${it.title}", Modifier.weight(1f, fill = false), style = MaterialTheme.typography.labelLarge, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
                     if (pb.speed != 1f) Text("  ${pb.speed}×", style = MaterialTheme.typography.labelLarge, color = LocalAccent.current)
                     if (!pb.isPlaying) Text("  ❚❚ 已暂停", style = MaterialTheme.typography.labelLarge, color = TvColors.textDim)
                     if (vm.sleepTimer.state.isActive) {
@@ -942,7 +1040,7 @@ private fun PlayerChrome(vm: AppViewModel, s: PlaySession, state: RemoteState.Lo
 }
 
 internal enum class DrawerTab(val label: String) {
-    EPISODES("选集"), ROUTES("线路"), QUALITY("画质"), SPEED("倍速"), SUBTITLES("字幕"), DANMAKU("弹幕"), SKIP("片头片尾"), COMMENTS("评论"), INTERACT("互动"), SLEEP("定时");
+    EPISODES("选集"), COLLECTION("合集"), ROUTES("线路"), CHAPTERS("章节"), QUALITY("画质"), AUDIO_QUALITY("音质"), AUDIO_TRACK("音轨"), SPEED("倍速"), SUBTITLES("字幕"), DANMAKU("弹幕"), SKIP("片头片尾"), INTRO("简介"), COMMENTS("评论"), INTERACT("互动"), SLEEP("定时");
 
     fun labelFor(source: Mode): String = when {
         source == Mode.XIMALAYA && this == ROUTES -> "选集区间"
@@ -977,16 +1075,49 @@ internal fun canOpenPlayerDetail(session: PlaySession?, card: MediaCard?): Boole
         source == Mode.DONGPIAN
 }
 
-internal fun drawerTabs(s: PlaySession) = buildList {
-    if (s.episodes.size > 1) add(DrawerTab.EPISODES)
-    if (s.routes.size > 1) add(DrawerTab.ROUTES)
+private const val BILI_SEASON_ROUTE = "season"
+
+/** A Bili video in a 合集 the core listed: 合集 gets a tab of its own rather than a place behind 线路 (#699). */
+internal fun hasBiliCollectionTab(s: PlaySession): Boolean =
+    s.source == Mode.BILI && s.routes.size == 2 &&
+        s.routes.any { it.id == BILI_SEASON_ROUTE && (it.active || it.episodes.isNotEmpty()) }
+
+/** The list behind 选集 or 合集: [current] is the playing position (-1 for none), [routeId] set when it is not the playing route. */
+internal data class DrawerEpisodes(val episodes: List<Episode>, val current: Int, val routeId: String? = null)
+
+/** With a Bili 合集, 选集 always lists the 分P and 合集 the collection, whichever of the two plays. */
+internal fun drawerEpisodes(s: PlaySession, tab: DrawerTab): DrawerEpisodes {
+    val playing = DrawerEpisodes(s.episodes, currentEpisodeListIndex(s.episodes, s.currentEpisodeIndex))
+    if (!hasBiliCollectionTab(s)) return playing
+    val collection = tab == DrawerTab.COLLECTION
+    val route = s.routes.first { (it.id == BILI_SEASON_ROUTE) == collection }
+    if (route.active) return playing
+    val now = s.episodes.firstOrNull { it.index == s.currentEpisodeIndex }
+    // The 合集 knows the playing video by BVID, the 分P list the playing part by CID.
+    val current = route.episodes.indexOfFirst { if (collection) it.id == s.id else it.ref != 0L && it.ref == now?.ref }
+    return DrawerEpisodes(route.episodes, current, route.id)
+}
+
+/** [touch] adds the phone-only tabs: 简介 is read and copied by hand, not with a remote. */
+internal fun drawerTabs(s: PlaySession, touch: Boolean = false) = buildList {
+    if (hasBiliCollectionTab(s)) {
+        if (drawerEpisodes(s, DrawerTab.EPISODES).episodes.size > 1) add(DrawerTab.EPISODES)
+        add(DrawerTab.COLLECTION)
+    } else {
+        if (s.episodes.size > 1) add(DrawerTab.EPISODES)
+        if (s.routes.size > 1) add(DrawerTab.ROUTES)
+    }
+    if (!s.isLive && s.chapters.isNotEmpty()) add(DrawerTab.CHAPTERS)
     if (s.qualities.isNotEmpty()) add(DrawerTab.QUALITY)
+    if (s.audioQualities.isNotEmpty()) add(DrawerTab.AUDIO_QUALITY)
+    if (s.audioTracks.size > 1) add(DrawerTab.AUDIO_TRACK)
     if (!s.isLive) add(DrawerTab.SPEED)
     if (s.subtitles.isNotEmpty()) add(DrawerTab.SUBTITLES)
     if (s.danmaku.supported) add(DrawerTab.DANMAKU)
     if (s.skipIntroSec > 0 || s.skipOutroSec > 0) add(DrawerTab.SKIP)
+    if ((touch || s.isLive) && s.description.isNotBlank()) add(DrawerTab.INTRO)
     if (canShowLongComments(s)) add(DrawerTab.COMMENTS)
-    if (s.actions.canLike || s.actions.canCollect || s.actions.canFollow ||
+    if (s.cover.isNotBlank() || s.actions.canLike || s.actions.canCollect || s.actions.canFollow ||
         (s.source == Mode.DOUYIN && s.authorId.isNotEmpty()) ||
         canOpenPlayerDetail(s, null)
     ) add(DrawerTab.INTERACT)
@@ -1060,13 +1191,14 @@ internal fun currentEpisodeListIndex(episodes: List<Episode>, currentEpisodeInde
 private fun BottomDrawer(vm: AppViewModel, s: PlaySession, modifier: Modifier, initialTab: DrawerTab? = null) {
     val isTv = LocalIsTv.current
     val pb = vm.playback
-    val tabs = drawerTabs(s)
+    val tabs = drawerTabs(s, touch = !isTv)
     var tab by rememberSaveable { mutableStateOf(initialTab ?: tabs.firstOrNull() ?: DrawerTab.SPEED) }
     val activeTab = tab.takeIf { it in tabs } ?: tabs.firstOrNull() ?: DrawerTab.SPEED
     val first = remember { FocusRequester() }
     val currentEpisodeFocus = remember { FocusRequester() }
     val commentsFocus = remember { FocusRequester() }
     var episodeFocusTick by remember { mutableIntStateOf(0) }
+    var focusChapter by remember { mutableStateOf(false) }
     var commentsFocusTick by remember { mutableIntStateOf(0) }
     fun picked() = vm.intent(UiIntent.PickedFromList)
     BackHandler { vm.onKey(KeyInput(RemoteKey.BACK, KeyPhase.DOWN)) }
@@ -1100,7 +1232,8 @@ private fun BottomDrawer(vm: AppViewModel, s: PlaySession, modifier: Modifier, i
                     text,
                     {
                         tab = t
-                        if (t == DrawerTab.EPISODES) episodeFocusTick++
+                        if (t == DrawerTab.EPISODES || t == DrawerTab.COLLECTION) episodeFocusTick++
+                        focusChapter = isTv && t == DrawerTab.CHAPTERS
                         if (t == DrawerTab.COMMENTS) commentsFocusTick++
                     },
                     if (isTv && t == tabs.first()) Modifier.focusRequester(first) else Modifier,
@@ -1117,11 +1250,12 @@ private fun BottomDrawer(vm: AppViewModel, s: PlaySession, modifier: Modifier, i
                 PillButton("切换平台", vm::openModePickerFromContextMenu)
             }
         }
-        if (activeTab == DrawerTab.EPISODES) {
-            val currentEpPos = currentEpisodeListIndex(s.episodes, s.currentEpisodeIndex)
+        if (activeTab == DrawerTab.EPISODES || activeTab == DrawerTab.COLLECTION) {
+            val list = drawerEpisodes(s, activeTab)
+            val currentEpPos = list.current.coerceAtLeast(0)
             val episodeListState = rememberLazyListState(initialFirstVisibleItemIndex = currentEpPos)
-            LaunchedEffect(s.sessionId, currentEpPos, episodeFocusTick) {
-                if (s.episodes.isEmpty()) return@LaunchedEffect
+            LaunchedEffect(s.sessionId, activeTab, currentEpPos, episodeFocusTick) {
+                if (list.episodes.isEmpty()) return@LaunchedEffect
                 episodeListState.scrollToItem(currentEpPos)
                 if (isTv) {
                     repeat(3) {
@@ -1138,12 +1272,42 @@ private fun BottomDrawer(vm: AppViewModel, s: PlaySession, modifier: Modifier, i
                 contentPadding = PaddingValues(4.dp),
                 modifier = if (isTv) Modifier.focusRestorer(currentEpisodeFocus) else Modifier,
             ) {
-                itemsIndexed(s.episodes, key = { i, ep -> "${ep.index}:$i" }) { pos, ep ->
+                itemsIndexed(list.episodes, key = { i, ep -> "${activeTab.name}:${ep.index}:$i" }) { pos, ep ->
                     PillButton(
                         ep.title.ifEmpty { "第${ep.index + 1}集" },
-                        { vm.playEpisode(ep.index); picked() },
+                        {
+                            val route = list.routeId
+                            if (route == null) vm.playEpisode(ep.index) else vm.playRouteEpisode(route, ep)
+                            picked()
+                        },
                         modifier = if (isTv && pos == currentEpPos) Modifier.focusRequester(currentEpisodeFocus) else Modifier,
-                        selected = ep.index == s.currentEpisodeIndex,
+                        selected = pos == list.current,
+                        watched = ep.watched,
+                    )
+                }
+            }
+        } else if (activeTab == DrawerTab.CHAPTERS) {
+            val active = s.chapters.activeChapterIndex(rememberPlaybackPosition(pb, s.sessionId))
+            val target = active.coerceAtLeast(0)
+            val list = rememberLazyListState(initialFirstVisibleItemIndex = target)
+            val focus = remember { FocusRequester() }
+            if (focusChapter) LaunchedEffect(target) {
+                list.scrollToItem(target)
+                withFrameNanos { }
+                focus.requestFocus()
+                focusChapter = false
+            }
+            LazyColumn(
+                state = list, modifier = Modifier.fillMaxWidth().fillMaxHeight(0.42f),
+                verticalArrangement = Arrangement.spacedBy(8.dp), contentPadding = PaddingValues(4.dp),
+            ) {
+                itemsIndexed(s.chapters) { i, chapter ->
+                    val focusTarget = if (isTv && i == target) Modifier.focusRequester(focus) else Modifier
+                    PillButton(
+                        "${formatTime(chapter.startSec.toLong())}  ${chapter.title}",
+                        { pb.seekTo(chapter.startSec * 1000L); picked() },
+                        modifier = focusTarget.fillMaxWidth().semantics { selected = i == active },
+                        selected = i == active,
                     )
                 }
             }
@@ -1159,12 +1323,19 @@ private fun BottomDrawer(vm: AppViewModel, s: PlaySession, modifier: Modifier, i
                 firstFocus = if (isTv) commentsFocus else null,
                 focusFirstTick = commentsFocusTick,
             )
+        } else if (activeTab == DrawerTab.INTRO) {
+            VideoDescription(
+                s.description,
+                Modifier.fillMaxWidth().heightIn(max = (LocalConfiguration.current.screenHeightDp * 0.46f).dp),
+            )
         } else {
             LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(4.dp), modifier = if (isTv) Modifier.focusRestorer() else Modifier) {
                 when (activeTab) {
-                    DrawerTab.EPISODES, DrawerTab.COMMENTS -> Unit
+                    DrawerTab.EPISODES, DrawerTab.COLLECTION, DrawerTab.CHAPTERS, DrawerTab.COMMENTS, DrawerTab.INTRO -> Unit
                     DrawerTab.ROUTES -> itemsIndexed(s.routes, key = { i, r -> "${r.id}:$i" }) { _, r -> PillButton(r.name, { vm.switchRoute(r.id); picked() }, selected = r.active) }
                     DrawerTab.QUALITY -> itemsIndexed(s.qualities, key = { i, q -> "${q.id}:$i" }) { _, q -> PillButton(q.label, { vm.switchQuality(q.id); picked() }, selected = q.active) }
+                    DrawerTab.AUDIO_QUALITY -> itemsIndexed(s.audioQualities, key = { i, q -> "${q.id}:$i" }) { _, q -> PillButton(q.label, { if (!q.active) vm.switchAudioQuality(q.id); picked() }, selected = q.active) }
+                    DrawerTab.AUDIO_TRACK -> itemsIndexed(s.audioTracks, key = { i, t -> "${t.id}:$i" }) { _, t -> PillButton(t.label, { if (!t.active) vm.switchAudioTrack(t.id); picked() }, selected = t.active) }
                     DrawerTab.SPEED -> items(PlaybackController.SPEEDS) { sp ->
                         PillButton(speedText(sp), { pb.setPlaybackSpeed(sp); picked() }, selected = pb.speed == sp)
                     }
@@ -1182,6 +1353,9 @@ private fun BottomDrawer(vm: AppViewModel, s: PlaySession, modifier: Modifier, i
                         }
                         items(listOf(0.25f, 0.35f, 0.5f, 1f)) { a ->
                             PillButton("区域 ${(a * 100).toInt()}%", { vm.updateSettings { it.copy(danmakuArea = a) } }, selected = vm.settings.danmakuArea == a)
+                        }
+                        items(DANMAKU_LINES) { n ->
+                            PillButton("行数 ${danmakuLinesLabel(n)}", { vm.updateSettings { it.copy(danmakuLines = n) } }, selected = vm.settings.danmakuLines == n)
                         }
                     }
                     DrawerTab.SKIP -> item {
@@ -1210,7 +1384,7 @@ private fun BottomDrawer(vm: AppViewModel, s: PlaySession, modifier: Modifier, i
                             } else {
                                 if (s.actions.collected) "已收藏" else "收藏"
                             }
-                            item { PillButton(collectLabel, { vm.interact(InteractAction.COLLECT) }, selected = s.actions.collected, leading = "★") }
+                            item { PillButton(collectLabel, vm::collectFromPlayer, selected = s.actions.collected, leading = "★") }
                         }
                         if (s.actions.canFollow) {
                             val followLabel = listOf(if (s.actions.followed) "已关注" else "关注", s.author).filter { it.isNotEmpty() }.joinToString(" ")
@@ -1218,6 +1392,15 @@ private fun BottomDrawer(vm: AppViewModel, s: PlaySession, modifier: Modifier, i
                         }
                         if (s.source == Mode.DOUYIN && vm.authorIdOf(s).isNotEmpty()) {
                             item { PillButton("进入作者主页", { vm.openCurrentPlayerCreator() }, leading = "👤") }
+                        }
+                        if (s.cover.isNotBlank()) {
+                            item { PillButton("下载封面", { vm.downloadCover(vm.sessionCoverUrl(s)) }, leading = "↓") }
+                        }
+                        if (!isTv && sessionShareUrl(s) != null) {
+                            item { PillButton("分享", vm::shareCurrentVideo, leading = "↗") }
+                        }
+                        if (!isTv && !s.isLive) {
+                            item { PillButton(videoDownloadLabel(vm.videoDownload), vm::toggleVideoDownload, selected = vm.videoDownload != null, leading = "⇩") }
                         }
                         if (canOpenPlayerDetail(s, vm.playbackQueue?.current ?: vm.playOrigin)) {
                             item { PillButton("查看剧集详情", { vm.openCurrentPlayerDetail() }) }
@@ -1235,7 +1418,7 @@ private fun BottomDrawer(vm: AppViewModel, s: PlaySession, modifier: Modifier, i
         }
     }
     if (isTv) LaunchedEffect(Unit) {
-        if (activeTab != DrawerTab.EPISODES || s.episodes.isEmpty()) {
+        if ((activeTab != DrawerTab.EPISODES && activeTab != DrawerTab.COLLECTION) || drawerEpisodes(s, activeTab).episodes.isEmpty()) {
             withFrameNanos { }
             runCatching { first.requestFocus() }
         }
@@ -1289,22 +1472,49 @@ private fun ChannelList(vm: AppViewModel, modifier: Modifier) {
 
 // ------------------------------------------------------------------ vertical stage
 
+@Composable
+fun ShortFeedScreen(vm: AppViewModel, state: RemoteState.ShortFeed) {
+    val tv = LocalIsTv.current
+    val context = LocalContext.current
+    val touchscreen = remember(context) { context.hasTouchscreen() }
+    // The first down after a remote key hits the TV layout. Keep its drag alive while the layout changes.
+    TouchStageGestures(
+        vm.playback, shortFeed = true, live = vm.playback.session?.isLive == true, tapToPause = vm.settings.tapToPause,
+        onStep = { step -> vm.onKey(KeyInput(if (step > 0) RemoteKey.DOWN else RemoteKey.UP)) },
+        acceptsDown = { type ->
+            tv && touchscreen && (type == PointerType.Touch || type == PointerType.Stylus) &&
+                (vm.remote as? RemoteState.ShortFeed)?.phase == ShortPhase.FEED_PLAYING
+        },
+    ) {
+        if (tv) {
+            TvShortFeed(vm, state)
+        } else {
+            PhoneShortFeedScreen(
+                vm, state,
+                ShortStageSlots(
+                    stage = { coverUrl, modifier, raised, layout ->
+                        ShortVideoStage(vm, coverUrl, modifier, raisedSubtitles = raised, touchLayout = layout)
+                    },
+                    wheel = { blocked -> Modifier.playerWheel(vm, blocked) },
+                ),
+            )
+        }
+    }
+}
+
 /**
  * The golden 3-part stage for 9:16 video on a 16:9 screen: video centred at full height, a dim
  * ambient glow of its cover on both sides (or OLED black), and a context panel on the right that
  * expands into comments, the drama's episode list or bilingual captions.
  */
 @Composable
-fun ShortFeedScreen(vm: AppViewModel, state: RemoteState.ShortFeed) {
-    if (!LocalIsTv.current) {
-        TouchShortFeed(vm, state)
-        return
-    }
+private fun TvShortFeed(vm: AppViewModel, state: RemoteState.ShortFeed) {
     val pb = vm.playback
     val session = pb.session
     val card = vm.playbackQueue?.current
     val root = remember { FocusRequester() }
     var cleanScreen by remember { mutableStateOf(false) }
+    var pointerSeekMs by remember(session?.sessionId) { mutableStateOf<Long?>(null) }
     val coverUrl = card?.let { LocalCoverUrl.current(it) } ?: session?.cover.orEmpty()
     val docked = state.phase == ShortPhase.ACTION_DOCK
     val drawer = state.phase == ShortPhase.SIDE_DRAWER && session != null
@@ -1318,7 +1528,8 @@ fun ShortFeedScreen(vm: AppViewModel, state: RemoteState.ShortFeed) {
                 onEnter = { if (overlayBlocking) cancelFocusChange() }
             }
             .focusable()
-            .playerPointerInput(vm),
+            .playerPointerInput(vm)
+            .playerWheel(vm) { pointerSeekMs != null },
     ) {
         if (!vm.settings.oledPureBlack && coverUrl.isNotEmpty()) {
             Cover(coverUrl, Modifier.fillMaxSize().blur(48.dp), alpha = 0.32f)
@@ -1352,18 +1563,19 @@ fun ShortFeedScreen(vm: AppViewModel, state: RemoteState.ShortFeed) {
                 )
             }
             // The info panel shows on a key, an episode change or a pause, and leaves after 4s of play.
+            // Hongguo's frame carries its own captions and cast cards, so there it waits for ← / 菜单 (#886).
             val canShowProgress = session != null && !session.isLive
             var seekRevision by remember(session?.sessionId) { mutableIntStateOf(0) }
             val progress = if (canShowProgress) rememberPlaybackProgress(pb, session.sessionId, seekRevision) else PlaybackProgress(0L, 0L)
             val durationMs = progress.durationMs
             val hasProgress = canShowProgress && durationMs > 0L
-            var pointerSeekMs by remember(session?.sessionId) { mutableStateOf<Long?>(null) }
             val displayPositionMs = pointerSeekMs ?: progress.positionMs
             fun seekToPosition(targetMs: Long) {
                 pb.seekTo(targetMs)
                 seekRevision++
             }
-            val chrome = rememberChromeVisible(vm, pinned = docked || drawer || options || pointerSeekMs != null)
+            val autoChrome = rememberChromeVisible(vm, pinned = docked || drawer || options || pointerSeekMs != null)
+            val chrome = if (session?.source == Mode.HONGGUO) docked else autoChrome
             val infoShown = !drawer && !options && chrome && !cleanScreen
 
             ShortVideoStage(
@@ -1383,6 +1595,8 @@ fun ShortFeedScreen(vm: AppViewModel, state: RemoteState.ShortFeed) {
                     )
                 } else null,
             )
+            // Over the whole screen, not the narrow stage of a 9:16 video (#1017).
+            DanmakuLayer(pb, vm.settings, session?.isLive == true, Modifier.align(Alignment.TopCenter).padding(top = TvDims.overscanV))
 
             FadingPanel(infoShown, Modifier.align(Alignment.CenterEnd).fillMaxHeight()) {
                 ShortRightPanelBox(layout, scrim = layout.rightPanelOverlapsStage) {
@@ -1408,6 +1622,11 @@ fun ShortFeedScreen(vm: AppViewModel, state: RemoteState.ShortFeed) {
                 }
             }
 
+            val showClock = shouldShowTvPlayerClock(
+                vm.tvPlayerClockMode, chromeVisible = chrome || docked,
+                cleanScreen = cleanScreen, rightDrawerOpen = drawer || options,
+            )
+            TvPlayerClockBadge(showClock, Modifier.align(Alignment.TopEnd).padding(top = TvDims.overscanV, end = TvDims.overscanH))
             when {
                 drawer -> ShortRightPanelBox(layout, scrim = true, modifier = Modifier.align(Alignment.CenterEnd)) {
                     SideDrawer(vm, session)
@@ -1424,161 +1643,6 @@ fun ShortFeedScreen(vm: AppViewModel, state: RemoteState.ShortFeed) {
         if (!overlayBlocking && (state.phase == ShortPhase.FEED_PLAYING || state.phase == ShortPhase.SPEED_2X)) {
             withFrameNanos { }
             runCatching { root.requestFocus() }
-        }
-    }
-}
-
-@Composable
-private fun TouchShortFeed(vm: AppViewModel, state: RemoteState.ShortFeed) {
-    val pb = vm.playback
-    val session = pb.session
-    val card = vm.playbackQueue?.current
-    val coverUrl = card?.let { LocalCoverUrl.current(it) } ?: session?.cover.orEmpty()
-    val drawer = state.phase == ShortPhase.SIDE_DRAWER && session != null
-    val options = state.phase == ShortPhase.OPTIONS && session != null
-    var chrome by rememberSaveable { mutableStateOf(true) }
-    var clean by rememberSaveable { mutableStateOf(false) }
-    var lock by rememberSaveable { mutableStateOf(TouchLock.OPEN) }
-    val showControls = !lock.locked && !drawer && !options && (chrome || state.phase == ShortPhase.ACTION_DOCK)
-    val canShowProgress = session != null && !session.isLive
-    var seekRevision by remember(session?.sessionId) { mutableIntStateOf(0) }
-    val progress = if (canShowProgress) rememberPlaybackProgress(pb, session.sessionId, seekRevision) else PlaybackProgress(0L, 0L)
-    val positionMs = progress.positionMs
-    val durationMs = progress.durationMs
-    val hasProgress = canShowProgress && durationMs > 0L
-    fun seekToPosition(targetMs: Long) {
-        pb.seekTo(targetMs)
-        seekRevision++
-    }
-    BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black)) {
-        val portrait = maxHeight >= maxWidth
-        val density = LocalDensity.current
-        val topSafeInset = with(density) {
-            WindowInsets.statusBars.union(WindowInsets.displayCutout).getTop(this).toDp()
-        }
-        val touchLayout = resolveTouchStageLayout(
-            mode = vm.settings.shortVideoScale,
-            stageWidth = maxWidth,
-            stageHeight = maxHeight,
-            videoAspect = pb.videoAspect,
-            topSafeInset = topSafeInset,
-        )
-        if (!portrait && !touchLayout.fillsParent && !vm.settings.oledPureBlack && coverUrl.isNotEmpty()) {
-            Cover(coverUrl, Modifier.matchParentSize().blur(48.dp), alpha = 0.32f)
-            Box(Modifier.matchParentSize().background(Color(0x66000000)))
-        }
-        ShortVideoStage(vm, coverUrl, Modifier.matchParentSize(), raisedSubtitles = showControls, touchLayout = touchLayout)
-        if (state.phase == ShortPhase.FEED_PLAYING && vm.remote is RemoteState.ShortFeed && !lock.locked) {
-            // Keep hold-to-boost. Releasing a hold in the middle opens the menu, the edges only boost.
-            val menu = if (session?.isDouyinShortVideo == true) Modifier.pointerInput(session.sessionId) {
-                awaitEachGesture {
-                    val down = awaitFirstDown(pass = PointerEventPass.Initial)
-                    if (down.position.x !in size.width / 3f..size.width * 2f / 3f) return@awaitEachGesture
-                    val up = waitForUpOrCancellation(PointerEventPass.Initial) ?: return@awaitEachGesture
-                    if (pb.boosted && (up.position - down.position).getDistance() <= viewConfiguration.touchSlop) {
-                        vm.intent(UiIntent.OpenModal(ModalKind.CONTEXT_MENU))
-                    }
-                }
-            } else Modifier
-            Box(Modifier.matchParentSize().then(menu)) {
-                TouchStageGestures(
-                    pb, shortFeed = true, live = session?.isLive == true,
-                    onTap = { chrome = !chrome },
-                    onStep = { step -> vm.onKey(KeyInput(if (step > 0) RemoteKey.DOWN else RemoteKey.UP)) },
-                    onSeek = ::seekToPosition,
-                )
-            }
-        }
-        if (drawer) {
-            Box(Modifier.align(Alignment.CenterEnd).safeDrawingPadding().padding(start = 12.dp, end = 12.dp, top = 64.dp, bottom = 12.dp).widthIn(max = 360.dp)) {
-                SideDrawer(vm, session)
-            }
-        } else if (options) {
-            Box(Modifier.matchParentSize().pointerInput(Unit) { detectTapGestures { vm.intent(UiIntent.PickedFromList) } })
-            PlaybackOptionsPanel(
-                vm, session,
-                Modifier.align(Alignment.BottomCenter).fillMaxWidth()
-                    .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal))
-                    .padding(12.dp),
-            )
-        } else if (showControls) {
-            Column(
-                Modifier.align(Alignment.BottomCenter).fillMaxWidth().background(BottomScrim)
-                    .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal))
-                    .padding(start = 16.dp, end = 16.dp, top = 28.dp, bottom = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                val canOpenCreator = canOpenCreatorPage(session, card)
-                val avatarUrl = authorAvatarForPlayer(vm, session, card)
-                if (!clean) ShortInfo(
-                    session,
-                    card?.author.orEmpty(),
-                    card?.title.orEmpty(),
-                    avatarUrl = avatarUrl,
-                    onOpenCreator = if (canOpenCreator) vm::openCurrentPlayerCreator else null,
-                )
-                if (hasProgress) {
-                    TouchShortSeekBar(positionMs, durationMs, ::seekToPosition)
-                }
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    item { PillButton(if (pb.isPlaying) "暂停" else "播放", pb::togglePlayPause, Modifier.heightIn(min = 48.dp)) }
-                    if (session != null) {
-                        item {
-                            val label = when {
-                                session.episodes.size > 1 -> "选集"
-                                session.douyinMix() != null -> "合集 / 评论"
-                                session.source == Mode.TIKTOK && pb.cues != null -> "双语文案"
-                                else -> "评论"
-                            }
-                            PillButton(label, {
-                                vm.openShortDrawer(if (session.episodes.size > 1) ShortDrawerTab.EPISODES else ShortDrawerTab.COMMENTS)
-                            }, Modifier.heightIn(min = 48.dp))
-                        }
-                    }
-                    val relatedCount = vm.relatedWorks?.valueOrNull?.size ?: 0
-                    items(
-                        shortFeedButtons(
-                            session = session,
-                            clean = clean,
-                            speed = pb.speed,
-                            relatedCount = relatedCount,
-                            sleepState = vm.sleepTimer.state,
-                            canOpenCreator = canOpenCreator,
-                            videoScale = vm.settings.shortVideoScale,
-                        ),
-                    ) { button ->
-                        PillButton(
-                            button.text,
-                            {
-                                vm.pressDock(button.action) {
-                                    clean = !clean
-                                    chrome = !clean
-                                    if (state.phase == ShortPhase.ACTION_DOCK) vm.intent(UiIntent.PickedFromList)
-                                }
-                            },
-                            Modifier.heightIn(min = 48.dp),
-                            leading = button.icon,
-                            selected = button.selected,
-                        )
-                    }
-                }
-            }
-        } else if (hasProgress && !clean) {
-            AmbientProgressBar(
-                positionMs = positionMs,
-                durationMs = durationMs,
-                modifier = Modifier.align(Alignment.BottomCenter)
-                    .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)),
-            )
-        }
-        TouchPlayerHeader(
-            pb, "", (showControls || drawer || options || session == null) && !lock.locked,
-            Modifier.align(Alignment.TopCenter),
-            autoLandscape = session?.isDouyinShortVideo != true,
-        ) { vm.onKey(KeyInput(RemoteKey.BACK)) }
-        TouchLockLayer(lock, controlsShown = showControls && session != null) { next ->
-            if (next.locked != lock.locked) chrome = !next.locked
-            lock = next
         }
     }
 }
@@ -1684,13 +1748,14 @@ private fun ShortVideoStage(
         } else {
             TouchPlayerSurface(pb, mediaModifier(layout), layout.mode, keepContentOnReset = true)
         }
-        val danmakuModifier = if (isTv) {
-            Modifier.align(Alignment.TopCenter).padding(top = TvDims.overscanV)
-        } else {
-            Modifier.align(Alignment.TopCenter)
-                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
+        // A TV's feed lays its danmaku over the whole screen instead.
+        if (!isTv) {
+            DanmakuLayer(
+                pb, vm.settings, session?.isLive == true,
+                Modifier.align(Alignment.TopCenter)
+                    .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)),
+            )
         }
-        DanmakuLayer(pb, vm.settings, session?.isLive == true, danmakuModifier)
         val subtitleInset = if (isTv) 56.dp else if (raisedSubtitles) 172.dp else 24.dp
         SubtitleLayer(
             pb, vm.settings,
@@ -1745,16 +1810,13 @@ private fun ShortVideoStage(
             }
         }
         if (pb.boosted) {
-            Text(
-                "▶▶ 2× 倍速中",
-                style = MaterialTheme.typography.labelLarge,
-                color = Color.White,
-                modifier = Modifier.align(Alignment.TopCenter)
+            SpeedBoostBadge(
+                Modifier.align(Alignment.TopCenter)
                     .then(
                         if (isTv) Modifier
                         else Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)),
                     )
-                    .padding(top = if (isTv) 40.dp else 64.dp).background(Color(0x99000000), RoundedCornerShape(20.dp)).padding(horizontal = 16.dp, vertical = 6.dp),
+                    .padding(top = if (isTv) 40.dp else 64.dp),
             )
         }
         pb.error?.let { Text(it, color = TvColors.danger, modifier = Modifier.align(Alignment.Center)) }
@@ -1762,6 +1824,17 @@ private fun ShortVideoStage(
             TvShortProgressBar(tvProgress, Modifier.align(Alignment.BottomCenter))
         }
     }
+}
+
+/** The one hold-for-2× badge every player shows, short feed and long player alike (#985). */
+@Composable
+internal fun SpeedBoostBadge(modifier: Modifier = Modifier) {
+    Text(
+        "▶▶ 2× 倍速中",
+        style = MaterialTheme.typography.labelLarge,
+        color = Color.White,
+        modifier = modifier.background(Color(0x99000000), RoundedCornerShape(20.dp)).padding(horizontal = 16.dp, vertical = 6.dp),
+    )
 }
 
 /** Outside any Row or Column, so it takes the plain AnimatedVisibility, not a scoped one. */
@@ -1865,32 +1938,42 @@ private fun ShortInfo(
     fallbackTitle: String,
     avatarUrl: String = "",
     onOpenCreator: (() -> Unit)? = null,
+    onFollowToggle: (() -> Unit)? = null,
 ) {
     val author = s?.author?.ifEmpty { null } ?: fallbackAuthor
     if (author.isNotEmpty()) {
-        if (onOpenCreator != null) {
-            Row(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(50))
-                    .background(Color(0x44000000))
-                    .clickable(onClick = onOpenCreator)
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (avatarUrl.isNotEmpty()) {
-                    Cover(avatarUrl, Modifier.size(24.dp).clip(CircleShape))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            val authorModifier = Modifier.weight(1f, fill = false)
+            if (onOpenCreator != null) {
+                Row(
+                    modifier = authorModifier.clip(CircleShape).background(Color(0x44000000))
+                        .clickable(onClick = onOpenCreator).padding(horizontal = 10.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (avatarUrl.isNotEmpty()) Cover(avatarUrl, Modifier.size(24.dp).clip(CircleShape))
+                    Text("@$author", modifier = Modifier.weight(1f, fill = false), style = MaterialTheme.typography.titleMedium,
+                        color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text("›", style = MaterialTheme.typography.titleMedium, color = Color.White)
                 }
+            } else {
+                Text("@$author", modifier = authorModifier, style = MaterialTheme.typography.titleMedium, color = Color.White,
+                    maxLines = if (onFollowToggle == null) Int.MAX_VALUE else 1, overflow = TextOverflow.Ellipsis)
+            }
+            if (onFollowToggle != null && s?.actions?.canFollow == true) {
+                val followed = s.actions.followed
                 Text(
-                    "@$author ›",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = Color.White,
+                    if (followed) "已关注" else "+ 关注",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = if (followed) Color(0xE6FFFFFF) else Color.White,
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.clip(CircleShape)
+                        .background(if (followed) Color(0x99000000) else LocalAccent.current)
+                        .then(if (followed) Modifier.border(1.dp, Color(0x55FFFFFF), CircleShape) else Modifier)
+                        .clickable(onClick = onFollowToggle).padding(horizontal = 14.dp, vertical = 9.dp),
                 )
             }
-        } else {
-            Text("@$author", style = MaterialTheme.typography.titleMedium, color = Color.White)
         }
     }
     Text(s?.title ?: fallbackTitle, style = MaterialTheme.typography.bodyLarge, color = TvColors.text,
@@ -2019,6 +2102,7 @@ private fun SideDrawer(vm: AppViewModel, s: PlaySession) {
                         EpisodeCell(
                             ep.index + 1,
                             ep.index == s.currentEpisodeIndex,
+                            ep.watched,
                             if (isTv && ep == focused) Modifier.focusRequester(first) else Modifier,
                         ) { vm.playEpisode(ep.index); vm.intent(UiIntent.PickedFromList) }
                     }
@@ -2095,7 +2179,7 @@ private fun RelatedWorkRow(card: MediaCard, modifier: Modifier, onClick: () -> U
                     }
                 }
                 Text(card.title, style = MaterialTheme.typography.labelLarge, color = TvColors.text, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                val meta = card.subtitle.ifEmpty { card.author }
+                val meta = cardMeta(card)
                 if (meta.isNotEmpty()) {
                     Text(meta, style = MaterialTheme.typography.bodySmall, color = TvColors.textDim, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
@@ -2105,15 +2189,24 @@ private fun RelatedWorkRow(card: MediaCard, modifier: Modifier, onClick: () -> U
 }
 
 @Composable
-private fun EpisodeCell(number: Int, current: Boolean, modifier: Modifier, onClick: () -> Unit) {
+private fun EpisodeCell(number: Int, current: Boolean, watched: Boolean, modifier: Modifier, onClick: () -> Unit) {
     val accent = LocalAccent.current
     dev.margbug.mydouyin.tv.ui.TvSurface(
         onClick = onClick,
-        modifier = modifier.height(44.dp),
+        modifier = (if (watched) modifier.semantics { stateDescription = WATCHED_LABEL } else modifier).height(44.dp),
         shape = RoundedCornerShape(10.dp),
-        container = if (current) accent.copy(alpha = 0.3f) else TvColors.surfaceHigh,
+        container = when {
+            current -> accent.copy(alpha = 0.3f)
+            watched -> accent.copy(alpha = 0.12f)
+            else -> TvColors.surfaceHigh
+        },
     ) {
-        Text("$number", style = MaterialTheme.typography.labelLarge, color = TvColors.text, modifier = Modifier.align(Alignment.Center))
+        Text(
+            "$number",
+            style = MaterialTheme.typography.labelLarge,
+            color = if (watched && !current) accent else TvColors.text,
+            modifier = Modifier.align(Alignment.Center),
+        )
     }
 }
 
@@ -2142,11 +2235,16 @@ private fun CommentsListContent(
             }
         }
     }
-    Box(modifier) {
+    Column(modifier) {
         when (val load = state?.load) {
             null, Load.Loading -> Text("加载评论…", color = TvColors.textDim)
             is Load.Failed -> Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(load.error.message, color = TvColors.textDim)
+                val verify = load.error.verify
+                val source = vm.playback.session?.source
+                if (!isTv && verify != null && source != null) {
+                    PillButton("去验证", { vm.startVerification(source, verify) { vm.loadComments(force = true) } })
+                }
                 PillButton(
                     "重试",
                     { vm.loadComments(force = true) },
@@ -2159,6 +2257,18 @@ private fun CommentsListContent(
                     Text("还没有评论", color = TvColors.textDim)
                 } else {
                     val listState = rememberLazyListState()
+                    val threads = vm.replyThreads.takeIf { it.sessionKey == sessionKey }?.threads.orEmpty()
+                    if (!isTv) {
+                        val context = LocalContext.current
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Text("长按正文选取文字", style = MaterialTheme.typography.labelMedium, color = TvColors.textDim, modifier = Modifier.weight(1f))
+                            PillButton("复制全部评论", {
+                                val text = formatLoadedComments(page.items, threads)
+                                val replies = if (threads.values.none { it.expanded }) "" else "及展开的回复"
+                                copyComment(context, text, "已复制已加载的 ${page.items.size} 条评论$replies")
+                            })
+                        }
+                    }
                     LaunchedEffect(listState, sessionKey, page.items.size, page.hasMore, page.nextCursor, state.loadingMore) {
                         if (!page.hasMore || state.loadingMore) return@LaunchedEffect
                         snapshotFlow {
@@ -2180,11 +2290,25 @@ private fun CommentsListContent(
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         itemsIndexed(page.items, key = { i, it -> "${it.id}:$i" }) { i, comment ->
+                            if (!isTv) {
+                                TouchCommentRow(
+                                    comment, threads[replyThreadKey(i, comment)],
+                                    toggleReplies = { vm.toggleCommentReplies(i, comment) },
+                                    loadMoreReplies = { vm.loadCommentReplies(i, comment) },
+                                    saveImages = vm::downloadImages,
+                                    verifyReplies = { challenge ->
+                                        vm.playback.session?.source?.let { source ->
+                                            vm.startVerification(source, challenge) { vm.loadCommentReplies(i, comment) }
+                                        }
+                                    },
+                                )
+                                return@itemsIndexed
+                            }
                             CommentRow(
                                 c = comment,
-                                modifier = if (isTv && i == 0 && firstFocus != null) Modifier.focusRequester(firstFocus) else Modifier,
+                                modifier = if (i == 0 && firstFocus != null) Modifier.focusRequester(firstFocus) else Modifier,
                                 onFocus = { focused ->
-                                    if (isTv && focused && shouldLoadMoreComments(i, page.items.size, page.hasMore, state.loadingMore)) {
+                                    if (focused && shouldLoadMoreComments(i, page.items.size, page.hasMore, state.loadingMore)) {
                                         vm.loadMoreComments()
                                     }
                                 },
@@ -2225,19 +2349,221 @@ private fun CommentsListContent(
     }
 }
 
+/** Fetched replies replace the inline previews once a page is in; previews stay up while it loads or fails. */
+private fun shownReplies(comment: Comment, thread: ReplyThread?): List<CommentReply> =
+    thread?.page?.items?.takeIf { it.isNotEmpty() }?.map {
+        CommentReply(it.author, it.text, it.images, it.id, it.avatar, it.replyTo, it.timeText)
+    } ?: comment.replies
+
+private fun formatLoadedComments(items: List<Comment>, threads: Map<String, ReplyThread>) = buildString {
+    fun line(author: String, text: String) {
+        if (author.isNotBlank()) append("$author：")
+        append(text)
+    }
+    items.forEachIndexed { index, comment ->
+        if (index > 0) append("\n\n")
+        line(comment.author, comment.text)
+        val thread = threads[replyThreadKey(index, comment)]
+        if (thread?.expanded == true) {
+            for (reply in shownReplies(comment, thread)) {
+                append("\n  ↳ ")
+                line(reply.author, reply.text)
+            }
+        }
+    }
+}
+
+private fun copyComment(context: Context, text: String, success: String) {
+    val copied = runCatching {
+        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.setPrimaryClip(ClipData.newPlainText("评论", text))
+    }.isSuccess
+    Toast.makeText(context, if (copied) success else "无法访问剪贴板", Toast.LENGTH_SHORT).show()
+}
+
+@Composable
+private fun TouchCommentRow(
+    comment: Comment,
+    thread: ReplyThread?,
+    toggleReplies: () -> Unit,
+    loadMoreReplies: () -> Unit,
+    saveImages: (List<String>) -> Unit,
+    verifyReplies: (VerifyChallenge) -> Unit,
+) {
+    val accent = LocalAccent.current
+    val expanded = thread?.expanded == true
+    Row(Modifier.fillMaxWidth().background(TvColors.surface, RoundedCornerShape(10.dp)).padding(horizontal = 12.dp, vertical = 6.dp)) {
+        CommentAvatar(comment.avatar, comment.author, 36.dp, Modifier.padding(top = 8.dp, end = 10.dp))
+        Column(Modifier.weight(1f)) {
+            val label = listOf(comment.author, comment.timeText).filter { it.isNotBlank() }.joinToString("  ·  ")
+            SelectableComment(label, comment.text)
+            CommentImages(comment.images, saveImages)
+            val replyTotal = maxOf(comment.replyCount, comment.replies.size.toLong())
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (comment.likeCount > 0 || comment.replyCount > 0) {
+                    Text("♥ ${comment.likeCount}   回复 ${comment.replyCount}", style = MaterialTheme.typography.labelSmall, color = TvColors.textFaint)
+                }
+                if (replyTotal > 0) {
+                    Text(
+                        if (expanded) "收起回复" else "展开 $replyTotal 条回复",
+                        style = MaterialTheme.typography.labelMedium, color = accent,
+                        modifier = Modifier.clickable(onClick = toggleReplies).padding(10.dp),
+                    )
+                }
+            }
+            if (expanded) Column(Modifier.fillMaxWidth()) {
+                shownReplies(comment, thread).forEach { TouchReplyRow(it, saveImages) }
+                val page = thread?.page
+                val error = thread?.error
+                when {
+                    thread?.loading == true -> Text(
+                        "正在加载回复…", style = MaterialTheme.typography.labelSmall, color = TvColors.textDim,
+                        modifier = Modifier.padding(vertical = 6.dp),
+                    )
+                    error != null -> Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(error, style = MaterialTheme.typography.labelSmall, color = TvColors.textDim, modifier = Modifier.weight(1f, fill = false))
+                        thread?.verify?.let { challenge ->
+                            Text(
+                                "去验证", style = MaterialTheme.typography.labelMedium, color = accent,
+                                modifier = Modifier.clickable { verifyReplies(challenge) }.padding(10.dp),
+                            )
+                        }
+                        Text(
+                            "重试", style = MaterialTheme.typography.labelMedium, color = accent,
+                            modifier = Modifier.clickable(onClick = loadMoreReplies).padding(10.dp),
+                        )
+                    }
+                    page != null && page.hasMore && page.nextCursor.isNotEmpty() -> Text(
+                        "加载更多回复", style = MaterialTheme.typography.labelMedium, color = accent,
+                        modifier = Modifier.clickable(onClick = loadMoreReplies).padding(10.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TouchReplyRow(reply: CommentReply, saveImages: (List<String>) -> Unit) {
+    Row(Modifier.fillMaxWidth().padding(top = 4.dp)) {
+        CommentAvatar(reply.avatar, reply.author, 24.dp, Modifier.padding(top = 10.dp, end = 8.dp))
+        Column(Modifier.weight(1f)) {
+            val who = if (reply.replyTo.isBlank()) reply.author else "${reply.author} ▸ ${reply.replyTo}"
+            SelectableComment(listOf(who, reply.timeText).filter { it.isNotBlank() }.joinToString("  ·  "), reply.text)
+            CommentImages(reply.images, saveImages)
+        }
+    }
+}
+
+/** The commenter's avatar through the core image proxy, or their initial on a plain disc when there is none. */
+@Composable
+private fun CommentAvatar(url: String, name: String, size: Dp, modifier: Modifier = Modifier) {
+    Box(
+        modifier.size(size).clip(CircleShape).background(TvColors.surfaceHigh).semantics { contentDescription = "$name 的头像" },
+        contentAlignment = Alignment.Center,
+    ) {
+        if (url.isBlank()) {
+            Text(name.trim().take(1).ifEmpty { "?" }, style = MaterialTheme.typography.labelMedium, color = TvColors.textDim)
+        } else {
+            Cover(url, Modifier.fillMaxSize())
+        }
+    }
+}
+
+/** The uploader's description: drag to select any part, or copy it whole (#811). */
+@Composable
+private fun VideoDescription(text: String, modifier: Modifier = Modifier, onCollapse: (() -> Unit)? = null) {
+    val context = LocalContext.current
+    Column(modifier) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text("简介", style = MaterialTheme.typography.titleSmall, color = TvColors.text, modifier = Modifier.weight(1f))
+            Text(
+                "全部复制", style = MaterialTheme.typography.labelMedium, color = LocalAccent.current,
+                modifier = Modifier.clickable { copyComment(context, text, "已复制简介") }.padding(10.dp),
+            )
+            if (onCollapse != null) Text(
+                "收起", style = MaterialTheme.typography.labelMedium, color = TvColors.textDim,
+                modifier = Modifier.clickable(onClick = onCollapse).padding(10.dp),
+            )
+        }
+        SelectionContainer(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
+            Text(text, style = MaterialTheme.typography.bodyMedium, color = TvColors.text, modifier = Modifier.padding(end = 10.dp))
+        }
+    }
+}
+
+@Composable
+private fun SelectableComment(label: String, text: String) {
+    val context = LocalContext.current
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(
+            label, style = MaterialTheme.typography.labelMedium, color = TvColors.textDim,
+            maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f),
+        )
+        if (text.isNotBlank()) {
+            Text(
+                "复制", style = MaterialTheme.typography.labelMedium, color = LocalAccent.current,
+                modifier = Modifier.clickable { copyComment(context, text, "已复制评论") }.padding(10.dp),
+            )
+        }
+    }
+    if (text.isNotBlank()) SelectionContainer {
+        Text(text, style = MaterialTheme.typography.bodyMedium, color = TvColors.text)
+    }
+}
+
+@Composable
+private fun CommentImages(images: List<String>, onSave: ((List<String>) -> Unit)?) {
+    if (images.isEmpty()) return
+    var selected by remember(images) { mutableIntStateOf(-1) }
+    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp), contentPadding = PaddingValues(6.dp)) {
+        itemsIndexed(images) { index, url ->
+            TvSurface(
+                onClick = { selected = index },
+                modifier = Modifier.size(84.dp).semantics { contentDescription = "评论图片 ${index + 1} / ${images.size}" },
+            ) {
+                Cover(url, Modifier.fillMaxSize())
+            }
+        }
+    }
+    if (selected in images.indices) {
+        val close = { selected = -1 }
+        Dialog(onDismissRequest = close, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+            FullscreenImageOverlay(
+                images = images, selectedIndex = selected, closeLabel = "返回评论",
+                onSelect = { selected = it },
+                onStep = { selected = (selected + it).coerceIn(images.indices) },
+                onClose = close,
+                onSave = onSave,
+            )
+        }
+    }
+}
+
 @Composable
 private fun CommentRow(c: Comment, modifier: Modifier, onFocus: ((Boolean) -> Unit)? = null) {
-    dev.margbug.mydouyin.tv.ui.TvSurface(onClick = {}, modifier = modifier.fillMaxWidth(), shape = RoundedCornerShape(10.dp), onFocus = onFocus) {
-        Column(Modifier.padding(12.dp)) {
-            Text("${c.author}  ·  ${c.timeText}", style = MaterialTheme.typography.labelMedium, color = TvColors.textDim)
-            Text(c.text, style = MaterialTheme.typography.bodyMedium, color = TvColors.text, modifier = Modifier.padding(top = 4.dp))
-            if (c.likeCount > 0 || c.replyCount > 0) Text("♥ ${c.likeCount}   回复 ${c.replyCount}", style = MaterialTheme.typography.labelSmall, color = TvColors.textFaint, modifier = Modifier.padding(top = 4.dp))
+    Column(Modifier.fillMaxWidth().background(TvColors.surface, RoundedCornerShape(10.dp))) {
+        TvSurface(onClick = {}, modifier = modifier.fillMaxWidth(), onFocus = onFocus) {
+            Column(Modifier.padding(12.dp)) {
+                Text("${c.author}  ·  ${c.timeText}", style = MaterialTheme.typography.labelMedium, color = TvColors.textDim)
+                if (c.text.isNotBlank()) Text(c.text, style = MaterialTheme.typography.bodyMedium, color = TvColors.text, modifier = Modifier.padding(top = 4.dp))
+                if (c.likeCount > 0 || c.replyCount > 0) Text("♥ ${c.likeCount}   回复 ${c.replyCount}", style = MaterialTheme.typography.labelSmall, color = TvColors.textFaint, modifier = Modifier.padding(top = 4.dp))
+            }
+        }
+        CommentImages(c.images, onSave = null)
+        for (reply in c.replies) {
+            if (reply.images.isEmpty()) continue
+            Text("${reply.author}：${reply.text}", style = MaterialTheme.typography.bodySmall, color = TvColors.textDim, modifier = Modifier.padding(horizontal = 12.dp))
+            CommentImages(reply.images, onSave = null)
         }
     }
 }
 
 internal sealed interface DockAction {
     data class Interact(val action: InteractAction) : DockAction
+    data object DownloadCover : DockAction
+    data object ShareVideo : DockAction
+    data object DownloadVideo : DockAction
     data object RefreshDouyin : DockAction
     data object DislikeDouyin : DockAction
     data object OpenCreator : DockAction
@@ -2264,6 +2590,7 @@ private fun speedText(speed: Float) = "${speed}×"
 internal fun playbackOptionsText(s: PlaySession, speed: Float, videoScale: VideoScaleMode? = null): String? {
     val base = listOfNotNull(
         if (s.qualities.isEmpty()) null else s.qualities.firstOrNull { it.active }?.let { "画质 ${it.label}" } ?: "画质",
+        if (s.audioQualities.isEmpty()) null else s.audioQualities.firstOrNull { it.active }?.let { "音质 ${it.label}" } ?: "音质",
         if (s.isLive) null else "倍速 ${speedText(speed)}",
     )
     val scalePart = videoScale?.let { if (base.isEmpty()) "画面 ${it.label}" else it.label }
@@ -2281,8 +2608,21 @@ internal fun shortFeedButtons(
     danmakuEnabled: Boolean? = null,
     includeSwitchMode: Boolean = false,
     videoScale: VideoScaleMode? = null,
+    /** Touch screens also share and download the video (#742). */
+    touch: Boolean = false,
+    download: VideoDownload? = null,
 ) = buildList {
     val actions = session?.actions
+    if (actions?.canFollow == true) {
+        val isDrama = session.source == Mode.HONGGUO
+        val text = when {
+            isDrama && actions.followed -> "已追剧"
+            isDrama -> "追剧"
+            actions.followed -> "已关注"
+            else -> "关注"
+        }
+        add(DockButton("关注", DockAction.Interact(InteractAction.FOLLOW), if (actions.followed) null else "+", actions.followed, text))
+    }
     if (actions?.canLike == true) {
         val text = when {
             includeSwitchMode && actions.liked -> "取消点赞"
@@ -2295,19 +2635,16 @@ internal fun shortFeedButtons(
         val text = if (actions.collected) "取消收藏" else "收藏"
         add(DockButton("收藏", DockAction.Interact(InteractAction.COLLECT), "★", actions.collected, text))
     }
-    if (actions?.canFollow == true) {
-        val isDrama = session.source == Mode.HONGGUO
-        val text = when {
-            isDrama && actions.followed -> "已追剧"
-            isDrama -> "追剧"
-            actions.followed -> "已关注"
-            else -> "关注"
-        }
-        add(DockButton("关注", DockAction.Interact(InteractAction.FOLLOW), "+", actions.followed, text))
-    }
     if (session?.isDouyinShortVideo == true) {
         add(DockButton("刷新推荐", DockAction.RefreshDouyin, "↻"))
         add(DockButton("不感兴趣", DockAction.DislikeDouyin, "✕"))
+    }
+    if (!session?.cover.isNullOrBlank()) add(DockButton("下载封面", DockAction.DownloadCover, "↓"))
+    if (touch && session != null) {
+        if (sessionShareUrl(session) != null) add(DockButton("分享", DockAction.ShareVideo, "↗"))
+        if (!session.isLive) {
+            add(DockButton("下载视频", DockAction.DownloadVideo, "⇩", selected = download != null, text = videoDownloadLabel(download)))
+        }
     }
     if (canOpenCreator) add(DockButton("主页", DockAction.OpenCreator, "👤", text = "作者主页"))
     if (canOpenDetail) add(DockButton("剧集详情", DockAction.OpenDetail, text = "查看剧集详情"))
@@ -2332,7 +2669,10 @@ internal fun shortFeedButtons(
 }
 
 private fun AppViewModel.pressDock(action: DockAction, toggleClean: () -> Unit) = when (action) {
-    is DockAction.Interact -> interact(action.action)
+    is DockAction.Interact -> if (action.action == InteractAction.COLLECT) collectFromPlayer() else interact(action.action)
+    DockAction.DownloadCover -> downloadCover(sessionCoverUrl(playback.session))
+    DockAction.ShareVideo -> shareCurrentVideo()
+    DockAction.DownloadVideo -> toggleVideoDownload()
     DockAction.RefreshDouyin, DockAction.DislikeDouyin -> {
         if ((remote as? RemoteState.ShortFeed)?.phase == ShortPhase.ACTION_DOCK) intent(UiIntent.PickedFromList)
         if (action == DockAction.RefreshDouyin) refreshDouyinRecommend() else dislikeDouyinVideo()
@@ -2372,11 +2712,28 @@ private fun PlaybackOptionsPanel(vm: AppViewModel, s: PlaySession, modifier: Mod
                 }
             }
         }
+        if (s.audioQualities.isNotEmpty()) {
+            val audioFocused = s.audioQualities.indexOfFirst { it.active }.coerceAtLeast(0)
+            Text("音质", style = MaterialTheme.typography.titleMedium, color = TvColors.text)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                s.audioQualities.forEachIndexed { i, q ->
+                    PillButton(q.label, { if (!q.active) vm.switchAudioQuality(q.id); picked() }, focusFirst(s.qualities.isEmpty() && i == audioFocused), selected = q.active)
+                }
+            }
+        }
+        if (s.audioTracks.size > 1) {
+            Text("音轨", style = MaterialTheme.typography.titleMedium, color = TvColors.text)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                s.audioTracks.forEach { t ->
+                    PillButton(t.label, { if (!t.active) vm.switchAudioTrack(t.id); picked() }, selected = t.active)
+                }
+            }
+        }
         if (!s.isLive) {
             Text("倍速", style = MaterialTheme.typography.titleMedium, color = TvColors.text)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 PlaybackController.SPEEDS.forEachIndexed { i, sp ->
-                    PillButton(speedText(sp), { pb.setPlaybackSpeed(sp); picked() }, focusFirst(s.qualities.isEmpty() && i == speedFocused), selected = sp == pb.speed)
+                    PillButton(speedText(sp), { pb.setPlaybackSpeed(sp); picked() }, focusFirst(s.qualities.isEmpty() && s.audioQualities.isEmpty() && i == speedFocused), selected = sp == pb.speed)
                 }
             }
         }
@@ -2390,7 +2747,7 @@ private fun PlaybackOptionsPanel(vm: AppViewModel, s: PlaySession, modifier: Mod
                         vm.updateSettings { it.copy(shortVideoScale = mode) }
                         picked()
                     },
-                    focusFirst(s.qualities.isEmpty() && s.isLive && selected),
+                    focusFirst(s.qualities.isEmpty() && s.audioQualities.isEmpty() && s.isLive && selected),
                     selected = selected,
                 )
             }

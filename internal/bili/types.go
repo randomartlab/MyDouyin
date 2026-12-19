@@ -49,7 +49,7 @@ func (f *flexInt64) UnmarshalJSON(data []byte) error {
 			*f = flexInt64(v)
 			return nil
 		}
-		*f = flexInt64(parseCNCount(s))
+		*f = flexInt64(ParseCount(s))
 		return nil
 	}
 	if n, err := strconv.ParseInt(string(b), 10, 64); err == nil {
@@ -152,24 +152,24 @@ var HomePartitions = []Partition{
 	{ID: 1031, Name: "生活经验"},
 }
 
-// RankCategories lists Bilibili /x/web-interface/ranking/v2 partition boards.
+// RankCategories follows the web ranking page's channel_list.popular_page_sort
+// (UGC boards only). Legacy region IDs still return frozen April 2025 lists.
 var RankCategories = []Partition{
 	{ID: 0, Name: "全站"},
-	{ID: 1, Name: "动画"},
-	{ID: 4, Name: "游戏"},
-	{ID: 36, Name: "知识"},
-	{ID: 188, Name: "科技"},
-	{ID: 211, Name: "美食"},
-	{ID: 3, Name: "音乐"},
-	{ID: 129, Name: "舞蹈"},
-	{ID: 160, Name: "生活"},
-	{ID: 119, Name: "鬼畜"},
-	{ID: 181, Name: "影视"},
-	{ID: 5, Name: "娱乐"},
-	{ID: 234, Name: "运动"},
-	{ID: 223, Name: "汽车"},
-	{ID: 217, Name: "动物圈"},
-	{ID: 155, Name: "时尚"},
+	{ID: 1005, Name: "动画"},
+	{ID: 1008, Name: "游戏"},
+	{ID: 1007, Name: "鬼畜"},
+	{ID: 1003, Name: "音乐"},
+	{ID: 1004, Name: "舞蹈"},
+	{ID: 1001, Name: "影视"},
+	{ID: 1002, Name: "娱乐"},
+	{ID: 1010, Name: "知识"},
+	{ID: 1012, Name: "科技数码"},
+	{ID: 1020, Name: "美食"},
+	{ID: 1013, Name: "汽车"},
+	{ID: 1014, Name: "时尚美妆"},
+	{ID: 1018, Name: "体育运动"},
+	{ID: 1024, Name: "动物"},
 }
 
 // Account holds the signed-in Bilibili user profile.
@@ -276,7 +276,7 @@ type DislikeReason struct {
 // Video represents one Bilibili video card or archive metadata.
 type Video struct {
 	AID            int64
-	EPID           int64 // followed episode in the dynamic feed
+	EPID           int64 // PGC episode from a dynamic card or video detail redirect
 	BVID           string
 	CID            int64
 	Title          string
@@ -291,8 +291,7 @@ type Video struct {
 	TName          string
 	RcmdReason     string
 	DislikeReasons []DislikeReason
-	// Link is the page of a 关注动态 post that is no video (图文), opened in
-	// the browser; "" for a video, which plays.
+	// Link is the web permalink for a non-video dynamic post.
 	Link string
 	// Dynamic holds the full text, images, and optional forwarded post when
 	// this item came from a Bilibili dynamic feed.
@@ -376,22 +375,26 @@ type DASHStream struct {
 
 // Playback is a resolved playable media stream for one video part.
 type Playback struct {
-	BVID            string
-	CID             int64
-	Quality         int
-	QualityLabel    string
-	AcceptQualities []QualityOption
-	URL             string
-	BackupURLs      []string
-	DASH            *DASHStream
-	FallbackDASH    []*DASHStream // ordered fallback codec/quality candidates if primary DASH fails
-	DurlURL         string        // optional single-file MP4/FLV fallback when present alongside DASH
-	DurlBackupURLs  []string
-	Duration        time.Duration
-	MediaHeaders    map[string]string
-	Loudness        media.LoudnessMeta // from playurl's volume (measured_i, measured_tp)
-	VIPProviderName string             // non-empty when stream was fetched via another saved Big VIP account
-	VIPProviderMID  int64              // MID of the borrowed Big VIP account when VIPProviderName != ""
+	BVID                 string
+	CID                  int64
+	Quality              int
+	QualityLabel         string
+	AcceptQualities      []QualityOption
+	AudioQuality         int
+	AudioQualityLabel    string
+	AudioTracks          []DASHMedia
+	AcceptAudioQualities []QualityOption
+	URL                  string
+	BackupURLs           []string
+	DASH                 *DASHStream
+	FallbackDASH         []*DASHStream // ordered fallback codec/quality candidates if primary DASH fails
+	DurlURL              string        // optional single-file MP4/FLV fallback when present alongside DASH
+	DurlBackupURLs       []string
+	Duration             time.Duration
+	MediaHeaders         map[string]string
+	Loudness             media.LoudnessMeta // from playurl's volume (measured_i, measured_tp)
+	VIPProviderName      string             // non-empty when stream was fetched via another saved Big VIP account
+	VIPProviderMID       int64              // MID of the borrowed Big VIP account when VIPProviderName != ""
 }
 
 // Danmaku is one bullet comment decoded from /x/v2/dm/web/seg.so.
@@ -490,6 +493,7 @@ type CommentSegment struct {
 	Text string
 	URL  string
 	MID  int64
+	Size int // Bilibili emote meta.size: 1 = inline face, 2 = large sticker (0 = unspecified)
 }
 
 // CommentPicture is a picture attached to a comment.
@@ -515,11 +519,14 @@ type HotWord struct {
 
 // --- Phase 3 Types: Dynamic, Library, Space, Live, and PGC ---
 
-// DynamicPost holds the full body, pictures, and forwarded content of one
-// Bilibili dynamic feed post.
+// DynamicPost holds the feed preview. BodyRef addresses the original work
+// even when ID and the comment thread belong to a forward.
 type DynamicPost struct {
+	BodyRef      PostRef
 	ID           string
-	Kind         string // "draw", "word", "forward"
+	Kind         string // "draw", "word", "article", "forward"
+	CommentOID   int64
+	CommentType  int
 	Title        string
 	Text         string
 	Topic        string
@@ -532,6 +539,7 @@ type DynamicPost struct {
 	OrigBVID     string
 	OrigCover    string
 	OrigLink     string
+	TextSegments []CommentSegment
 }
 
 // DynamicQuery picks a page of 关注动态: from Offset on, every post that
@@ -543,6 +551,7 @@ type DynamicQuery struct {
 	All         bool
 	IncludeText bool
 	MID         int64
+	Space       bool // public uploader space rather than the following feed
 }
 
 // DynamicUp is a followed uploader of 动态's side panel; Updated when they
@@ -688,6 +697,7 @@ const (
 	LiveEventDanmaku LiveEventKind = iota
 	LiveEventGift
 	LiveEventSuperChat
+	LiveEventSuperChatDelete
 	LiveEventInteract
 	LiveEventPopularity
 	LiveEventStatus
@@ -695,17 +705,45 @@ const (
 
 // LiveEvent is one decoded real-time event from the live danmaku WebSocket.
 type LiveEvent struct {
-	Kind       LiveEventKind
-	User       string
-	Text       string
-	GiftName   string
-	GiftNum    int
-	PriceCNY   float64
-	Color      uint32
-	Popularity uint32
+	Kind        LiveEventKind
+	ID          string
+	User        string
+	Text        string
+	GiftName    string
+	GiftNum     int
+	PriceCNY    float64
+	DurationSec int
+	StartAt     time.Time
+	ExpiresAt   time.Time
+	HeaderColor uint32
+	DeletedIDs  []string
+	Color       uint32
+	Popularity  uint32
 }
 
-// PGCCategories lists the Bilibili PGC index tabs (番剧/国创/纪录片/电影/电视剧).
+type PGCIndexQuery struct {
+	SeasonType, Page                            int
+	Order, Sort                                 string
+	IsFinish, SeasonStatus, Area, Year, StyleID string
+}
+
+type PGCFilterOption struct {
+	Value string
+	Label string
+}
+
+type PGCFilterGroup struct {
+	Key, Label string
+	Options    []PGCFilterOption
+}
+
+// PGCFilterService extends Service for clients with a filterable catalog.
+type PGCFilterService interface {
+	PGCIndexFiltered(context.Context, PGCIndexQuery) ([]PGCSeason, bool, error)
+	PGCConditions(context.Context, int) ([]PGCFilterGroup, error)
+}
+
+// PGCCategories lists the Bilibili PGC index tabs.
 var PGCCategories = []Partition{
 	{ID: 1, Name: "番剧"},
 	{ID: 4, Name: "国创"},
@@ -785,6 +823,28 @@ type CollectionService interface {
 	CollectionVideos(ctx context.Context, collection Collection) (Collection, []Video, error)
 }
 
+// DynamicCommentService addresses threads outside the video (type 1) namespace.
+type DynamicCommentService interface {
+	CommentsByType(ctx context.Context, commentType int, oid int64, offset string, sortMode int) (CommentPage, error)
+	RepliesByType(ctx context.Context, commentType int, oid, rootRPID int64, page int) (CommentPage, error)
+}
+
+type DynamicCommentInteractions interface {
+	PostCommentByType(ctx context.Context, commentType int, oid, rootRPID, parentRPID int64, message string) (Comment, error)
+	LikeCommentByType(ctx context.Context, commentType int, oid, rpid int64, like bool) error
+}
+
+// SearchOrder is the order parameter for video searches.
+type SearchOrder string
+
+const (
+	SearchDefault   SearchOrder = "totalrank"
+	SearchViews     SearchOrder = "click"
+	SearchNewest    SearchOrder = "pubdate"
+	SearchDanmaku   SearchOrder = "dm"
+	SearchFavorites SearchOrder = "stow"
+)
+
 // Service defines the Bilibili operations consumed by the UI layer.
 type Service interface {
 	// Read feeds & metadata
@@ -794,6 +854,7 @@ type Service interface {
 	Popular(ctx context.Context, page int) ([]Video, bool, error)
 	Ranking(ctx context.Context, rid int) ([]Video, error)
 	Search(ctx context.Context, keyword string, page int) ([]Video, bool, error)
+	SearchWithOrder(ctx context.Context, keyword string, page int, order SearchOrder) ([]Video, bool, error)
 	Suggest(ctx context.Context, term string) ([]string, error)
 	HotSearch(ctx context.Context) ([]HotWord, error)
 	VideoDetail(ctx context.Context, bvid string) (VideoDetail, error)
@@ -817,9 +878,10 @@ type Service interface {
 	CheckAndRefreshCookie(ctx context.Context) (bool, error)
 	Logout(ctx context.Context) error
 
-	// Subtitles & chapters
+	// Subtitles, chapters & 正在看
 	PlayerInfo(ctx context.Context, bvid string, cid int64) (PlayerInfo, error)
 	FetchSubtitle(ctx context.Context, rawURL string) ([]SubtitleCue, error)
+	OnlineTotal(ctx context.Context, bvid string, cid int64) (string, error)
 
 	// Interactions & watch history
 	VideoRelation(ctx context.Context, bvid string) (VideoRelation, error)
@@ -836,6 +898,7 @@ type Service interface {
 	SetAuthorBlocked(ctx context.Context, mid int64, blocked bool) error
 	PostComment(ctx context.Context, aid, rootRPID, parentRPID int64, message string) (Comment, error)
 	LikeComment(ctx context.Context, aid, rpid int64, like bool) error
+	EmotePanel(ctx context.Context) ([]EmotePackage, error)
 	SendDanmaku(ctx context.Context, aid, cid int64, at time.Duration, text string, color uint32, mode int) (int64, error)
 	ReportProgress(ctx context.Context, w WatchProgress) error
 
@@ -853,6 +916,7 @@ type Service interface {
 	SearchPGC(ctx context.Context, keyword string, page int) ([]PGCSeason, bool, error)
 	SearchLive(ctx context.Context, keyword string, page int) ([]LiveRoom, bool, error)
 	LiveRecommend(ctx context.Context, page int) ([]LiveRoom, bool, error)
+	LiveFollowing(ctx context.Context, page int) ([]LiveRoom, bool, error)
 	LiveRoomInfo(ctx context.Context, roomID int64) (LiveRoom, error)
 	LivePlayURL(ctx context.Context, roomID int64, qn int) (LivePlayback, error)
 	LiveDanmuInfo(ctx context.Context, roomID int64) (LiveDanmuInfo, error)

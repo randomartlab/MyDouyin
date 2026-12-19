@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>登录 · MyDouyin</title>
+  <link rel="icon" href="/icon.svg">
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/login.js"></script>
+</head>
+<body class="login">
+  <form class="panel" method="post" action="/login">
+    <h1 class="brand"><img src="/icon.svg" alt="" width="40" height="40">MyDouyin</h1>
+    <label for="password">访问口令</label>
+    <input id="password" type="password" required autofocus autocomplete="current-password">
+    <button class="primary">进入</button>
+    <div role="alert"></div>
+  </form>
+</body>
+</html>

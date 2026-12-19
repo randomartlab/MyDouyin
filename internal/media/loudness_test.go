@@ -679,3 +679,62 @@ func TestLoudnessHeavyBassNoClippingDistortion(t *testing.T) {
 		}
 	})
 }
+
+// #778: a boost over 1 raises a quiet stream by its full gain, keeps a loud
+// one under the limiter's ceiling, and moves between boosts without a step.
+func TestBoostRaisesQuietAndLimitsLoud(t *testing.T) {
+	const rate, frames = 48000, 1024
+	interleave := func(amp float64, block int) []float32 {
+		pcm := make([]float32, 2*frames)
+		for i := range frames {
+			v := float32(amp * math.Sin(2*math.Pi*997*float64(block*frames+i)/rate))
+			pcm[2*i], pcm[2*i+1] = v, v
+		}
+		return pcm
+	}
+	peak := func(pcm []float32) float64 {
+		var p float64
+		for _, v := range pcm {
+			p = max(p, math.Abs(float64(v)))
+		}
+		return p
+	}
+	p := NewLoudnessProcessor()
+	p.Reset(rate, 2, LoudnessMeta{})
+	var quiet float64
+	for b := range 50 {
+		pcm := interleave(0.1, b)
+		p.BoostInterleaved(pcm, frames, 2, 3)
+		quiet = peak(pcm)
+	}
+	if math.Abs(quiet-0.3) > 0.005 {
+		t.Fatalf("0.1 boosted 3 times peaks at %.4f, want 0.3", quiet)
+	}
+	var loud float64
+	for b := range 50 {
+		pcm := interleave(0.9, b)
+		p.BoostInterleaved(pcm, frames, 2, 3)
+		loud = max(loud, peak(pcm))
+	}
+	if loud > loudnessLimiterMax || loud < LoudnessLimiterCeiling-0.01 {
+		t.Fatalf("0.9 boosted 3 times peaks at %.4f, want limited near %.3f", loud, LoudnessLimiterCeiling)
+	}
+
+	// From 1 to 3 over a block: no sample jumps more than the tone itself moves.
+	p.Reset(rate, 2, LoudnessMeta{})
+	prev := float32(0)
+	for b := range 4 {
+		boost := 1.0
+		if b >= 2 {
+			boost = 3
+		}
+		pcm := interleave(0.1, b)
+		p.BoostInterleaved(pcm, frames, 2, boost)
+		for i := 0; i < len(pcm); i += 2 {
+			if d := math.Abs(float64(pcm[i] - prev)); d > 0.3*2*math.Pi*997/rate+1e-3 {
+				t.Fatalf("block %d frame %d jumps %.4f", b, i/2, d)
+			}
+			prev = pcm[i]
+		}
+	}
+}

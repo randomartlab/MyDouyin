@@ -24,7 +24,18 @@ import (
 // the nil interface's and panic.
 type fakeYT struct {
 	yt.Service
-	ws *yt.WatchSession
+	ws        *yt.WatchSession
+	home      yt.PageSigning
+	homeCalls int
+}
+
+func (f *fakeYT) HomeSigning(context.Context) (yt.PageSigning, error) {
+	f.homeCalls++
+	return f.home, nil
+}
+
+func (f *fakeYT) WaaCreate(context.Context) (*yt.BotGuardChallenge, error) {
+	return nil, errors.New("unexpected WaaCreate")
 }
 
 func (f *fakeYT) HasSession() bool                                        { return false }
@@ -32,6 +43,45 @@ func (f *fakeYT) MediaHeaders() map[string]string                         { retu
 func (f *fakeYT) MediaClient() *http.Client                               { return http.DefaultClient }
 func (f *fakeYT) SetSigning(string, int)                                  {}
 func (f *fakeYT) Watch(context.Context, string) (*yt.WatchSession, error) { return f.ws, nil }
+func (f *fakeYT) WatchDetail(_ context.Context, id, _ string, _ bool) (yt.VideoDetail, error) {
+	if f.ws != nil && f.ws.Detail.ID != "" {
+		return f.ws.Detail, nil
+	}
+	return yt.VideoDetail{
+		Video: yt.Video{
+			ID: id, Title: "Silicon Deep Dive", Author: "TechLab", ChannelID: "UC123",
+			AuthorAvatar: "https://yt3.ggpht.com/avatar.jpg", ViewText: "94万次观看", PublishText: "2天前",
+		},
+		FullDescription: "Hardware pipeline overview.",
+		LikesText:       "6.8K",
+		SubCountText:    "42万位订阅者",
+		CommentsToken:   "tok-root",
+	}, nil
+}
+func (f *fakeYT) Comments(_ context.Context, token string) (yt.CommentPage, error) {
+	switch token {
+	case "tok-root":
+		return yt.CommentPage{
+			TotalText:    "2,410",
+			Continuation: "tok-page2",
+			HasMore:      true,
+			Items: []yt.Comment{{
+				ID: "yt-c1", Author: "Alice", Avatar: "https://yt3.ggpht.com/u1.jpg",
+				Text: "Great breakdown!", TimeText: "1天前", Likes: "1.2K",
+				ReplyCount: 4, ReplyToken: "tok-rep-c1", Pinned: true,
+			}},
+		}, nil
+	case "tok-rep-c1":
+		return yt.CommentPage{
+			Items: []yt.Comment{{
+				ID: "yt-r1", Author: "Bob", Avatar: "https://yt3.ggpht.com/u2.jpg",
+				Text: "Agreed!", TimeText: "12小时前", Likes: "35",
+			}},
+		}, nil
+	default:
+		return yt.CommentPage{}, nil
+	}
+}
 func (f *fakeYT) FetchText(context.Context, string) (string, error) {
 	// Like player_es6_tcl, this needs mutable intrinsics and ES2020 syntax.
 	return `var _yt_player={};(function(g){var window=this;
@@ -60,6 +110,7 @@ func fakeWatch() *yt.WatchSession {
 		UstreamerConfig: []byte{1},
 		PlayerJSURL:     "https://www.youtube.com/s/player/abc/player_es6.vflset/en_US/base.js",
 		BgChallenge:     &yt.BotGuardChallenge{Program: "p", GlobalName: "bgvm", InterpreterJS: "/*vm*/"},
+		YTCfgRaw:        `{"page":"watch"}`,
 		Formats: []yt.Format{
 			{Itag: 137, IsVideo: true, MimeType: "video/mp4", Codecs: "avc1.640028", Width: 1920, Height: 1080, Bitrate: 4000000},
 			{Itag: 140, IsAudio: true, MimeType: "audio/mp4", Codecs: "mp4a.40.2", Bitrate: 128000},
@@ -128,7 +179,7 @@ func (f *fakeCompanion) YTPrepare(_ context.Context, req YTPrepare) (YTPrepared,
 	return YTPrepared{}, errors.New("desktop signer says no")
 }
 
-func TestYouTubePlaySignsThroughPairedCompanion(t *testing.T) {
+func TestYTPlaySignsThroughPairedCompanion(t *testing.T) {
 	c := startYTCore(t)
 	comp := &fakeCompanion{}
 	c.env.setOffload(comp)
@@ -138,9 +189,12 @@ func TestYouTubePlaySignsThroughPairedCompanion(t *testing.T) {
 	comp.mu.Lock()
 	asks := append([]YTPrepare(nil), comp.asks...)
 	comp.mu.Unlock()
-	want := YTPrepare{VideoID: "dQw4w9WgXcQ", ServerABRURL: fakeWatch().ServerABRURL, PlayerJSURL: fakeWatch().PlayerJSURL}
-	if len(asks) != 1 || asks[0] != want {
-		t.Fatalf("companion asked %+v, want one %+v", asks, want)
+	ws := fakeWatch()
+	if len(asks) != 1 || asks[0].VideoID != ws.VideoID || asks[0].ServerABRURL != ws.ServerABRURL || asks[0].PlayerJSURL != ws.PlayerJSURL || asks[0].OrigN != "" {
+		t.Fatalf("companion asked %+v", asks)
+	}
+	if ch := asks[0].BgChallenge; ch == nil || yt.BotGuardChallenge(*ch) != *ws.BgChallenge || asks[0].YTCfgRaw != ws.YTCfgRaw {
+		t.Fatal("companion did not receive the watch challenge and ytcfg")
 	}
 	// With no WebView to fall back on, the companion's own failure is the answer.
 	if status != http.StatusBadGateway || !strings.Contains(env.Error.Message, "desktop signer says no") {
@@ -186,7 +240,10 @@ func TestYTPrepareUsesTVWebViewOnlyForBotGuard(t *testing.T) {
 	defer conn.Close(websocket.StatusNormalClosure, "")
 	var mu sync.Mutex
 	var steps []string
+	var snapshots []string
 	go func() {
+		// Tag each fake token with the minter that issued it.
+		var generation byte
 		for {
 			var req struct {
 				ID     string `json:"id"`
@@ -207,11 +264,14 @@ func TestYTPrepareUsesTVWebViewOnlyForBotGuard(t *testing.T) {
 			}{
 				{"yt-sign:snap", map[string]any{"ok": true, "bgResp": "bg-snapshot", "ua": "TV"}},
 				{"yt-sign:minter", map[string]any{"ok": true}},
-				{"yt-sign:mint", map[string]any{"ok": true, "tok": "AQID"}},
+				{"yt-sign:mint", map[string]any{"ok": true, "tok": []byte{generation, 2, 3}}},
 			} {
 				if strings.Contains(req.Params.JS, "// "+s.mark+"\n") {
 					step, value = s.mark, s.value
 				}
+			}
+			if step == "yt-sign:minter" {
+				generation++
 			}
 			for _, unsupported := range []string{"?.", "??", "catch {}", "__ytSolveN"} {
 				if strings.Contains(req.Params.JS, unsupported) {
@@ -225,6 +285,9 @@ func TestYTPrepareUsesTVWebViewOnlyForBotGuard(t *testing.T) {
 			}
 			mu.Lock()
 			steps = append(steps, step)
+			if step == "yt-sign:snap" {
+				snapshots = append(snapshots, req.Params.JS)
+			}
 			mu.Unlock()
 			_ = wsjson.Write(ctx, conn, map[string]any{"id": req.ID, "result": map[string]any{"value": value}, "error": ""})
 		}
@@ -240,8 +303,15 @@ func TestYTPrepareUsesTVWebViewOnlyForBotGuard(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	solved, po, err := a.(*ytMode).sign.prepare(ctx, fakeWatch())
-
+	m := a.(*ytMode)
+	svc := m.svc.(*fakeYT)
+	ws := svc.ws
+	ws.BgChallenge, ws.YTCfgRaw = nil, ""
+	svc.home = yt.PageSigning{
+		BgChallenge: &yt.BotGuardChallenge{Program: "home1", GlobalName: "bgvm", InterpreterJS: "/*vm*/"},
+		YTCfgRaw:    `{"page":1}`,
+	}
+	solved, po, err := m.sign.prepare(ctx, ws)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -250,8 +320,45 @@ func TestYTPrepareUsesTVWebViewOnlyForBotGuard(t *testing.T) {
 		t.Fatalf("signed %q, poToken %v", solved, po)
 	}
 	mu.Lock()
-	defer mu.Unlock()
-	if got := strings.Join(steps, ","); got != "yt-sign:snap,yt-sign:minter,yt-sign:mint" {
+	got := strings.Join(steps, ",")
+	mu.Unlock()
+	if got != "yt-sign:snap,yt-sign:minter,yt-sign:mint" {
 		t.Fatalf("page ran %s", got)
+	}
+
+	// SABR calls OnMintPo when the server rejects the current credentials,
+	// even if GenerateIT gave them another 12 hours of nominal validity.
+	src := m.sabrSource(ws, &ws.Formats[0], &ws.Formats[1], solved, po)
+	svc.home = yt.PageSigning{
+		BgChallenge: &yt.BotGuardChallenge{Program: "home2", GlobalName: "bgvm", InterpreterJS: "/*vm*/"},
+		YTCfgRaw:    `{"page":2}`,
+	}
+	fresh, err := src.OnMintPo(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(fresh, po) || len(fresh) == 0 {
+		t.Fatal("SABR refresh reused the rejected BotGuard minter")
+	}
+	reloaded, err := src.OnReload(ctx, "")
+	if err != nil || !bytes.Equal(reloaded.PoToken, fresh) {
+		t.Fatalf("SABR reload did not reuse the renewed minter: %v", err)
+	}
+	if svc.homeCalls != 2 {
+		t.Fatalf("home fetches = %d, want one at startup and one on rejection", svc.homeCalls)
+	}
+	svc.home = yt.PageSigning{}
+	if _, err := src.OnMintPo(ctx); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(snapshots) != 3 {
+		t.Fatalf("got %d snapshots, want 3", len(snapshots))
+	}
+	for i, page := range []int{1, 2, 2} {
+		if !strings.Contains(snapshots[i], fmt.Sprintf(`"program":"home%d"`, page)) || !strings.Contains(snapshots[i], fmt.Sprintf(`"ytCfg":"{\"page\":%d}"`, page)) {
+			t.Fatalf("snapshot %d did not use home page %d and its ytcfg", i, page)
+		}
 	}
 }

@@ -13,9 +13,19 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- The phone app scans pairing and login QR codes. -->
+    <uses-permission android:name="android.permission.CAMERA" />
 
     <uses-feature android:name="android.software.leanback" android:required="false" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+
+    <!-- Package visibility (API 30+) for the TTS engines read-aloud binds to. -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
+    </queries>
 
     <application
         android:allowBackup="false"
@@ -31,7 +41,8 @@
             android:name=".MainActivity"
             android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenLayout|screenSize|smallestScreenSize|uiMode|density"
             android:exported="true"
-            android:launchMode="singleTask">
+            android:launchMode="singleTask"
+            android:supportsPictureInPicture="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -39,6 +50,17 @@
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="mydouyin" />
+                <data android:host="mode" />
+                <data android:host="search" />
+                <data android:host="library" />
+                <data android:host="settings" />
+                <data android:host="pair" />
             </intent-filter>
         </activity>
 
@@ -55,6 +77,11 @@
         <receiver
             android:name=".ui.ApkInstallReceiver"
             android:exported="false" />
+
+        <service
+            android:name=".core.SpiderService"
+            android:exported="false"
+            android:process=":tvbox_dex" />
 
         <service
             android:name=".player.AudioPlaybackService"

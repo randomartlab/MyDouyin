@@ -16,13 +16,18 @@ import (
 )
 
 const (
+	// Windows restores the stream's own sound after this much silence (#259).
+	splitMute            = 8 * time.Second
 	mp4SplitVideo        = "video-only.mp4"
 	mp4SplitAudio        = "audio-source.mp4"
 	mp4SplitBlock        = 2 << 20
 	mp4SplitKeep         = 8 // blocks held, 16 MiB, so a file of any size splits (#78)
-	mp4SplitMaxHead      = 2 << 20
 	mp4SplitRangeRetries = 2
 	mp4SplitRetryDelay   = 250 * time.Millisecond
+	// Douyin's moov takes about 48 KB per minute. 2 MiB stopped at about
+	// 43 minutes, so longer videos played unsplit and froze at each rate
+	// change (#943). A 7-hour video needs 21.7 MB.
+	mp4SplitMaxHead = 32 << 20
 )
 
 // mp4SplitRangeTimeout is the inactivity timeout while filling an MP4 split

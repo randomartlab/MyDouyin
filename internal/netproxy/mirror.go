@@ -23,13 +23,22 @@ const (
 	primaryCooldown      = time.Minute
 )
 
-// releaseMirrors maps a file name prefix to the GitHub repository whose
-// latest release carries the same file.
-var releaseMirrors = []struct{ prefix, repo string }{
-	{"update-", "margbug01/MyDouyin"},
-	{"mydouyin-", "margbug01/MyDouyin"},
-	{"SHA256SUMS", "margbug01/MyDouyin"}, // the TV's update check (#304)
-	{"tvbox-engine", "margbug01/xiugou-tv"},
+// releaseMirrors maps a file name prefix to the GitHub repository and release
+// tag (empty means releases/latest) that carries the same file. Specific
+// mobile prefixes must appear before the generic "mydouyin-" desktop prefix so
+// mobile releases (--latest=false) never collide with desktop's releases/latest.
+var releaseMirrors = []struct {
+	prefix, repo, tag string
+	exact             bool
+}{
+	{"mobile-latest.json", "margbug01/MyDouyin", "mobile-latest", true},
+	{"mydouyin-tv-", "margbug01/MyDouyin", "mobile-latest", false},
+	{"mydouyin-ios-", "margbug01/MyDouyin", "mobile-latest", false},
+	{"companion-latest.json", "margbug01/MyDouyin", "", true},
+	{"update-", "margbug01/MyDouyin", "", false},
+	{"mydouyin-", "margbug01/MyDouyin", "", false},
+	{"SHA256SUMS", "margbug01/MyDouyin", "", false}, // the TV's legacy update check (#304)
+	{"tvbox-engine", "margbug01/xiugou-tv", "", false},
 }
 
 // WithReleaseMirror wraps rt so a GET of a release file that fails to
@@ -51,8 +60,9 @@ func (m *releaseMirror) RoundTrip(req *http.Request) (*http.Response, error) {
 	if alt == nil {
 		return m.rt.RoundTrip(req)
 	}
+	noCache := isMutableReleaseManifest(req.URL)
 	if time.Now().UnixNano() < m.skipPrimaryUntil.Load() {
-		return m.roundTripMirror(req, alt)
+		return m.roundTripMirror(req, alt, noCache)
 	}
 	timeout := primaryHeaderTimeout
 	if deadline, ok := req.Context().Deadline(); ok {
@@ -62,7 +72,11 @@ func (m *releaseMirror) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	primaryCtx, cancelPrimary := context.WithCancel(req.Context())
 	timer := time.AfterFunc(timeout, cancelPrimary)
-	resp, err := m.rt.RoundTrip(req.Clone(primaryCtx))
+	primaryReq := req.Clone(primaryCtx)
+	if noCache {
+		setNoCacheHeaders(primaryReq)
+	}
+	resp, err := m.rt.RoundTrip(primaryReq)
 	timer.Stop()
 	if err == nil && primaryCtx.Err() == nil && resp.StatusCode < http.StatusBadRequest {
 		resp.Body = cancelOnCloseBody{ReadCloser: resp.Body, cancel: cancelPrimary}
@@ -78,13 +92,31 @@ func (m *releaseMirror) RoundTrip(req *http.Request) (*http.Response, error) {
 	if resp != nil && resp.Body != nil {
 		resp.Body.Close()
 	}
-	return m.roundTripMirror(req, alt)
+	return m.roundTripMirror(req, alt, noCache)
 }
 
-func (m *releaseMirror) roundTripMirror(req *http.Request, alt *url.URL) (*http.Response, error) {
+func (m *releaseMirror) roundTripMirror(req *http.Request, alt *url.URL, noCache bool) (*http.Response, error) {
 	r := req.Clone(req.Context())
 	r.URL, r.Host = alt, ""
+	if noCache {
+		setNoCacheHeaders(r)
+	}
 	return m.rt.RoundTrip(r)
+}
+
+func setNoCacheHeaders(req *http.Request) {
+	req.Header.Set("Cache-Control", "no-cache")
+	req.Header.Set("Pragma", "no-cache")
+}
+
+func isMutableReleaseManifest(u *url.URL) bool {
+	if u.Host != releaseHost || !strings.HasPrefix(u.Path, releasePath) {
+		return false
+	}
+	name := strings.TrimPrefix(u.Path, releasePath)
+	return name == "SHA256SUMS" ||
+		name == "mobile-latest.json" || name == "companion-latest.json" ||
+		(strings.HasPrefix(name, "update-") && strings.HasSuffix(name, ".json"))
 }
 
 type cancelOnCloseBody struct {
@@ -107,9 +139,18 @@ func githubMirror(u *url.URL) *url.URL {
 		return nil
 	}
 	for _, m := range releaseMirrors {
-		if strings.HasPrefix(name, m.prefix) {
-			return &url.URL{Scheme: "https", Host: "github.com", Path: "/" + m.repo + "/releases/latest/download/" + name}
+		if m.exact {
+			if name != m.prefix {
+				continue
+			}
+		} else if !strings.HasPrefix(name, m.prefix) {
+			continue
 		}
+		path := "/" + m.repo + "/releases/latest/download/" + name
+		if m.tag != "" {
+			path = "/" + m.repo + "/releases/download/" + m.tag + "/" + name
+		}
+		return &url.URL{Scheme: "https", Host: "github.com", Path: path}
 	}
 	return nil
 }

@@ -194,10 +194,11 @@ func TestReboundSeekBili(t *testing.T) {
 // ] and [ change the speed by 调速步进 within 0.25x to 4x and \ goes back to
 // 1x, each saying so; a live room keeps to 1x; ⌘⇧[ stays 透明度's.
 func TestSpeedKeys(t *testing.T) {
-	t.Parallel()
+	// Keep the presses within speedSettle even with the race detector:
+	// avoid waiting on other views and rasterizing a full window per key.
 	a := withRoots(&app{pages: []*page{stub("推荐", 2)}})
 	a.speedStep = 0.1
-	tt := newTester(a)
+	tt := newTesterSized(a, 400, 300)
 	tt.Frame()
 	// The stage's indicator: its label alone, the speed button's being "倍速：…".
 	says := func(value string) bool { return tt.HasText("倍速") && tt.HasText(value) }
@@ -246,7 +247,6 @@ func TestSpeedKeys(t *testing.T) {
 // MyTV's player takes the speed keys too, down to 0.5x, which its menu
 // offers; its live channels keep to 1x.
 func TestSpeedKeysMyTV(t *testing.T) {
-	t.Parallel()
 	svc := newFakeTVService()
 	svc.play.Subs = nil
 	a, tt, opened := newTVTestApp(t, svc)
@@ -256,6 +256,7 @@ func TestSpeedKeysMyTV(t *testing.T) {
 	a.tvOpenVod(tvbox.Vod{SiteKey: "alist", ID: "v1"})
 	waitTV(t, a, tt, "playing", func() bool { return a.tv.player != nil && a.tv.player.pl.vp != nil })
 	_, _, _, fp := opened.last()
+	tt.SetSize(400, 300) // Same timing constraint as TestSpeedKeys.
 	for range 2 {
 		tt.Key(0, ui.KeyBracketLeft)
 		tt.Frame()
@@ -316,6 +317,205 @@ func TestWASDSteps(t *testing.T) {
 	tt.Frame()
 	if p.idx != 0 || a.query != "ws" {
 		t.Fatalf("typing ws in the search box: at video %d, query %q; want 0 and ws", p.idx, a.query)
+	}
+}
+
+func TestShortcutSeekStartBindings(t *testing.T) {
+	t.Parallel()
+	if got := english("回到开头 00:00"); hasHan(got) || !strings.Contains(got, "00:00") {
+		t.Fatalf("English indicator = %q", got)
+	}
+	defaults := resolveKeys(nil)
+	for id := range actCount {
+		for _, k := range keyActions[id].keys {
+			if owners := keyOwners(&defaults, id, actNone, k); len(owners) != 0 {
+				t.Errorf("%s default %v also bound to %v", keyActions[id].id, k, owners)
+			}
+		}
+	}
+	if b := resolveKeys(map[string]string{"clear": "0"}); len(b[actSeekStart].combos) != 0 || b[actClear].name != "0" {
+		t.Fatal("new default stole a custom 0 binding")
+	}
+
+	a, tt, s := newPlayingShortVideo(t)
+	s.dec.done.Store(int64(42 * time.Second))
+	tt.Key(ui.Cmd, ui.Key0)
+	tt.Frame()
+	if s.seeking || tt.HasText("回到开头") {
+		t.Fatal("window zoom reset triggered seek")
+	}
+	tt.Key(0, ui.Key0)
+	tt.Frame()
+	if !s.seeking || s.seekTarget != 0 || !tt.HasText("回到开头") || !tt.HasText("00:00") {
+		t.Fatalf("0: seeking=%v target=%v texts=%q", s.seeking, s.seekTarget, tt.Texts())
+	}
+	s.seeking = false
+	if err := tt.Click("搜索"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Key(0, ui.Key0)
+	tt.Type("0")
+	tt.Frame()
+	if s.seeking || a.query != "0" {
+		t.Fatalf("typing 0: seeking=%v query=%q", s.seeking, a.query)
+	}
+}
+
+func TestShortcutSeekStartShortVideos(t *testing.T) {
+	t.Parallel()
+	a, _, s := newPlayingShortVideo(t)
+	tt := ui.NewTester(func(c *ui.Context) { a.playerKeys(c, false, false) }, 800, 450)
+	for _, tc := range []struct {
+		mode  appMode
+		video dy.Video
+		want  bool
+	}{
+		{modeTikTok, dy.Video{ID: "clip"}, true},
+		{modeDouyin, dy.Video{ID: localIDPrefix + "clip"}, true},
+		{modeDouyin, dy.Video{Live: &dy.Live{}}, false},
+		{modeTikTok, dy.Video{Album: &dy.PhotoAlbum{Photos: []dy.Photo{{}, {}}}}, false},
+	} {
+		a.mode, s.v, a.indicator = tc.mode, tc.video, indicator{}
+		s.seeking, s.seekTarget = false, 42*time.Second
+		tt.Frame()
+		tt.Key(0, ui.Key0)
+		tt.Frame()
+		if s.seeking != tc.want || (s.seekTarget == 0) != tc.want || (a.indicator.label == "回到开头") != tc.want {
+			t.Errorf("mode=%v id=%q: target=%v indicator=%+v", tc.mode, tc.video.ID, s.seekTarget, a.indicator)
+		}
+	}
+}
+
+func TestShortcutSeekStartPip(t *testing.T) {
+	t.Parallel()
+	a, _, s := newPlayingShortVideo(t)
+	a.setPip(true)
+	pt := newPipTester(a, 480, 270)
+	pt.Frame()
+	a.seek(s, 42*time.Second)
+	pt.Key(0, ui.Key0)
+	pt.Frame()
+	if s.seekTarget != 0 || !pt.HasText("回到开头 00:00") {
+		t.Fatalf("pip 0: target=%v texts=%q", s.seekTarget, pt.Texts())
+	}
+}
+
+func TestShortcutSeekStartPlayers(t *testing.T) {
+	t.Parallel()
+	const mid = 42 * time.Second
+	video := map[appMode]*fakeHGVideoPlayer{}
+	player := func(mode appMode) players {
+		video[mode] = &fakeHGVideoPlayer{dur: time.Minute, pos: mid}
+		return players{vp: video[mode]}
+	}
+	audio := newFakeXMAudioPlayer("audio", time.Minute)
+	audio.Seek(mid)
+	dp := pluginMode("dongpian")
+	plugin := &pluginApp{id: "dongpian", player: &pluginPlayer{pl: player(dp)}, stack: []*pluginPage{{kind: pluginPagePlayer}}}
+	a := withRoots(&app{
+		pages:   []*page{stub("推荐", 1)},
+		hg:      &hgApp{player: &hgPlayer{pl: player(modeHongguo)}, stack: []*hgPage{{kind: hgPagePlayer}}},
+		bili:    &biliApp{player: &biliPlayer{pl: player(modeBili)}, stack: []*biliPage{{kind: biliPagePlayer}}},
+		yt:      &ytApp{player: &ytPlayer{pl: player(modeYouTube)}, stack: []*ytPage{{kind: ytPagePlayer}}},
+		rr:      &rrApp{player: &rrPlayer{pl: player(modeRenren)}, stack: []*rrPage{{kind: rrPagePlayer}}},
+		tv:      &tvApp{player: &tvPlayer{pl: player(modeTVBox)}, stack: []*tvPage{{kind: tvPagePlayer}}},
+		xm:      &xmApp{player: xmPlayerState{active: true, audio: audio}},
+		plugins: map[string]*pluginApp{plugin.id: plugin},
+	})
+	tt := ui.NewTester(func(c *ui.Context) { a.playerKeys(c, false, false) }, 800, 450)
+	for _, mode := range []appMode{modeHongguo, modeBili, modeYouTube, modeRenren, modeTVBox, dp, modeXimalaya} {
+		a.mode, a.indicator = mode, indicator{}
+		tt.Frame()
+		tt.Key(0, ui.Key0)
+		tt.Frame()
+		pos := audio.Position()
+		if mode != modeXimalaya {
+			pos = video[mode].Position()
+		}
+		if pos != 0 || a.indicator.label != "回到开头" || a.indicator.value != "00:00" {
+			t.Errorf("mode %v: pos=%v indicator=%+v", mode, pos, a.indicator)
+		}
+	}
+
+	a.mode = modeBili
+	vp := video[modeBili]
+	a.bindKey(actSeekStart, keyCombo{0, ui.KeyHome})
+	vp.setPos(mid)
+	tt.Frame()
+	tt.Key(0, ui.Key0)
+	tt.KeyRepeat(0, ui.KeyHome)
+	tt.Frame()
+	if vp.Position() != mid {
+		t.Fatal("old binding or auto-repeat triggered seek")
+	}
+	tt.Key(0, ui.KeyHome)
+	tt.Frame()
+	if vp.Position() != 0 {
+		t.Fatal("Home did not seek after rebinding")
+	}
+
+	a.keys = defaultBindings
+	a.bili.top().kind = biliPageLive
+	a.tv.top().kind, a.tv.player.live = tvPageLive, true
+	a.yt.player.video.IsLive, plugin.player.stream.IsLive = true, true
+	for _, mode := range []appMode{modeBili, modeTVBox, modeYouTube, dp, modeLive} {
+		a.mode, a.indicator = mode, indicator{}
+		if video[mode] != nil {
+			video[mode].setPos(mid)
+		}
+		tt.Frame()
+		tt.Key(0, ui.Key0)
+		tt.Frame()
+		if a.indicator.label != "" || (video[mode] != nil && video[mode].Position() != mid) {
+			t.Errorf("live mode %v: unexpected seek or indicator %+v", mode, a.indicator)
+		}
+	}
+}
+
+func TestForwardDoesNotRestartFinishedOrUnloadedPlayer(t *testing.T) {
+	t.Parallel()
+	bp := &biliPlayer{paused: true}
+	a := withRoots(&app{pages: []*page{stub("推荐", 1)}, bili: &biliApp{player: bp, stack: []*biliPage{{kind: biliPagePlayer}}}})
+	a.mode = modeBili
+	tt := ui.NewTester(func(c *ui.Context) { a.playerKeys(c, false, false) }, 800, 450)
+	tt.Key(0, ui.KeyRight)
+	tt.Frame()
+	if !bp.paused || a.fwd.held {
+		t.Fatal("tap before load changed playback")
+	}
+	vp := &fakeHGVideoPlayer{dur: time.Minute, pos: time.Minute}
+	bp.pl.vp, bp.finished = vp, true
+	tt.Key(0, ui.KeyRight)
+	tt.Frame()
+	if !bp.paused || !bp.finished || vp.Playing() || vp.Position() != time.Minute {
+		t.Fatalf("tap after completion: paused=%v finished=%v position=%v", bp.paused, bp.finished, vp.Position())
+	}
+}
+
+func TestShortVideoPausedForward(t *testing.T) {
+	t.Parallel()
+	a, tt, s := newPlayingShortVideo(t)
+	a.toggle()
+	tt.KeyDown(ui.KeyRight)
+	tt.Advance(boostHoldDelay)
+	if a.paused || a.rate() != 2 || s.seeking {
+		t.Fatalf("hold: paused=%v rate=%g seeking=%v", a.paused, a.rate(), s.seeking)
+	}
+	tt.KeyUp(ui.KeyRight)
+	tt.Frame()
+	if a.paused || a.rate() != 1.5 || s.seeking {
+		t.Fatalf("release: paused=%v rate=%g seeking=%v", a.paused, a.rate(), s.seeking)
+	}
+	a.toggle()
+	tt.Key(0, ui.KeyLeft)
+	tt.Frame()
+	if !a.paused || s.seekTarget != 0 || a.indicator.label != "快退" {
+		t.Fatalf("←: paused=%v target=%v indicator=%v", a.paused, s.seekTarget, a.indicator.label)
+	}
+	tt.Key(0, ui.KeyRight)
+	tt.Frame()
+	if a.paused || s.seekTarget != 5*time.Second {
+		t.Fatalf("tap: paused=%v target=%v", a.paused, s.seekTarget)
 	}
 }
 
@@ -467,7 +667,11 @@ func TestBoostBadgeAcrossLongVideoStages(t *testing.T) {
 			vp := &fakeHGVideoPlayer{dur: time.Minute}
 			a := withRoots(&app{pages: []*page{stub("推荐", 1)}})
 			render := tc.stage(a, vp)
-			tt := ui.NewTester(render, 800, 450)
+			tt := ui.NewTester(func(c *ui.Context) {
+				testViewMu.Lock()
+				defer testViewMu.Unlock()
+				render(c)
+			}, 800, 450)
 			tt.Frame()
 			if tt.HasText(badge) {
 				t.Fatalf("%s: boost capsule visible before boost", tc.name)

@@ -17,6 +17,14 @@ import (
 	"testing"
 )
 
+func TestCompanionVersionStamp(t *testing.T) {
+	cmd := exec.CommandContext(t.Context(), "go", "run", "-ldflags=-X douyin/internal/companiond.Version=1.2.3-test", "../cmd/mydouyin-companion", "-version")
+	out, err := cmd.Output()
+	if err != nil || strings.TrimSpace(string(out)) != "1.2.3-test" {
+		t.Fatalf("stamped companion -version = %q, err = %v", out, err)
+	}
+}
+
 type dockerStage struct {
 	from         string
 	instructions []string
@@ -192,6 +200,8 @@ func TestDockerfileInvariants(t *testing.T) {
 	envJoined := strings.Join(envLines, " ")
 	for _, wantEnv := range []string{
 		"MYDOUYIN_DATA_DIR=/data",
+		// #954: a compose `user:` UID with no passwd entry gets HOME=/ otherwise.
+		"HOME=/data",
 		"MYDOUYIN_COMPANION_PORT=43220",
 		"MYDOUYIN_ADMIN_ADDR=0.0.0.0:43221",
 	} {

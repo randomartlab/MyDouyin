@@ -32,6 +32,7 @@ import dev.margbug.mydouyin.tv.remote.RemoteState
 import dev.margbug.mydouyin.tv.remote.ShortPhase
 import dev.margbug.mydouyin.tv.remote.UiIntent
 import dev.margbug.mydouyin.tv.ui.AppViewModel
+import dev.margbug.mydouyin.tv.ui.TouchScreenOrientation
 import dev.margbug.mydouyin.tv.ui.theme.MyDouyinTvTheme
 import dev.margbug.mydouyin.tv.ui.theme.accentOf
 import org.junit.Assert.assertEquals
@@ -190,27 +191,63 @@ class TouchImmersiveSystemBarsRobolectricTest {
         val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
         val activity = controller.get()
         val vm = MainActivity::class.java.getDeclaredMethod("getVm").apply { isAccessible = true }.invoke(activity) as AppViewModel
-        val original = activity.requestedOrientation
+        composeRule.runOnIdle { vm.chooseTouchOrientation(TouchScreenOrientation.PORTRAIT) }
         composeRule.runOnIdle {
+            assertEquals(ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT, activity.requestedOrientation)
             vm.intent(UiIntent.PlayShort)
             activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_LEFT))
             activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DPAD_LEFT))
         }
         composeRule.runOnIdle {
             activity.pressScreen(InputDevice.SOURCE_MOUSE)
+            assertEquals(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE, activity.requestedOrientation)
             assertEquals(ShortPhase.ACTION_DOCK, (vm.remote as RemoteState.ShortFeed).phase)
             activity.window.decorView.systemUiVisibility = 0
             activity.pressScreen(InputDevice.SOURCE_TOUCHSCREEN)
             assertEquals(ShortPhase.FEED_PLAYING, (vm.remote as RemoteState.ShortFeed).phase)
-            assertEquals(original, activity.requestedOrientation)
+            assertEquals(ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT, activity.requestedOrientation)
             assertTrue(activity.window.decorView.systemUiVisibility and View.SYSTEM_UI_FLAG_HIDE_NAVIGATION != 0)
         }
         controller.pause().stop().destroy()
     }
 
     @Test
+    fun leanbackTabletReturnsToTouchAndStillAcceptsRemoteKeys() {
+        val pm = Shadows.shadowOf(RuntimeEnvironment.getApplication().packageManager)
+        pm.setSystemFeature(PackageManager.FEATURE_TOUCHSCREEN, true)
+        pm.setSystemFeature(PackageManager.FEATURE_LEANBACK, true)
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val activity = controller.get()
+        val vm = MainActivity::class.java.getDeclaredMethod("getVm").apply { isAccessible = true }.invoke(activity) as AppViewModel
+        try {
+            composeRule.runOnIdle {
+                vm.chooseTouchOrientation(TouchScreenOrientation.PORTRAIT)
+                vm.intent(UiIntent.PlayShort)
+            }
+            composeRule.runOnIdle {
+                assertEquals(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE, activity.requestedOrientation)
+                activity.pressScreen(InputDevice.SOURCE_TOUCHSCREEN)
+                assertEquals(ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT, activity.requestedOrientation)
+            }
+            composeRule.runOnIdle {
+                activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_LEFT))
+                activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DPAD_LEFT))
+            }
+            composeRule.runOnIdle {
+                assertEquals(ShortPhase.ACTION_DOCK, (vm.remote as RemoteState.ShortFeed).phase)
+                assertEquals(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE, activity.requestedOrientation)
+                activity.pressScreen(InputDevice.SOURCE_TOUCHSCREEN)
+                assertEquals(ShortPhase.FEED_PLAYING, (vm.remote as RemoteState.ShortFeed).phase)
+            }
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test
     fun mainActivityLeavesTvModeSystemBarsUntouched() {
         val pm = Shadows.shadowOf(RuntimeEnvironment.getApplication().packageManager)
+        pm.setSystemFeature(PackageManager.FEATURE_TOUCHSCREEN, false)
         pm.setSystemFeature(PackageManager.FEATURE_LEANBACK, true)
         val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
         val activity = controller.get()

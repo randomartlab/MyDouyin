@@ -99,6 +99,7 @@ class LivePlaybackRecoveryTest {
     @After
     fun tearDown() {
         server.shutdown()
+        ShadowLooper.idleMainLooper()
     }
 
     private fun createReadyVm(sleepScope: TestScope = TestScope(StandardTestDispatcher())): AppViewModel {

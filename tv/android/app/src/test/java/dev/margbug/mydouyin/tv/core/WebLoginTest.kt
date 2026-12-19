@@ -82,7 +82,8 @@ class WebLoginTest {
                 assertEquals("/api/v1/auth/${site.mode.id}/import", request.path)
                 assertEquals("Bearer core-token", request.getHeader("Authorization"))
                 assertTrue(request.getHeader("Content-Type").orEmpty().startsWith("application/json"))
-                val expected = CoreJson.parseToJsonElement("""[{"name":"ttwid","value":"browser"},{"name":"$session","value":"abc=="}]""")
+                val source = if (site == WebLoginSite.DOUYIN) ",\"localWeb\":true" else ""
+                val expected = CoreJson.parseToJsonElement("""[{"name":"ttwid","value":"browser"},{"name":"$session","value":"abc=="$source}]""")
                 assertEquals(expected, CoreJson.parseToJsonElement(request.body.readUtf8()))
             }
         }

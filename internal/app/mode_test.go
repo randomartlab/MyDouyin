@@ -463,6 +463,7 @@ func TestBrandLogoPerMode(t *testing.T) {
 		{modeLive, liveLogo},
 		{modeXimalaya, ximalayaLogo},
 		{pluginMode("dongpian"), modeLogo(pluginMode("dongpian"))},
+		{pluginMode("weread"), modeLogo(pluginMode("weread"))},
 	}
 	seen := make(map[*ui.Bitmap]appMode, len(cases))
 	for _, tc := range cases {
@@ -553,7 +554,7 @@ func allModesApp(t *testing.T) (*app, *ui.Tester) {
 func TestCycleModeKey(t *testing.T) {
 	a, tt := allModesApp(t)
 	var got []appMode
-	for range modeCount {
+	for range len(modeLayout{}.ordered()) {
 		tt.Key(0, ui.KeyM)
 		tt.Frame()
 		got = append(got, a.mode)
@@ -577,16 +578,16 @@ func TestModeLayoutSettings(t *testing.T) {
 		t.Fatalf("a first launch saves order %q hidden %q", s.ModeOrder, s.HiddenModes)
 	}
 	a := settingsApp(t, `{"modeOrder":["youtube","douyin","bogus","youtube"],
-		"hiddenModes":["douyin","hongguo","tiktok","bilibili","youtube","renren","tvbox","fanqie","live","ximalaya","dongpian"]}`)
-	if got, want := a.modes.ordered(), []appMode{modeYouTube, modeDouyin, modeHongguo, modeTikTok, modeBili, modeRenren, modeTVBox, modeFanqie, modeLive, modeXimalaya, pluginMode("dongpian")}; !slices.Equal(got, want) {
+		"hiddenModes":["douyin","hongguo","tiktok","bilibili","youtube","renren","tvbox","fanqie","live","ximalaya","myweread","dongpian"]}`)
+	if got, want := a.modes.ordered(), []appMode{modeYouTube, modeDouyin, modeHongguo, modeTikTok, modeBili, modeRenren, modeTVBox, modeFanqie, modeLive, modeXimalaya, pluginMode("dongpian"), pluginMode("weread")}; !slices.Equal(got, want) {
 		t.Fatalf("order %v, want %v", got, want)
 	}
 	if got := a.modes.shown(); !slices.Equal(got, []appMode{modeYouTube}) {
-		t.Fatalf("with every mode hidden the lists show %v, want the first", got)
+		t.Fatalf("with every mode hidden (MyWXRead under its former built-in name) the lists show %v, want the first", got)
 	}
 	s := a.current()
-	if !slices.Equal(s.ModeOrder, []string{"youtube", "douyin", "hongguo", "tiktok", "bilibili", "renren", "tvbox", "fanqie", "live", "ximalaya", "dongpian"}) ||
-		!slices.Equal(s.HiddenModes, []string{"douyin", "hongguo", "tiktok", "bilibili", "renren", "tvbox", "fanqie", "live", "ximalaya", "dongpian"}) {
+	if !slices.Equal(s.ModeOrder, []string{"youtube", "douyin", "hongguo", "tiktok", "bilibili", "renren", "tvbox", "fanqie", "live", "ximalaya", "dongpian", "weread"}) ||
+		!slices.Equal(s.HiddenModes, []string{"douyin", "hongguo", "tiktok", "bilibili", "renren", "tvbox", "fanqie", "live", "ximalaya", "dongpian", "weread"}) {
 		t.Fatalf("saved order %q hidden %q", s.ModeOrder, s.HiddenModes)
 	}
 
@@ -619,7 +620,7 @@ func TestModeLayoutSettings(t *testing.T) {
 func TestModeListsFollowLayout(t *testing.T) {
 	a, tt := allModesApp(t)
 	a.modes.move(modeHongguo, -1)
-	for _, m := range []appMode{modeTikTok, modeBili, modeYouTube, modeRenren, modeTVBox, modeFanqie, modeLive, modeXimalaya, pluginMode("dongpian")} {
+	for _, m := range []appMode{modeTikTok, modeBili, modeYouTube, modeRenren, modeTVBox, modeFanqie, modeLive, modeXimalaya, pluginMode("dongpian"), pluginMode("weread")} {
 		a.modes.hide(m, true)
 	}
 	if err := tt.Click("切换模式"); err != nil {
@@ -650,7 +651,7 @@ func TestModeSettingsPage(t *testing.T) {
 	t.Parallel()
 	a := withRoots(&app{pages: []*page{stub("推荐", 1)}})
 	tt := newTester(a)
-	for _, m := range []appMode{modeTikTok, modeBili, modeYouTube, modeRenren, modeTVBox, modeFanqie, modeLive, modeXimalaya, pluginMode("dongpian")} {
+	for _, m := range []appMode{modeTikTok, modeBili, modeYouTube, modeRenren, modeTVBox, modeFanqie, modeLive, modeXimalaya, pluginMode("dongpian"), pluginMode("weread")} {
 		a.modes.hide(m, true)
 	}
 	a.openSettings(settingsChannels)
@@ -818,7 +819,7 @@ func TestModeGroupsBrandMenuTabsAndMemory(t *testing.T) {
 		modeBili:    "3", modeYouTube: "3",
 		modeRenren: "4", modeTVBox: "4", pluginMode("dongpian"): "4",
 		modeLive:   "5",
-		modeFanqie: "6", modeXimalaya: "6",
+		modeFanqie: "6", modeXimalaya: "6", pluginMode("weread"): "6",
 	}
 	for m, suf := range wantSuffix {
 		if got := a.modeKeyName(m); !strings.HasSuffix(got, suf) {
@@ -942,6 +943,7 @@ func TestModeGroupShortcutRepeatTogglesSiblings(t *testing.T) {
 		{ui.Key5, modeLive},               // repeat stays on Live
 		{ui.Key6, modeFanqie},             // enter Read primary (Fanqie)
 		{ui.Key6, modeXimalaya},           // flip to Ximalaya
+		{ui.Key6, pluginMode("weread")},   // flip to MyWXRead (the weread plugin)
 	}
 	for i, step := range steps {
 		tt.Key(ui.Cmd, step.key)
@@ -1190,10 +1192,8 @@ func TestMultiPluginVODGroupCyclingBrandMenuAndHideByStringID(t *testing.T) {
 	}
 }
 
-// #538: search and sub-pages across modes hide the top-left brandSwitcher, so
-// resting the pointer on the left edge slides out edgeDock while root
-// non-playing pages, modals, brandMenuOpen, and dockOff keep it closed.
-func TestEdgeDockOnSearchPagesAcrossModes(t *testing.T) {
+// #538, #728: both root and search pages offer the edge dock.
+func TestEdgeDockAcrossModes(t *testing.T) {
 	a, tt := allModesApp(t)
 	a.picks.grid = true
 
@@ -1291,10 +1291,23 @@ func TestEdgeDockOnSearchPagesAcrossModes(t *testing.T) {
 			if _, ok := tt.Find("切换模式"); !ok {
 				t.Fatalf("%s root missing brandSwitcher: %q", tc.name, tt.Texts())
 			}
-			dwell(2, 380, 200*time.Millisecond)
+			dwell(32, 380, 200*time.Millisecond)
 			if a.edge.open {
-				t.Fatalf("%s non-playing root unexpectedly opened edgeDock", tc.name)
+				t.Fatal("hovering the sidebar opened the mode dock")
 			}
+			dwell(2, 380, 200*time.Millisecond)
+			if _, ok := tt.Find("切换到 MyHongguo"); !ok {
+				t.Fatal("root page did not show the mode dock on left-edge dwell")
+			}
+			resetPointer()
+			if err := tt.Click("切换模式"); err != nil {
+				t.Fatal(err)
+			}
+			dwell(2, 380, 200*time.Millisecond)
+			if !a.brandMenuOpen || a.edge.open {
+				t.Fatal("the brand menu should keep exclusive control of the edge")
+			}
+			a.brandMenuOpen = false
 			resetPointer()
 
 			tc.openSearch()
@@ -1330,8 +1343,8 @@ func TestEdgeDockOnSearchPagesAcrossModes(t *testing.T) {
 			t.Fatalf("live sidebar search missing brandSwitcher: %q", tt.Texts())
 		}
 		dwell(2, 380, 200*time.Millisecond)
-		if a.edge.open {
-			t.Fatal("idle live page with visible brandSwitcher unexpectedly opened edgeDock")
+		if !a.edge.open {
+			t.Fatal("idle live page did not open edgeDock")
 		}
 		resetPointer()
 

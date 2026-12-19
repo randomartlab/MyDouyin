@@ -16,6 +16,7 @@ import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
@@ -23,7 +24,7 @@ import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isFocused
-import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
@@ -34,8 +35,10 @@ import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.core.view.allViews
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.VideoSize
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
 import dev.margbug.mydouyin.tv.core.CoreClient
 import dev.margbug.mydouyin.tv.core.CoreEndpoint
 import dev.margbug.mydouyin.tv.core.CoreJson
@@ -54,6 +57,7 @@ import dev.margbug.mydouyin.tv.ui.CoreUi
 import dev.margbug.mydouyin.tv.ui.LocalIsTv
 import dev.margbug.mydouyin.tv.ui.SettingsPane
 import java.util.concurrent.CopyOnWriteArrayList
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.TestScope
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
@@ -69,9 +73,11 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowBuild
 import org.robolectric.shadows.ShadowLooper
 import org.robolectric.shadows.ShadowSurfaceView
 
+@OptIn(ExperimentalTestApi::class)
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [26], qualifiers = "w960dp-h540dp-land-mdpi")
 class TvVideoScaleAndApi23SurfaceTest {
@@ -103,6 +109,77 @@ class TvVideoScaleAndApi23SurfaceTest {
         assertTrue(shouldUseTextureViewForTv(22))
         assertTrue(shouldUseTextureViewForTv(23))
         assertFalse(shouldUseTextureViewForTv(24))
+    }
+
+    @Test
+    @Config(sdk = [Config.OLDEST_SDK, 26])
+    fun amlogicSwitchesOutputOnlyForLegacyHongguoHevc() {
+        ShadowBuild.setHardware("amlogic")
+        val pb = controller()
+        val drama = MockWebServer().use { server ->
+            server.enqueue(MockResponse().setBody("""
+                {"sessionId":"ep1","source":"hongguo","id":"series","streamUrl":"","videoCodec":"bytevc1"}
+            """))
+            val client = CoreClient(CoreEndpoint(apiBaseUrl = server.url("/").toString()))
+            val session = runBlocking { client.play(PlayRequest(Mode.HONGGUO, "series")) }
+            val sent = CoreJson.decodeFromString(PlayRequest.serializer(), server.takeRequest().body.readUtf8())
+            assertEquals(Build.VERSION.SDK_INT <= 23, sent.extra["legacyHevc"].toString() == "true")
+            session
+        }
+        compose.setContent { PlayerSurface(pb, Modifier.size(320.dp, 180.dp)) }
+        fun show(s: PlaySession) = compose.runOnIdle {
+            pb.applyOpenedState(s, PlayRequest(s.source, s.id))
+        }
+        fun output() = compose.runOnIdle {
+            compose.activity.window.decorView.allViews.single { it is SurfaceView || it is TextureView }
+        }
+        show(portrait)
+        val previous = output()
+        show(drama)
+        assertTrue(output() is SurfaceView)
+        show(drama.copy(videoCodec = "avc1"))
+        if (Build.VERSION.SDK_INT <= 23) {
+            assertFalse(previous.isAttachedToWindow)
+            assertTrue(output() is TextureView)
+        } else {
+            assertTrue(output() === previous)
+        }
+    }
+
+    @Test
+    @Config(sdk = [Config.OLDEST_SDK, 26])
+    fun hisiliconAsksForLegacyHevcAndKeepsItsTextureOutput() {
+        ShadowBuild.setHardware("hi3751")
+        val drama = MockWebServer().use { server ->
+            server.enqueue(MockResponse().setBody("""
+                {"sessionId":"ep1","source":"hongguo","id":"series","streamUrl":"","videoCodec":"bytevc1"}
+            """))
+            val client = CoreClient(CoreEndpoint(apiBaseUrl = server.url("/").toString()))
+            val session = runBlocking { client.play(PlayRequest(Mode.HONGGUO, "series")) }
+            val sent = CoreJson.decodeFromString(PlayRequest.serializer(), server.takeRequest().body.readUtf8())
+            assertEquals(Build.VERSION.SDK_INT <= 23, sent.extra["legacyHevc"].toString() == "true")
+            session
+        }
+        val pb = controller()
+        compose.setContent { PlayerSurface(pb, Modifier.size(320.dp, 180.dp)) }
+        compose.runOnIdle { pb.applyOpenedState(drama, PlayRequest(drama.source, drama.id)) }
+        val output = compose.runOnIdle {
+            compose.activity.window.decorView.allViews.single { it is SurfaceView || it is TextureView }
+        }
+        assertEquals(Build.VERSION.SDK_INT <= 23, output is TextureView)
+    }
+
+    @Test
+    fun alternativeHevcDecoderComesFirstAndSoleDecoderRemainsAvailable() {
+        val mime = MimeTypes.VIDEO_H265
+        fun decoder(name: String) = MediaCodecInfo.newInstance(name, mime, mime, null, false, false, false, false, false)
+        val amlogic = decoder("OMX.amlogic.hevc.decoder.awesome")
+        val software = decoder("OMX.google.hevc.decoder")
+        val available = mutableListOf(amlogic)
+        val selector = amlogicCodecSelector { _, _, _ -> available }
+        assertEquals(listOf(amlogic), selector.getDecoderInfos(mime, false, false))
+        available += software
+        assertEquals(listOf(software, amlogic), selector.getDecoderInfos(mime, false, false))
     }
 
     @Test
@@ -190,13 +267,13 @@ class TvVideoScaleAndApi23SurfaceTest {
     @Test
     @Config(sdk = [23, 26])
     fun tvSettingsAndPlaybackOptionsSaveTheModeAndResizeTheSameView() {
-        val saved = CopyOnWriteArrayList<VideoScaleMode>()
+        val saved = CopyOnWriteArrayList<TvSettings>()
         MockWebServer().use { server ->
             server.dispatcher = object : Dispatcher() {
                 override fun dispatch(request: RecordedRequest): MockResponse {
                     if (request.method != "PUT" || request.path != "/api/v1/settings") return MockResponse().setBody("{}")
                     val body = request.body.readUtf8()
-                    saved += CoreJson.decodeFromString(TvSettings.serializer(), body).shortVideoScale
+                    saved += CoreJson.decodeFromString(TvSettings.serializer(), body)
                     return MockResponse().setBody(body)
                 }
             }
@@ -228,12 +305,18 @@ class TvVideoScaleAndApi23SurfaceTest {
             fun checkSaved(mode: VideoScaleMode) {
                 compose.waitUntil(5_000) {
                     ShadowLooper.idleMainLooper()
-                    saved.lastOrNull() == mode
+                    saved.lastOrNull()?.shortVideoScale == mode
                 }
                 compose.runOnIdle { assertEquals(mode, vm.settings.shortVideoScale) }
             }
             val label = "短视频画面缩放"
             val vertical = SemanticsMatcher.keyIsDefined(SemanticsProperties.VerticalScrollAxisRange)
+            compose.onNodeWithText("平台与账号").performScrollTo().performClick()
+            compose.onNode(hasScrollToIndexAction() and vertical).performScrollToNode(hasText("红果偏好分辨率"))
+            compose.onNodeWithText("红果偏好分辨率").assertIsDisplayed().performClick()
+            compose.waitUntil(5_000) { saved.lastOrNull()?.hongguoResolution == 1080 }
+            assertEquals("", saved.last().preferredQuality)
+            compose.onNodeWithText("通用与播放").performScrollTo().performClick()
             compose.onNode(hasScrollToIndexAction() and vertical).performScrollToNode(hasText(label))
             compose.onNodeWithText(label).assertIsDisplayed().performClick()
             checkSaved(VideoScaleMode.FIT_TOP)

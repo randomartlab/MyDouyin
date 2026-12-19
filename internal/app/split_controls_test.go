@@ -224,7 +224,7 @@ func TestSideBarFitDanmakuAndEscape(t *testing.T) {
 		t.Fatalf("danmaku loaded %d times while off", calls)
 	}
 	s.click(t, "副栏开启弹幕")
-	if a.dmOff {
+	if a.dmHidden(modeHongguo) {
 		t.Fatal("副栏开启弹幕 left them off")
 	}
 	waitUntil(t, a, tt, "the side's danmaku loaded", func() bool { return len(a.hg.player.danmaku) == 2 })

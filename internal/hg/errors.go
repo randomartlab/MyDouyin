@@ -127,6 +127,13 @@ func ClassifyError(err error) ErrorInfo {
 			Retryable:      true,
 			CanResetDevice: true,
 		}
+	case isGatewayErr && gw != nil && gw.transientFailure:
+		return ErrorInfo{
+			Kind:            ErrKindNetwork,
+			Message:         "部分播放线路返回空响应，其他线路连接失败或服务异常，请稍后重试",
+			Retryable:       true,
+			CanOpenSettings: true,
+		}
 	case isGatewayErr:
 		msg := "匿名访问受限，可尝试重置设备或配置签名服务"
 		if logID := gw.LastLogID(); logID != "" {
@@ -283,7 +290,8 @@ type mfFailure struct {
 	hr   uint32
 }
 
-var mfFailurePattern = regexp.MustCompile(`could not play the video \(error (\d+), 0x([0-9a-fA-F]{1,8})\)`)
+// Source Reader reports the same HRESULT without a Media Engine error code.
+var mfFailurePattern = regexp.MustCompile(`(?:could not play the video \(error (\d+), |media: set RGB32 output failed \()0x([0-9a-fA-F]{1,8})\)`)
 
 func parseMFFailure(err error) (mfFailure, bool) {
 	m := mfFailurePattern.FindStringSubmatch(err.Error())

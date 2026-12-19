@@ -9,7 +9,6 @@ import (
 	"strings"
 	"sync/atomic"
 
-	"github.com/egoist/mygo/audio"
 	"github.com/egoist/mygo/ui/video"
 )
 
@@ -17,11 +16,20 @@ import (
 // output device, and a streaming voice treats decoder errors like EOF.
 type mp4Sound struct {
 	*AudioDecoder
-	first  []float32
-	frame  int64
-	failed atomic.Bool
-	ended  atomic.Bool
-	proxy  *mp4Split // nil for a file decoded entirely by Source Reader
+	first   []float32
+	frame   int64
+	failed  atomic.Bool
+	ended   atomic.Bool
+	proxy   *mp4Split // nil for a file decoded entirely by Source Reader
+	onClose func()
+}
+
+func (d *mp4Sound) Close() error {
+	err := d.AudioDecoder.Close()
+	if d.onClose != nil {
+		d.onClose()
+	}
+	return err
 }
 
 func (d *mp4Sound) Read(samples []float32) (int, error) {
@@ -84,10 +92,10 @@ func openProxiedVideo(ctx context.Context, original string, release func(), vod 
 			return l
 		}
 	}
+	stop := context.AfterFunc(ctx, release)
+	defer stop()
 	if openSplit != nil {
-		stop := context.AfterFunc(ctx, release)
 		l := openSplit()
-		stop()
 		if err := ctx.Err(); err != nil {
 			if l != nil {
 				l.Close()
@@ -108,6 +116,11 @@ func openProxiedVideo(ctx context.Context, original string, release func(), vod 
 			route.logMFPlaybackFailure(strings.ReplaceAll(err.Error(), original, "<proxy>"))
 		}
 		release()
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		release()
+		closeWindowsPlayer(vp)
 		return nil, err
 	}
 	l := newLive(vp, release, vod, opts)
@@ -141,12 +154,12 @@ func openMP4Split(original, base string, release func(), opts StreamOptions, s *
 			d.Close()
 		}
 		if vp != nil {
-			vp.Close()
+			closeWindowsPlayer(vp)
 		}
 		return nil
 	}
 	l := newLive(vp, release, true, opts)
-	l.split = &splitAudio{mp4: d, p: audio.NewPlayer(d), native: original}
+	l.split = &splitAudio{mp4: d, p: newAudioPlayer(d, &l.boost), native: original}
 	l.split.p.SetPreservesPitch(true)
 	l.split.attachEnd(l)
 	video.OnUnseen(vp, func() { l.onVideoUnseen(vp) })

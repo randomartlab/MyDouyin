@@ -4,9 +4,13 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.hasScrollToIndexAction
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.unit.dp
 import dev.margbug.mydouyin.tv.core.Aspect
 import dev.margbug.mydouyin.tv.core.ChannelKind
@@ -53,6 +57,11 @@ class DouyinPicksUiTest {
 
     private lateinit var server: MockWebServer
     private val serverSettings = AtomicReference(TvSettings())
+    private val pickTabs = listOf(
+        FilterOption("", "全部"),
+        FilterOption("100000", "公开课"),
+        FilterOption("300213", "知识"),
+    )
     private val feedRequests = CopyOnWriteArrayList<String>()
     private val createdVms = mutableListOf<AppViewModel>()
 
@@ -75,14 +84,13 @@ class DouyinPicksUiTest {
                         MockResponse().setResponseCode(200).setBody(body)
                     }
                     "/api/v1/modes/douyin/channels" -> {
-                        val tabs = buildList {
-                            add(ChannelTab("recommend", "推荐", ChannelKind.SHORT_FEED))
-                            if (!serverSettings.get().hideDouyinPicks) {
-                                add(ChannelTab("picks", "精选", ChannelKind.GRID))
-                            }
-                            add(ChannelTab("follow", "关注", ChannelKind.GRID))
-                        }
-                        val body = CoreJson.encodeToString(ChannelsResponse.serializer(), ChannelsResponse(tabs))
+                        val all = listOf(
+                            ChannelTab("recommend", "推荐", ChannelKind.SHORT_FEED),
+                            ChannelTab("picks", "精选", ChannelKind.GRID),
+                            ChannelTab("follow", "关注", ChannelKind.GRID),
+                        )
+                        val hidden = serverSettings.get().hiddenDouyinChannels
+                        val body = CoreJson.encodeToString(ChannelsResponse.serializer(), ChannelsResponse(all.filter { it.id !in hidden }, all))
                         MockResponse().setResponseCode(200).setBody(body)
                     }
                     "/api/v1/modes/douyin/feed" -> {
@@ -107,11 +115,9 @@ class DouyinPicksUiTest {
                                     FilterGroup(
                                         key = "tab",
                                         label = "分类",
-                                        options = listOf(
-                                            FilterOption("", "全部"),
-                                            FilterOption("100000", "公开课"),
-                                            FilterOption("300213", "知识"),
-                                        ),
+                                        options = pickTabs.filterNot {
+                                            (it.value.toIntOrNull() ?: 0) in serverSettings.get().hiddenDouyinPickTabs
+                                        },
                                     ),
                                 ),
                             )
@@ -175,6 +181,63 @@ class DouyinPicksUiTest {
     }
 
     @Test
+    @Config(qualifiers = "zh-rCN-w960dp-h540dp-land-xhdpi")
+    fun managePicksCategoriesOnTv() = managePicksCategories(phone = false)
+
+    @Test
+    @Config(qualifiers = "zh-rCN-w390dp-h840dp-port-xhdpi")
+    fun managePicksCategoriesOnPhone() = managePicksCategories(phone = true)
+
+    private fun managePicksCategories(phone: Boolean) {
+        val vm = createReadyVm()
+        vm.updateSettings { it.copy(douyinPickTabs = pickTabs) }
+        vm.selectMode(Mode.DOUYIN)
+        vm.loadDouyinChannelCatalog()
+        composeRule.waitUntil(5_000) {
+            ShadowLooper.idleMainLooper()
+            vm.channels is Load.Ready && vm.douyinChannelCatalog.isNotEmpty() && serverSettings.get().douyinPickTabs == pickTabs
+        }
+        vm.selectChannel(vm.channels.valueOrNull!!.first { it.id == "picks" })
+        vm.setFilter("tab", "300213")
+        composeRule.waitUntil(5_000) {
+            ShadowLooper.idleMainLooper()
+            vm.feeds["douyin/picks"]?.load?.valueOrNull?.items?.single()?.id == "kn-1"
+        }
+        vm.openSettingsCategory(SettingsCategory.PLATFORM_ACCOUNTS)
+        composeRule.setContent {
+            CompositionLocalProvider(LocalIsTv provides !phone, LocalCompactTouch provides phone) { SettingsPane(vm) }
+        }
+        fun click(label: String) {
+            // On phones all rows in this card share a single LazyColumn item.
+            if (!phone || label == "精选分类管理") {
+                composeRule.onAllNodes(hasScrollToIndexAction())[if (phone) 0 else 1].performScrollToNode(hasText(label))
+            }
+            composeRule.onNodeWithText(label).performScrollTo().performClick()
+        }
+        fun expectOptions(vararg labels: String) {
+            composeRule.waitUntil(5_000) {
+                ShadowLooper.idleMainLooper()
+                val options = vm.feeds["douyin/picks"]?.load?.valueOrNull?.filters?.single()?.options
+                options?.map { it.label } == labels.toList()
+            }
+        }
+        click("精选分类管理")
+        click("知识")
+        expectOptions("全部", "公开课")
+        assertEquals("picks", vm.channelId)
+        assertEquals("", vm.feeds["douyin/picks"]?.filter?.get("tab").orEmpty())
+        click("全部")
+        expectOptions("公开课")
+        assertEquals("100000", vm.feeds["douyin/picks"]?.filter?.get("tab"))
+        click("公开课")
+        assertEquals(listOf(300213, 0), vm.settings.hiddenDouyinPickTabs)
+        click("恢复默认")
+        expectOptions("全部", "公开课", "知识")
+        assertTrue(serverSettings.get().hiddenDouyinPickTabs.isEmpty())
+        assertEquals("100000", vm.feeds["douyin/picks"]?.filter?.get("tab"))
+    }
+
+    @Test
     fun douyinPicksLoadsOnDemandFiltersCategoriesAndTogglesOffAndOnFromSettings() {
         val vm = createReadyVm()
         composeRule.setContent {
@@ -214,11 +277,16 @@ class DouyinPicksUiTest {
         composeRule.onNodeWithText("量子力学公开课").assertExists()
 
         composeRule.runOnIdle { vm.openSettingsCategory(SettingsCategory.PLATFORM_ACCOUNTS) }
+        composeRule.waitUntil(5_000) {
+            ShadowLooper.idleMainLooper()
+            vm.douyinChannelCatalog.any { it.id == "picks" }
+        }
         composeRule.waitForIdle()
+        // Hiding the tab on screen moves to the first one shown (#753).
         composeRule.onNodeWithText("抖音「精选」栏目").performClick()
         composeRule.waitUntil(timeoutMillis = 5_000) {
             ShadowLooper.idleMainLooper()
-            vm.settings.hideDouyinPicks &&
+            vm.settings.hiddenDouyinChannels == listOf("picks") &&
                 vm.channels.valueOrNull?.none { it.id == "picks" } == true
         }
         composeRule.waitForIdle()
@@ -229,11 +297,34 @@ class DouyinPicksUiTest {
         composeRule.onNodeWithText("抖音「精选」栏目").performClick()
         composeRule.waitUntil(timeoutMillis = 5_000) {
             ShadowLooper.idleMainLooper()
-            !vm.settings.hideDouyinPicks &&
+            vm.settings.hiddenDouyinChannels.isEmpty() &&
                 vm.channels.valueOrNull?.any { it.id == "picks" } == true
         }
         composeRule.waitForIdle()
         assertEquals("recommend", vm.channelId)
         assertEquals(requestsBeforeReenable, feedRequests.count { it.startsWith("picks|") })
+
+        // The last tab shown stays.
+        composeRule.onNodeWithText("抖音「推荐」栏目").performClick()
+        composeRule.waitUntil(timeoutMillis = 5_000) {
+            ShadowLooper.idleMainLooper()
+            vm.settings.hiddenDouyinChannels == listOf("recommend") && vm.channelId == "picks"
+        }
+        composeRule.onNodeWithText("抖音「精选」栏目").performClick()
+        composeRule.waitUntil(timeoutMillis = 5_000) {
+            ShadowLooper.idleMainLooper()
+            vm.settings.hiddenDouyinChannels == listOf("recommend", "picks") && vm.channelId == "follow"
+        }
+        composeRule.onNodeWithText("抖音「关注」栏目").performClick()
+        composeRule.waitForIdle()
+        ShadowLooper.idleMainLooper()
+        assertEquals(listOf("recommend", "picks"), vm.settings.hiddenDouyinChannels)
+
+        // 热搜 hides from the same page.
+        composeRule.onNodeWithText("抖音热搜榜").performClick()
+        composeRule.waitUntil(timeoutMillis = 5_000) {
+            ShadowLooper.idleMainLooper()
+            serverSettings.get().hideDouyinHot
+        }
     }
 }

@@ -365,3 +365,16 @@ func TestEnglishModes(t *testing.T) {
 		look(t, a, tt, 3)
 	})
 }
+
+func TestMergeEnTextPanicsOnDuplicate(t *testing.T) {
+	got := mergeEnText(map[string]string{"甲": "A"}, map[string]string{"乙": "B"})
+	if got["甲"] != "A" || got["乙"] != "B" || len(got) != 2 {
+		t.Fatalf("mergeEnText = %v, want {甲:A, 乙:B}", got)
+	}
+	defer func() {
+		if r := recover(); r == nil {
+			t.Fatal("mergeEnText did not panic on duplicate key across domain tables")
+		}
+	}()
+	mergeEnText(map[string]string{"重": "First"}, map[string]string{"重": "Second"})
+}

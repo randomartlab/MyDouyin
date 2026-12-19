@@ -219,6 +219,28 @@ func firstValidHTTPURL(urls []string) string {
 	return ""
 }
 
+// playURLs is every HTTP(S) address in urls once, the CDN's own first and
+// www.tiktok.com's /aweme/v1/play/ redirects after them, each group in its
+// order: the first plays, the rest are its backups once it answers 403 or
+// fails (#1063).
+func playURLs(urls []string) []string {
+	var direct, redirects []string
+	seen := map[string]bool{}
+	for _, raw := range urls {
+		u := firstValidHTTPURL([]string{raw})
+		if u == "" || seen[u] {
+			continue
+		}
+		seen[u] = true
+		if p, err := url.Parse(u); err == nil && strings.HasPrefix(p.Path, "/aweme/v1/play") {
+			redirects = append(redirects, u)
+		} else {
+			direct = append(direct, u)
+		}
+	}
+	return append(direct, redirects...)
+}
+
 func isHEVC(codec, gear string) bool {
 	c := strings.ToLower(codec)
 	g := strings.ToLower(gear)
@@ -229,7 +251,7 @@ func isHEVC(codec, gear string) bool {
 // pickTikTokPlayURL prefers H.264 for the default pick and each definition.
 // A definition TikTok has only in HEVC is offered when hevc says this machine
 // decodes it: without a decoder Windows fails it with 0xc00d5212 (#127).
-func pickTikTokPlayURL(item ttItem, hevc bool) (playURL string, w, h int, size int64, qs []dy.Quality) {
+func pickTikTokPlayURL(item ttItem, hevc bool) (playURL string, backups []string, w, h int, size int64, qs []dy.Quality) {
 	w, h = item.Video.Width, item.Video.Height
 
 	smaller := func(cand, have int64) bool {
@@ -248,10 +270,11 @@ func pickTikTokPlayURL(item ttItem, hevc bool) (playURL string, w, h int, size i
 	bestH265 := false
 
 	for _, bi := range item.Video.BitrateInfo {
-		u := firstValidHTTPURL(bi.PlayAddr.URLList)
-		if u == "" {
+		us := playURLs(bi.PlayAddr.URLList)
+		if len(us) == 0 {
 			continue
 		}
+		u, more := us[0], us[1:]
 		gw, gh := bi.PlayAddr.Width, bi.PlayAddr.Height
 		if gw == 0 || gh == 0 {
 			gw, gh = w, h
@@ -278,11 +301,11 @@ func pickTikTokPlayURL(item ttItem, hevc bool) (playURL string, w, h int, size i
 		gSize := int64(bi.PlayAddr.DataSize)
 
 		if playURL == "" || (bestH265 && !h265) || (bestH265 == h265 && smaller(gSize, size)) {
-			playURL, w, h, size, bestH265 = u, gw, gh, gSize, h265
+			playURL, backups, w, h, size, bestH265 = u, more, gw, gh, gSize, h265
 		}
 
 		c := choice{
-			Quality: dy.Quality{Name: name, URL: u, Size: gSize},
+			Quality: dy.Quality{Name: name, URL: u, Size: gSize, BackupURLs: more},
 			bitrate: bi.Bitrate,
 			h265:    h265,
 		}
@@ -297,14 +320,16 @@ func pickTikTokPlayURL(item ttItem, hevc bool) (playURL string, w, h int, size i
 	}
 
 	if playURL == "" {
-		playURL = firstValidHTTPURL([]string{item.Video.PlayAddr, item.Video.DownloadAddr})
+		if us := playURLs([]string{item.Video.PlayAddr, item.Video.DownloadAddr}); len(us) > 0 {
+			playURL, backups = us[0], us[1:]
+		}
 	}
 	for _, c := range byClass {
 		if c.URL != "" {
 			qs = append(qs, c.Quality)
 		}
 	}
-	return playURL, w, h, size, qs
+	return playURL, backups, w, h, size, qs
 }
 
 func firstNonEmpty(ss ...string) string {
@@ -385,7 +410,7 @@ func parseAllSubtitleTracks(infos []ttSubtitleInfo, claInfos []ttCLACaptionInfo)
 func parseItems(items []ttItem) []dy.Video {
 	out := make([]dy.Video, 0, len(items))
 	for _, it := range items {
-		playURL, w, h, size, qs := pickTikTokPlayURL(it, media.SupportsHEVCHardware())
+		playURL, backups, w, h, size, qs := pickTikTokPlayURL(it, media.SupportsHEVCHardware())
 		album := ttAlbum(it)
 		if playURL == "" && album == nil {
 			continue
@@ -427,33 +452,34 @@ func parseItems(items []ttItem) []dy.Video {
 		}
 
 		out = append(out, dy.Video{
-			ID:           it.ID,
-			Desc:         it.Desc,
-			Author:       authorName,
-			AuthorID:     firstNonEmpty(it.Author.SecUID, it.Author.UniqueID),
-			AuthorUID:    it.Author.ID,
-			AuthorHandle: it.Author.UniqueID,
-			AuthorFollow: it.Author.Relation,
-			Size:         size,
-			PlayURL:      playURL,
-			W:            w,
-			H:            h,
-			Duration:     time.Duration(it.Video.Duration) * time.Second,
-			Likes:        likes,
-			Comments:     comments,
-			Collects:     collects,
-			Shares:       shares,
-			Cover:        cover,
-			Poster:       originCover,
-			Avatar:       avatar,
-			Created:      time.Unix(int64(it.CreateTime), 0),
-			Pinned:       it.IsPinned,
-			Liked:        it.Digged,
-			Saved:        it.Collected,
-			Qualities:    qs,
-			Subtitles:    parseAllSubtitleTracks(it.Video.SubtitleInfos, it.Video.CLAInfo.CaptionInfos),
-			Loudness:     loudness,
-			Album:        album,
+			ID:             it.ID,
+			Desc:           it.Desc,
+			Author:         authorName,
+			AuthorID:       firstNonEmpty(it.Author.SecUID, it.Author.UniqueID),
+			AuthorUID:      it.Author.ID,
+			AuthorHandle:   it.Author.UniqueID,
+			AuthorFollow:   it.Author.Relation,
+			Size:           size,
+			PlayURL:        playURL,
+			PlayBackupURLs: backups,
+			W:              w,
+			H:              h,
+			Duration:       time.Duration(it.Video.Duration) * time.Second,
+			Likes:          likes,
+			Comments:       comments,
+			Collects:       collects,
+			Shares:         shares,
+			Cover:          cover,
+			Poster:         originCover,
+			Avatar:         avatar,
+			Created:        time.Unix(int64(it.CreateTime), 0),
+			Pinned:         it.IsPinned,
+			Liked:          it.Digged,
+			Saved:          it.Collected,
+			Qualities:      qs,
+			Subtitles:      parseAllSubtitleTracks(it.Video.SubtitleInfos, it.Video.CLAInfo.CaptionInfos),
+			Loudness:       loudness,
+			Album:          album,
 		})
 	}
 	return out

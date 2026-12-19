@@ -1,13 +1,62 @@
 package app
 
 import (
+	"bytes"
+	"errors"
+	"image"
+	"image/color"
+	"io"
+	"log"
 	"path/filepath"
+	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"douyin/internal/media"
 	"github.com/egoist/mygo/ui"
 )
+
+type streamFrames struct{ n int }
+
+func (d *streamFrames) Next() (ui.VideoFrame, error) {
+	img := image.NewRGBA(image.Rect(0, 0, 1, 1))
+	img.SetRGBA(0, 0, color.RGBA{R: uint8(d.n), A: 255})
+	d.n++
+	return ui.VideoFrame{Image: img, Duration: 500 * time.Millisecond}, nil
+}
+func (d *streamFrames) Rewind() error { d.n = 0; return nil }
+func (d *streamFrames) Seek(at time.Duration) (time.Duration, error) {
+	d.n = int(at / (time.Second / 2))
+	return time.Duration(d.n) * (time.Second / 2), nil
+}
+
+func TestStreamSourceReaderWithReducedMotion(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		vp, err := media.NewSourcePlayer(&streamFrames{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer vp.Close()
+		vp.SetMuted(false)
+		vp.Play()
+		p := &streamPlayer{engine: vp}
+		tt := ui.NewTesterWith(func(c *ui.Context) {
+			video(c, p).Fill()
+		}, 4, 4, ui.TesterOptions{Preferences: ui.Preferences{ReduceMotion: true}, Now: time.Unix(1, 0)})
+		tt.Frame()
+		for i := 1; i <= 52; i++ {
+			synctest.Wait()
+			tt.Advance(500 * time.Millisecond)
+			if err := p.Err(); err != nil {
+				t.Fatalf("position=%v pictures=%d: %v", vp.Position(), vp.PictureCount(), err)
+			}
+			if vp.Muted() || vp.Position() != time.Duration(i)*time.Second/2 || vp.PictureCount() != uint64(i+1) || tt.Image().RGBAAt(2, 2).R != uint8(i) {
+				t.Fatalf("tick %d: position=%v pictures=%d pixel=%v", i, vp.Position(), vp.PictureCount(), tt.Image().RGBAAt(2, 2))
+			}
+		}
+	})
+}
 
 func TestStreamPlayerDrawsAndLoops(t *testing.T) {
 	if testing.Short() {
@@ -79,6 +128,36 @@ func TestStreamPlayerDrawsAndLoops(t *testing.T) {
 	pl.play(false)
 	if !p.Playing() {
 		t.Fatal("player did not resume")
+	}
+}
+
+type liveEndEngine struct {
+	*ui.VideoPlayer
+	ended bool
+}
+
+func (e *liveEndEngine) Ended() bool { return e.ended }
+
+func TestStreamLiveEnded(t *testing.T) {
+	for _, muted := range []bool{false, true} {
+		vp, err := ui.NewVideoPlayer(still{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer vp.Close()
+		vp.SetMuted(muted)
+		e := &liveEndEngine{VideoPlayer: vp}
+		p := &streamPlayer{room: true, engine: e}
+		tt := ui.NewTester(p.watch, 4, 4)
+		tt.Frame()
+		if err := p.Err(); err != nil {
+			t.Fatal(err)
+		}
+		e.ended = true
+		tt.Frame()
+		if err := p.Err(); err != io.ErrUnexpectedEOF {
+			t.Errorf("muted=%v: ended live error = %v, want unexpected EOF", muted, err)
+		}
 	}
 }
 
@@ -177,6 +256,119 @@ func TestStreamWatchKeepsAVideoShowingNewPicturesAtAHeldPosition(t *testing.T) {
 func stallFor(p *streamPlayer, from time.Time, d time.Duration) {
 	for at := time.Duration(0); at <= d; at += 500 * time.Millisecond {
 		p.watchState(from.Add(at), false, false, true, 0, 0)
+	}
+}
+
+func TestStreamLiveLoopbackTimeoutAndRecovery(t *testing.T) {
+	vp, err := ui.NewVideoPlayer(still{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vp.Close()
+	vp.SetMuted(false)
+	var buf bytes.Buffer
+	defer log.SetOutput(log.Writer())
+	log.SetOutput(&buf)
+	const hint = "请检查代理软件是否绕过本地回环地址（127.0.0.1）"
+	p := &streamPlayer{
+		room: true, engine: vp,
+		unreachedFn: func() bool { return true },
+		stallDiagFn: func(reason string) (string, string) {
+			if reason != errNoPicture.Error() {
+				t.Errorf("stall reason = %q", reason)
+			}
+			return "requests=1 media_requests=0 self_probe=(ok)", hint
+		},
+	}
+	start := time.Now()
+	stallFor(p, start, 5500*time.Millisecond)
+	if err := p.Err(); err != nil {
+		t.Fatalf("failed before 6 s: %v", err)
+	}
+	p.watchState(start.Add(6*time.Second), false, true, false, 0, 0)
+	if err := p.Err(); !errors.Is(err, errNoPicture) || err.Error() != hint {
+		t.Fatalf("expected loopback hint wrapping errNoPicture at 6 s, got %v", err)
+	}
+	p.watchState(start.Add(7*time.Second), false, true, false, 0, 0)
+	if got := buf.String(); strings.Count(got, "player stall:") != 1 || !strings.Contains(got, "wait=6s room=true ready=false buffering=true pos=0s pictures=0 requests=1 media_requests=0 self_probe=(ok)") {
+		t.Fatalf("stall log = %q", got)
+	}
+	p.watchState(start.Add(8*time.Second), true, false, true, time.Second, 1)
+	if err := p.Err(); err != nil {
+		t.Fatalf("error after first picture: %v", err)
+	}
+}
+
+func TestStreamLiveMediaRequestKeepsOriginalTimeout(t *testing.T) {
+	start := time.Now()
+	unreached := true
+	p := &streamPlayer{room: true, unreachedFn: func() bool { return unreached }}
+	stallFor(p, start, 5500*time.Millisecond)
+	unreached = false
+	stallFor(p, start.Add(6*time.Second), 13500*time.Millisecond)
+	if err := p.Err(); err != nil {
+		t.Fatalf("failed before 20 s despite a media request: %v", err)
+	}
+	p.watchState(start.Add(20*time.Second), false, false, true, 0, 0)
+	if p.Err() != errNoPicture {
+		t.Fatalf("error at 20 s = %v", p.Err())
+	}
+}
+
+func TestStreamStallLogOncePerEpisode(t *testing.T) {
+	var buf bytes.Buffer
+	defer log.SetOutput(log.Writer())
+	log.SetOutput(&buf)
+	p := &streamPlayer{}
+	start := time.Now()
+	stallFor(p, start, 22*time.Second)
+	if !errors.Is(p.Err(), errNoPicture) || strings.Count(buf.String(), "player stall:") != 1 {
+		t.Fatalf("VOD stall error=%v log=%q", p.Err(), buf.String())
+	}
+	p.watchState(start.Add(23*time.Second), true, false, true, time.Second, 1)
+	stallFor(p, start.Add(24*time.Second), 22*time.Second)
+	if strings.Count(buf.String(), "player stall:") != 2 {
+		t.Fatalf("second stall log=%q", buf.String())
+	}
+}
+
+type failedEngine struct {
+	*ui.VideoPlayer
+	err error
+}
+
+func (e failedEngine) Err() error  { return e.err }
+func (e failedEngine) Ready() bool { return false }
+
+// #772: Media Foundation failed the last DASH candidate with 0xc00d0035 and
+// showed that error; 20 s later the stall timer logged "player stall" and
+// replaced it with "no picture for 20 s".
+func TestStreamWatchLeavesAFailedEngineError(t *testing.T) {
+	vp, err := ui.NewVideoPlayer(still{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vp.Close()
+	vp.SetMuted(false)
+	vp.Play()
+	var buf bytes.Buffer
+	defer log.SetOutput(log.Writer())
+	log.SetOutput(&buf)
+	mfErr := errors.New("video: Media Foundation could not play the video (error 4, 0xc00d0035)")
+	p := &streamPlayer{
+		engine:      failedEngine{VideoPlayer: vp, err: mfErr},
+		stallDiagFn: func(string) (string, string) { return "url=<test>", "" },
+	}
+	tt := ui.NewTester(p.watch, 4, 4)
+	for range 50 {
+		tt.Frame()
+		tt.Advance(500 * time.Millisecond)
+	}
+	if err := p.Err(); err != mfErr {
+		t.Fatalf("error after 25 s = %v, want the engine's", err)
+	}
+	if strings.Contains(buf.String(), "player stall:") {
+		t.Fatalf("logged a stall for a failed engine: %q", buf.String())
 	}
 }
 

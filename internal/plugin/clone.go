@@ -2,6 +2,17 @@ package plugin
 
 import "strings"
 
+func cloneNoteUsers(in []NoteUser) []NoteUser {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]NoteUser, len(in))
+	for i, u := range in {
+		out[i] = NoteUser{ID: strings.Clone(u.ID), Name: strings.Clone(u.Name), Token: strings.Clone(u.Token)}
+	}
+	return out
+}
+
 func cloneStringSlice(in []string) []string {
 	if len(in) == 0 {
 		return nil
@@ -69,26 +80,20 @@ func cloneChannelSpecs(in []ChannelSpec) []ChannelSpec {
 	return out
 }
 
+// cloneCatalogCard starts from a copy of c, so a field added to CatalogCard
+// is carried over even before it is listed here; the strings and slices are
+// then detached from the script runtime's memory.
 func cloneCatalogCard(c CatalogCard) CatalogCard {
-	return CatalogCard{
-		ID:          strings.Clone(c.ID),
-		WorkID:      strings.Clone(c.WorkID),
-		Title:       strings.Clone(c.Title),
-		ContentKind: strings.Clone(c.ContentKind),
-		Year:        c.Year,
-		Area:        strings.Clone(c.Area),
-		Language:    strings.Clone(c.Language),
-		Genres:      cloneStringSlice(c.Genres),
-		Actors:      cloneStringSlice(c.Actors),
-		Directors:   cloneStringSlice(c.Directors),
-		PosterURL:   strings.Clone(c.PosterURL),
-		BackdropURL: strings.Clone(c.BackdropURL),
-		Remarks:     strings.Clone(c.Remarks),
-		Description: strings.Clone(c.Description),
-		HeatValue:   c.HeatValue,
-		Score:       strings.Clone(c.Score),
-		Playable:    c.Playable,
+	out := c
+	for _, s := range []*string{&out.ID, &out.WorkID, &out.Title, &out.ContentKind, &out.Area, &out.Language,
+		&out.PosterURL, &out.BackdropURL, &out.Remarks, &out.Description, &out.Score, &out.AvatarURL,
+		&out.AuthorID, &out.AuthorToken} {
+		*s = strings.Clone(*s)
 	}
+	out.Genres = cloneStringSlice(c.Genres)
+	out.Actors = cloneStringSlice(c.Actors)
+	out.Directors = cloneStringSlice(c.Directors)
+	return out
 }
 
 func cloneCatalogCards(in []CatalogCard) []CatalogCard {
@@ -112,6 +117,7 @@ func cloneHomeFeed(hf HomeFeed) HomeFeed {
 				Type:     strings.Clone(s.Type),
 				Title:    strings.Clone(s.Title),
 				Subtitle: strings.Clone(s.Subtitle),
+				More:     strings.Clone(s.More),
 				Cards:    cloneCatalogCards(s.Cards),
 			}
 		}
@@ -193,6 +199,13 @@ func cloneCalendarDays(in []CalendarDay) []CalendarDay {
 }
 
 func cloneWorkDetail(wd WorkDetail) WorkDetail {
+	var images []GalleryImage
+	for _, img := range wd.Images {
+		if url := strings.TrimSpace(img.URL); url != "" {
+			img.URL = strings.Clone(url)
+			images = append(images, img)
+		}
+	}
 	var vars []SeasonVariant
 	if wd.Variants != nil {
 		vars = make([]SeasonVariant, len(wd.Variants))
@@ -207,12 +220,28 @@ func cloneWorkDetail(wd WorkDetail) WorkDetail {
 	}
 	return WorkDetail{
 		Card:                cloneCatalogCard(wd.Card),
+		Images:              images,
 		Description:         strings.Clone(wd.Description),
 		CurrentEpisodeCount: wd.CurrentEpisodeCount,
 		TotalEpisodeCount:   wd.TotalEpisodeCount,
 		EpisodeProgressText: strings.Clone(wd.EpisodeProgressText),
 		Variants:            vars,
+		Social:              cloneNoteSocial(wd.Social),
 	}
+}
+
+func cloneNoteSocial(in *NoteSocial) *NoteSocial {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	for _, s := range []*string{&out.AuthorID, &out.AuthorName, &out.AuthorAvatar, &out.TimeText, &out.Location} {
+		*s = strings.Clone(*s)
+	}
+	out.Tags = cloneStringSlice(in.Tags)
+	out.AuthorToken = strings.Clone(in.AuthorToken)
+	out.AtUsers = cloneNoteUsers(in.AtUsers)
+	return &out
 }
 
 func cloneEpisodeItem(ep EpisodeItem) EpisodeItem {
@@ -255,6 +284,7 @@ func cloneLineOption(lo LineOption) LineOption {
 		Label:            strings.Clone(lo.Label),
 		URL:              strings.Clone(lo.URL),
 		URLKind:          strings.Clone(lo.URLKind),
+		BackupURLs:       cloneStringSlice(lo.BackupURLs),
 		ResolveRequired:  lo.ResolveRequired,
 		PreferenceWeight: lo.PreferenceWeight,
 		Quality:          strings.Clone(lo.Quality),

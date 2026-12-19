@@ -7,3 +7,5 @@ package media
 func systemProxyShape() string { return "n/a" }
 
 func mfDirectProxyCalls() uint64 { return 0 }
+
+func SyncLoopbackProxy() {}

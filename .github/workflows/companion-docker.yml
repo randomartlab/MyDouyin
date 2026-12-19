@@ -9,6 +9,7 @@ on:
     paths:
       - "Dockerfile"
       - "docker-compose.yml"
+      - "mygo.json"
       - "go.mod"
       - "go.sum"
       - "cmd/mydouyin-companion/**"

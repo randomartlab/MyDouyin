@@ -1,0 +1,91 @@
+name: Web Docker Image
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths:
+      - Dockerfile.web
+      - docker-compose.web.yml
+      - .dockerignore
+      - .github/workflows/web-docker.yml
+      - mygo.json
+      - go.mod
+      - go.sum
+      - cmd/mydouyin-web/**
+      - internal/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: web-docker-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type == 'branch' }}
+
+jobs:
+  docker:
+    name: Build & publish multi-arch mydouyin-web
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve web version
+        id: ver
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=$(jq -er .version mygo.json)" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Build a local image for smoke testing
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.web
+          build-args: WEB_VERSION=${{ steps.ver.outputs.version }}
+          platforms: linux/amd64
+          tags: mydouyin-web:smoke
+          load: true
+          cache-from: type=gha,scope=web
+      - name: Verify Compose and start the image before publishing
+        env:
+          WEB_VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          docker compose -f docker-compose.web.yml config --quiet
+          container=$(docker run --rm -d -e MYDOUYIN_WEB_ADDR=127.0.0.1:8080 mydouyin-web:smoke)
+          trap 'docker stop "$container"' EXIT
+          docker exec "$container" curl -fsS --retry 5 --retry-connrefused --retry-delay 1 http://127.0.0.1:8080/healthz | jq -e --arg version "$WEB_VERSION" '.ok and .version == $version'
+          docker exec "$container" curl -fsS http://127.0.0.1:8080/ | grep -F '/app.js'
+          docker exec "$container" curl -fsS http://127.0.0.1:8080/api/v1/modes | grep -q '"bili"'
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/metadata-action@v5
+        id: meta
+        with:
+          images: ghcr.io/margbug01/mydouyin-web
+          tags: |
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' || (startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-')) }}
+            type=ref,event=tag
+            type=semver,pattern={{version}}
+            type=sha,prefix=sha-
+          labels: |
+            org.opencontainers.image.source=https://github.com/margbug01/MyDouyin
+            org.opencontainers.image.title=mydouyin-web
+            org.opencontainers.image.licenses=Apache-2.0
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.web
+          build-args: WEB_VERSION=${{ steps.ver.outputs.version }}
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=web
+          cache-to: type=gha,mode=max,scope=web

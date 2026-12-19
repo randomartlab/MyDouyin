@@ -1,0 +1,71 @@
+.play-heading { margin-bottom: 1rem; }
+.play-heading h1 { flex: 1; margin: 0; font-size: clamp(1.1rem, 2vw, 1.5rem); overflow-wrap: anywhere; }
+.play-layout { display: flex; gap: 1.25rem; align-items: start; }
+.play-main { flex: 1; min-width: 0; }
+.play-stage {
+  position: relative;
+  overflow: hidden;
+  border-radius: 1rem;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  max-height: 72vh;
+  color: white;
+  background: #08090b;
+}
+.play-stage.vertical { aspect-ratio: 9 / 16; max-height: 68svh; }
+.play-stage > p { padding: 0 1rem; text-align: center; overflow-wrap: anywhere; }
+.play-stage video, .bullets { position: absolute; inset: 0; width: 100%; height: 100%; }
+.play-stage video { object-fit: contain; color-scheme: dark; }
+.media-start, .media-error { position: relative; z-index: 1; }
+.media-error:not(:empty) { background: #000c; border-radius: .5rem; padding: .75rem; }
+.media-error:empty { display: none; }
+.play-options, .play-actions { margin-top: .8rem; }
+.play-options label, .play-choices label { display: flex; gap: .5rem; align-items: center; color: var(--muted); font-size: .9rem; max-width: 100%; }
+.play-options select, .play-choices select { min-width: 0; max-width: 14rem; flex: 1; }
+.play-actions span { overflow-wrap: anywhere; flex: 1 1 12rem; }
+.play-choices { width: clamp(14rem, 24%, 20rem); }
+.play-choices h2 { margin: .8rem 0; font-size: 1rem; }
+.episode-list { position: relative; display: grid; gap: .5rem; max-height: 55vh; overflow-y: auto; padding: 4px; }
+.episode-list button { text-align: start; overflow-wrap: anywhere; }
+.play-info { margin: 1rem 0; color: var(--muted); white-space: pre-line; overflow-wrap: anywhere; }
+.play-info > summary { cursor: pointer; width: fit-content; padding: .4rem 0; color: var(--text); }
+.play-info > p { line-height: 1.8; }
+.comments ol { list-style: none; padding: 0; }
+.comments li { padding-block: 1rem; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.comments p { white-space: pre-wrap; margin-bottom: 0; }
+.comments small { margin-left: .75rem; }
+.comments blockquote { margin: .5rem 0 0 .5rem; padding-left: 1rem; border-left: 2px solid var(--line); }
+.comments textarea { display: block; width: 100%; margin-bottom: .5rem; }
+.bullets { pointer-events: none; overflow: hidden; font-size: clamp(.86rem, 1.6vw, 1.35rem); }
+.bullets span {
+  position: absolute;
+  left: 0;
+  width: max-content;
+  max-width: 100%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-weight: 700;
+  text-shadow: 1px 1px 2px black, -1px -1px 2px black;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .bullets span { width: 100%; animation: drift 7s linear forwards; }
+}
+@keyframes drift { from { transform: translateX(100%); } to { transform: translateX(-100%); } }
+.reader, .reader-tools, .reader-pager { max-width: 48rem; margin: 1rem auto; }
+.reader-tools select { flex: 1; min-width: 0; }
+.reader-pager { justify-content: space-between; }
+.reader.panel { padding: clamp(1rem, 4vw, 3rem); line-height: 2; font-family: 'Songti SC', 'Noto Serif CJK SC', serif; overflow-wrap: anywhere; }
+.reader img { max-width: 100%; }
+.reader h2 { font-size: 1.25em; }
+.reader p { margin: .8em 0; text-indent: 2em; }
+@media (max-width: 850px) {
+  .play-layout { flex-direction: column; align-items: stretch; }
+  .play-choices { width: 100%; }
+  .episode-list { grid-template-columns: repeat(auto-fill, minmax(min(7rem, 100%), 1fr)); max-height: 12rem; }
+  .play-stage { min-height: 11rem; }
+  .play-stage > p { max-height: 7rem; overflow-y: auto; }
+}

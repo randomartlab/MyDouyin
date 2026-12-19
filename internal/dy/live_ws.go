@@ -217,7 +217,7 @@ func (c *Client) LiveConnectWS(ctx context.Context, cfg LiveWSConfig, onMessages
 			return ck
 		}
 		if c != nil {
-			return c.liveAnonTTWID(callCtx, false)
+			return c.liveAnonTTWID(callCtx, "")
 		}
 		return ""
 	}

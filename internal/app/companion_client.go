@@ -1004,7 +1004,8 @@ func isPCAdditiveOrSettingsPath(rel string) bool {
 		"Douyin/live-follows.json",
 		"Douyin/fanqie/fanqie-shelf.json",
 		"Douyin/fanqie/fanqie-sources.json",
-		"Douyin/ximalaya-subs.json":
+		"Douyin/ximalaya-subs.json",
+		companionTVBoxStatePath:
 		return true
 	}
 	return false
@@ -1281,9 +1282,9 @@ func (a *app) importPCCompanionFilesWithCleanup(files []companion.File, ds pcCom
 			}
 			managed = append(managed, rel)
 			n++
-		case "Douyin/tvbox/tvbox-state.json":
+		case companionTVBoxStatePath:
 			dest := filepath.Join(profileDir, "tvbox", "tvbox-state.json")
-			if err := writePCTVBoxStatePreservingLocalEngine(dest, f.Data); err != nil {
+			if err := writePCSyncedTVBoxState(dest, f.Data); err != nil {
 				return n, managed, setProxy, setTTS, err
 			}
 			managed = append(managed, rel)
@@ -1353,6 +1354,10 @@ func (a *app) applyPCRemoteSettings(ds pcCompanionSettings, clearManagedProxy, c
 			if p := strings.TrimSpace(ds.FQTTS.Provider); p != "" {
 				a.fqTTS.provider = tts.NormalizeProvider(p)
 			}
+			if ds.FQTTS.FanqieToneID > 0 {
+				a.fqTTS.fanqieToneID = ds.FQTTS.FanqieToneID
+			}
+			a.fqTTS.fanqieStreamTTS = ds.FQTTS.FanqieStreamTTS
 			if u := strings.TrimSpace(ds.FQTTS.OpenAIBaseURL); u != "" {
 				a.fqTTS.openAIBaseURL = u
 			}
@@ -1398,6 +1403,8 @@ func (a *app) applyPCRemoteSettings(ds pcCompanionSettings, clearManagedProxy, c
 		setTTS = true
 	} else if clearManagedTTS {
 		a.fqTTS.provider = tts.ProviderSystem
+		a.fqTTS.fanqieToneID = fq.DefaultAudioToneID
+		a.fqTTS.fanqieStreamTTS = false
 		a.fqTTS.openAIBaseURL = ""
 		a.fqTTS.openAIModel = ""
 		a.fqTTS.openAIVoice = ""
@@ -1510,7 +1517,9 @@ func (a *app) clearPCTikTokCookies() {
 	}
 }
 
-func writePCTVBoxStatePreservingLocalEngine(dest string, raw []byte) error {
+// writePCSyncedTVBoxState writes a companion's TVBox state over dest, keeping
+// this PC's engine paths and the network-drive libraries only it has (#872).
+func writePCSyncedTVBoxState(dest string, raw []byte) error {
 	var incoming tvbox.State
 	if err := json.Unmarshal(raw, &incoming); err != nil {
 		return writeCompanionFileAtomic(dest, raw)
@@ -1521,6 +1530,7 @@ func writePCTVBoxStatePreservingLocalEngine(dest string, raw []byte) error {
 			incoming.CompanionDir = existing.CompanionDir
 			incoming.CompanionJavaPath = existing.CompanionJavaPath
 			incoming.CustomPlayerPath = existing.CustomPlayerPath
+			incoming.Libraries = tvbox.MergeLibraries(existing.Libraries, incoming.Libraries)
 		}
 	}
 	out, err := json.MarshalIndent(incoming, "", "  ")

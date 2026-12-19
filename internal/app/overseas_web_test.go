@@ -1,6 +1,7 @@
 package app
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -9,6 +10,31 @@ import (
 	"douyin/internal/dy"
 	"douyin/internal/tiktok"
 )
+
+func TestOverseasSessionFallback(t *testing.T) {
+	original := newOverseasSession
+	defer func() { newOverseasSession = original }()
+	attempts := 0
+	newOverseasSession = func(mygo.SessionOptions) (*mygo.Session, error) {
+		attempts++
+		return nil, errors.New("mygo: proxied session conflicts with WEBVIEW2_USER_DATA_FOLDER")
+	}
+	a := &app{}
+	for i, proxy := range []string{"http://127.0.0.1:7890", "http://127.0.0.1:7891"} {
+		if err := a.applyProxySetting(proxy); err != nil {
+			t.Fatal(err)
+		}
+		if opts, err := a.overseas.pageOptions(); err != nil || opts.Session != nil {
+			t.Fatalf("expected default page session, err=%v", err)
+		}
+		if s, err := a.overseasCookieSession(); err != nil || s != mygo.DefaultSession() {
+			t.Fatalf("expected default cookie session, err=%v", err)
+		}
+		if attempts != i+1 {
+			t.Fatalf("session attempts = %d, want %d", attempts, i+1)
+		}
+	}
+}
 
 func TestOverseasSessionSwitch(t *testing.T) {
 	dir := t.TempDir()
@@ -95,7 +121,13 @@ func TestOverseasSessionSwitch(t *testing.T) {
 	ytCookie.Value = "verified"
 	setOverseasCookie(proxySession.Cookies, ytCookie)
 	a.ttWeb.layout, a.ttWeb.login = true, true
+	destroyed := false
+	a.ytWeb.a = a
+	a.ytWeb.v = &ytSigningView{Destroy: func() { destroyed = true }}
 	apply("socks5://127.0.0.1:7890", proxySession)
+	if !destroyed || a.ytWeb.v != nil {
+		t.Fatal("proxy change retained the YouTube signing view")
+	}
 	if a.ttWeb.layout || a.ttWeb.login || webSignIn() != "SAPISID=verified" {
 		t.Fatal("proxy change retained old dialog or lost active sign-in")
 	}
@@ -117,4 +149,28 @@ func TestOverseasSessionSwitch(t *testing.T) {
 	if len(jar) != 0 || webSignIn() != "" {
 		t.Fatal("signed-out cookies resurrected")
 	}
+
+	apply("", nil)
+	readJar := overseasCookies
+	attempts := 0
+	overseasCookies = func(s *mygo.Session, site string) ([]mygo.Cookie, error) {
+		if s == proxySession {
+			attempts++
+			return nil, errors.New(`mygo: session "overseas": mygo: proxied session conflicts with WEBVIEW2_USER_DATA_FOLDER`)
+		}
+		return readJar(s, site)
+	}
+	if err := a.applyProxySetting(httpURL); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if s, err := a.overseasCookieSession(); err != nil || s != mygo.DefaultSession() {
+			t.Fatalf("lazy store failure did not fall back to default session: %v", err)
+		}
+	}
+	if attempts != 1 || bridge.upstream.Load() != nil {
+		t.Fatal("failed store was retried or left proxy forwarding enabled")
+	}
+	overseasCookies = readJar
+	apply("http://127.0.0.1:7891", proxySession)
 }

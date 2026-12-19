@@ -15,6 +15,7 @@ import (
 
 	"douyin/internal/fq"
 	"douyin/internal/hg"
+	"douyin/internal/hub"
 )
 
 const (
@@ -92,7 +93,7 @@ func (a *app) fqListW(c *ui.Context) float32 {
 	if a.fqBeside() {
 		return w
 	}
-	return w - contentLeft
+	return w - a.pageLeft()
 }
 
 // fqQuery is MyFanqie's search text: the side pane's own while it is beside,
@@ -124,6 +125,11 @@ var fqRoots = []struct {
 // the dock and the window's top bar.
 func (a *app) fqView(c *ui.Context) {
 	f := a.ensureFQ()
+	if f.svc == nil && f.err == "" {
+		// Reentrant frame pumped while ensureFQ is still initializing svc.
+		ui.Box(c.Key("fq-root")).Fill().Background(pal.bg)
+		return
+	}
 	a.fqEnsureActiveLoaded()
 
 	beside := a.fqBeside()
@@ -143,7 +149,7 @@ func (a *app) fqView(c *ui.Context) {
 			} else {
 				a.fqTopBar(c, f)
 			}
-			ui.Column(c.Key("fq-main-body")).Grow(1).MinHeight(0).PaddingStart(onOff(beside, 0, contentLeft)).Children(func() {
+			ui.Column(c.Key("fq-main-body")).Grow(1).MinHeight(0).PaddingStart(onOff(beside, 0, a.pageLeft())).Children(func() {
 				if f.err != "" && f.svc == nil {
 					ui.Column(c.Key("fq-init-err")).Fill().Center().Padding(24).Children(func() {
 						a.fqErrorBanner(c, "init", f.err, func() {
@@ -294,7 +300,8 @@ func (a *app) fqSearchList(c *ui.Context) {
 	}
 	query := a.fqQuery()
 	q := strings.TrimSpace(*query)
-	hasRecent := len(a.hub.Searches(1)) > 0
+	history := a.searchHistory(hub.Fanqie)
+	hasRecent := len(history.Searches(1)) > 0
 	if q == "" && !hasRecent {
 		return
 	}
@@ -308,7 +315,7 @@ func (a *app) fqSearchList(c *ui.Context) {
 	ui.Column(c.Key("fq-sug-list")).Absolute().Top(top).Left(left).Width(width).Padding(8, 6).Radius(10).
 		Background(pal.popover).Border(1, pal.popoverBd).Shadow(0, 10, 30, -6, pal.cardShadow).ZIndex(60).Children(func() {
 		if q == "" {
-			a.hubRecentRows(c, func(w string) {
+			a.hubRecentRows(c, history, func(w string) {
 				*query = w
 				a.fqSearch(w)
 			})
@@ -830,6 +837,7 @@ func (a *app) fqRankedBookList(
 		}
 		return fmt.Sprintf("rk:%s:%d:%d", key, cols, row)
 	}
+	loadOnListEnd(listState, len(items) > 0 && hasMore && !loading && errMsg == "", onMore)
 	ui.List(c.Key("fq-rank-list:"+key), listState, total, func(row int) {
 		if row == nRows {
 			a.fqListFooter(c, "rk:"+key, loading, loaded, len(items), hasMore, errMsg, "暂无榜单数据", onMore, onRetry)
@@ -1032,10 +1040,12 @@ func (a *app) fqSearchView(c *ui.Context, f *fqApp, st *fqSearchState) {
 		return fmt.Sprintf("sr:%d:%d", cols, row)
 	}
 	showSourceBadge := len(customs) > 0
+	onMore := func() { a.fqLoadSearch(st, false) }
+	loadOnListEnd(&l.list, len(l.items) > 0 && l.hasMore && !l.loading && l.err == "", onMore)
 	ui.List(c.Key("fq-search-list:"+st.sourceFilter), &l.list, total, func(row int) {
 		if row == nRows {
 			a.fqListFooter(c, "search", l.loading, l.loaded, len(l.items), l.hasMore, l.err, "没有找到相关小说",
-				func() { a.fqLoadSearch(st, false) },
+				onMore,
 				func() { a.fqLoadSearch(st, len(l.items) == 0) })
 			return
 		}
@@ -1406,6 +1416,7 @@ func (a *app) fqBookGrid(c *ui.Context, f *fqApp, key string, l *fqBookList, emp
 		}
 		return fmt.Sprintf("bg:%s:%d:%d", key, cols, row)
 	}
+	loadOnListEnd(&l.list, len(l.items) > 0 && l.hasMore && !l.loading && l.err == "", onMore)
 	ui.List(c.Key("fq-grid:"+key), &l.list, total, func(row int) {
 		if row == nCardRows {
 			a.fqListFooter(c, key, l.loading, l.loaded, len(l.items), l.hasMore, l.err, emptyText, onMore, onRetry)
@@ -1572,8 +1583,16 @@ func fqCoverPlaceholder(c *ui.Context, title string) {
 	})
 }
 
+func loadOnListEnd(list *ui.ListState, enabled bool, more func()) {
+	list.NearEnd = 2
+	list.EndReached = nil
+	if enabled && more != nil {
+		list.EndReached = func(int) { more() }
+	}
+}
+
 func (a *app) fqListFooter(c *ui.Context, key string, loading, loaded bool, count int, hasMore bool, errMsg, emptyText string, onMore, onRetry func()) {
-	ui.Column(c.Key("fq-foot:"+key)).Padding(16, 16, 32, 16).AlignItems(ui.Center).Gap(8).Children(func() {
+	foot := ui.Column(c.Key("fq-foot:"+key)).Padding(16, 16, 32, 16).AlignItems(ui.Center).Gap(8).Children(func() {
 		if errMsg != "" {
 			a.fqErrorBanner(c, key, errMsg, onRetry)
 			return
@@ -1591,6 +1610,9 @@ func (a *app) fqListFooter(c *ui.Context, key string, loading, loaded bool, coun
 			ui.Text(c, tl("没有更多了")).FontSize(12).TextColor(pal.faint)
 		}
 	})
+	if onMore != nil {
+		a.footPager("fq:"+key).load(c, foot, count, hasMore && !loading && errMsg == "", onMore)
+	}
 }
 
 func (a *app) fqErrorBanner(c *ui.Context, key, msg string, onRetry func()) {
@@ -1660,7 +1682,25 @@ func (a *app) fqSettingsSection(
 	seg func(string, string, string, []string, func(string)),
 	disclosure func(key, title, note, pill string, pillOK bool, open *bool, body func()),
 ) {
+	choose := func(key, label, current string, choices []fqChoice, pick func(string)) {
+		labels := make([]string, len(choices))
+		selected := choices[0].label
+		for i, option := range choices {
+			labels[i] = option.label
+			if option.value == current {
+				selected = option.label
+			}
+		}
+		seg(key, label, selected, labels, func(picked string) {
+			if i := slices.Index(labels, picked); i >= 0 {
+				pick(choices[i].value)
+			}
+		})
+	}
 	group("番茄小说", func() {
+		row("正文字体", "跟随界面或使用本机中文字体", func() {
+			choose("fqReaderFont", "正文字体", a.fqReaderFont, fqReaderFonts, func(v string) { a.fqReaderFont = v })
+		})
 		row("默认字号", "小说正文阅读字号（13～32 px）", func() {
 			v := float64(a.fqFontSizeValue())
 			ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
@@ -1689,52 +1729,16 @@ func (a *app) fqSettingsSection(
 			})
 		})
 		row("阅读纸张主题", "阅读器背景与配色方案", func() {
-			labels := make([]string, len(fqPaperThemes))
-			cur := fqPaperThemes[0].label
-			curVal := a.fqPaperThemeValue()
-			for i, pt := range fqPaperThemes {
-				labels[i] = pt.label
-				if pt.value == curVal {
-					cur = pt.label
-				}
-			}
-			seg("fqPaperTheme", "阅读纸张主题选择", cur, labels, func(picked string) {
-				if idx := slices.Index(labels, picked); idx >= 0 {
-					a.fqPaperTheme = fqPaperThemes[idx].value
-				}
-			})
+			choose("fqPaperTheme", "阅读纸张主题选择", a.fqPaperThemeValue(), fqPaperThemes, func(v string) { a.fqPaperTheme = v })
 		})
 		row("翻页模式", "正文阅读时的浏览方式", func() {
-			labels := make([]string, len(fqPageModes))
-			cur := fqPageModes[0].label
-			curVal := a.fqPageModeValue()
-			for i, pm := range fqPageModes {
-				labels[i] = pm.label
-				if pm.value == curVal {
-					cur = pm.label
-				}
-			}
-			seg("fqPageMode", "翻页模式选择", cur, labels, func(picked string) {
-				if idx := slices.Index(labels, picked); idx >= 0 {
-					a.fqReaderSetPageMode(fqPageModes[idx].value)
-				}
-			})
+			choose("fqPageMode", "翻页模式选择", a.fqPageModeValue(), fqPageModes, a.fqReaderSetPageMode)
+		})
+		row("翻页动画", "单页翻页和双页阅读时生效", func() {
+			choose("fqPageAnimation", "翻页动画", a.fqPageAnimation, fqPageAnimations, func(v string) { a.fqPageAnimation = v })
 		})
 		row("点击翻页", "翻页或双页模式下点击正文与左右滑动翻页（开启时停用正文划词）", func() {
-			labels := make([]string, len(fqTapTurnModes))
-			cur := fqTapTurnModes[0].label
-			curVal := a.fqTapTurnValue()
-			for i, tm := range fqTapTurnModes {
-				labels[i] = tm.label
-				if tm.value == curVal {
-					cur = tm.label
-				}
-			}
-			seg("fqTapTurn", "点击翻页选择", cur, labels, func(picked string) {
-				if idx := slices.Index(labels, picked); idx >= 0 {
-					a.fqSetTapTurn(fqTapTurnModes[idx].value)
-				}
-			})
+			choose("fqTapTurn", "点击翻页选择", a.fqTapTurnValue(), fqTapTurnModes, a.fqSetTapTurn)
 		})
 		cacheNote := "目录与已解锁章节的本地 LRU 缓存上限，设为关闭则不写入磁盘"
 		if a.fq != nil && a.fq.svc != nil {

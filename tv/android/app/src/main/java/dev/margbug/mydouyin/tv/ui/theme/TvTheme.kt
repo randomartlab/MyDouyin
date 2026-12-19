@@ -16,6 +16,12 @@ import androidx.tv.material3.darkColorScheme
 import androidx.tv.material3.lightColorScheme
 import dev.margbug.mydouyin.tv.core.Mode
 import dev.margbug.mydouyin.tv.core.ModeInfo
+import dev.margbug.mydouyin.tv.ui.designsystem.BlackHoleDarkTokens
+import dev.margbug.mydouyin.tv.ui.designsystem.LocalMyDouyinColors
+import dev.margbug.mydouyin.tv.ui.designsystem.LocalOnAccent
+import dev.margbug.mydouyin.tv.ui.designsystem.PorcelainLightTokens
+import dev.margbug.mydouyin.tv.ui.designsystem.modeAccentFor
+import dev.margbug.mydouyin.tv.ui.designsystem.onModeAccentInkFor
 
 /** User-selectable app appearance mode (#561); dark stays default for TV dark-room viewing. */
 enum class AppThemeMode(val id: String, val label: String) {
@@ -89,17 +95,17 @@ data class TvPalette(
 
 val DarkTvPalette = TvPalette(
     isDark = true,
-    ground = Color.Black,
-    surface = Color(0xFF111114),
-    surfaceHigh = Color(0xFF1C1C21),
-    text = Color(0xFFF5F5F7),
-    textDim = Color(0xFFA1A1AA),
-    textFaint = Color(0xFF71717A),
-    danger = Color(0xFFFF453A),
-    ok = Color(0xFF30D158),
-    border = Color(0x22FFFFFF),
+    ground = BlackHoleDarkTokens.canvas,
+    surface = BlackHoleDarkTokens.surface,
+    surfaceHigh = BlackHoleDarkTokens.surfaceElevated,
+    text = BlackHoleDarkTokens.textPrimary,
+    textDim = BlackHoleDarkTokens.textSecondary,
+    textFaint = BlackHoleDarkTokens.textTertiary,
+    danger = BlackHoleDarkTokens.danger,
+    ok = BlackHoleDarkTokens.positive,
+    border = BlackHoleDarkTokens.hairline,
     focusRing = Color.White,
-    focusFill = Color(0xFF4E4E5E),
+    focusFill = Color(0xFF555566),
     focusText = Color.White,
     focusPillFill = Color(0xFFF5F5F7),
     focusPillText = Color(0xFF0B0B0E),
@@ -108,7 +114,7 @@ val DarkTvPalette = TvPalette(
     keycapBg = Color(0x33FFFFFF),
     railGradientExpanded = listOf(Color(0xF7000000), Color(0xF0000000), Color(0xCC000000)),
     railGradientCollapsed = listOf(Color(0xCC000000), Color.Transparent),
-    readerPaper = Color(0xFF15140F),
+    readerPaper = Color(0xFF12110E),
     readerInk = Color(0xFFD9D3C3),
     readerInkDim = Color(0xFF8A8577),
     readerNotice = Color(0xFFE0A050),
@@ -116,25 +122,25 @@ val DarkTvPalette = TvPalette(
 
 val LightTvPalette = TvPalette(
     isDark = false,
-    ground = Color(0xFFF4F5F7),
-    surface = Color(0xFFFFFFFF),
-    surfaceHigh = Color(0xFFEAEDF2),
-    text = Color(0xFF121318),
-    textDim = Color(0xFF4B505C),
-    textFaint = Color(0xFF6B7280),
-    danger = Color(0xFFD92D20),
-    ok = Color(0xFF15803D),
-    border = Color(0x1F121318),
-    focusRing = Color(0xFF121318),
+    ground = PorcelainLightTokens.canvas,
+    surface = PorcelainLightTokens.surface,
+    surfaceHigh = PorcelainLightTokens.surfaceElevated,
+    text = PorcelainLightTokens.textPrimary,
+    textDim = PorcelainLightTokens.textSecondary,
+    textFaint = PorcelainLightTokens.textTertiary,
+    danger = PorcelainLightTokens.danger,
+    ok = PorcelainLightTokens.positive,
+    border = PorcelainLightTokens.hairlineStrong,
+    focusRing = Color(0xFF11141E),
     focusFill = Color(0xFF9BA5B6),
-    focusText = Color(0xFF121318),
-    focusPillFill = Color(0xFF121318),
-    focusPillText = Color(0xFFF5F5F7),
+    focusText = Color(0xFF11141E),
+    focusPillFill = Color(0xFF11141E),
+    focusPillText = Color(0xFFF5F7FB),
     focusInnerScrim = Color(0xCCFFFFFF),
-    scrim = Color(0x88000000),
-    keycapBg = Color(0x1A121318),
-    railGradientExpanded = listOf(Color(0xFCFFFFFF), Color(0xF5F4F5F7), Color(0xE0F4F5F7)),
-    railGradientCollapsed = listOf(Color(0xE6F4F5F7), Color.Transparent),
+    scrim = PorcelainLightTokens.scrim,
+    keycapBg = Color(0x1A11141E),
+    railGradientExpanded = listOf(Color(0xFCFFFFFF), Color(0xF5F5F7FB), Color(0xE0F5F7FB)),
+    railGradientCollapsed = listOf(Color(0xE6F5F7FB), Color.Transparent),
     readerPaper = Color(0xFFF7F4EC),
     readerInk = Color(0xFF22201B),
     readerInkDim = Color(0xFF6B6559),
@@ -174,7 +180,13 @@ object TvColors {
 val LocalAccent = staticCompositionLocalOf { Color(Mode.TVBOX.fallbackAccent) }
 
 fun accentOf(mode: Mode, info: ModeInfo?): Color =
-    info?.accentColor?.let(::parseHex) ?: Color(mode.fallbackAccent)
+    accentOf(mode, info, darkTheme = true)
+
+fun accentOf(mode: Mode, info: ModeInfo?, darkTheme: Boolean): Color =
+    modeAccentFor(mode, info, darkTheme)
+
+fun onAccentInkOf(mode: Mode, darkTheme: Boolean): Color =
+    onModeAccentInkFor(mode, darkTheme)
 
 fun parseHex(hex: String): Color? {
     val h = hex.trim().removePrefix("#")
@@ -203,12 +215,18 @@ private val TvType = Typography(
 )
 
 @Composable
-fun MyDouyinTvTheme(accent: Color, darkTheme: Boolean = true, content: @Composable () -> Unit) {
+fun MyDouyinTvTheme(
+    accent: Color,
+    darkTheme: Boolean = true,
+    onAccent: Color = Color.White,
+    content: @Composable () -> Unit,
+) {
     val palette = if (darkTheme) DarkTvPalette else LightTvPalette
+    val tokens = if (darkTheme) BlackHoleDarkTokens else PorcelainLightTokens
     val colorScheme = if (darkTheme) {
         darkColorScheme(
             primary = accent,
-            onPrimary = Color.White,
+            onPrimary = onAccent,
             background = palette.ground,
             onBackground = palette.text,
             surface = palette.surface,
@@ -220,7 +238,7 @@ fun MyDouyinTvTheme(accent: Color, darkTheme: Boolean = true, content: @Composab
     } else {
         lightColorScheme(
             primary = accent,
-            onPrimary = Color.White,
+            onPrimary = onAccent,
             background = palette.ground,
             onBackground = palette.text,
             surface = palette.surface,
@@ -236,6 +254,8 @@ fun MyDouyinTvTheme(accent: Color, darkTheme: Boolean = true, content: @Composab
     ) {
         CompositionLocalProvider(
             LocalAccent provides accent,
+            LocalOnAccent provides onAccent,
+            LocalMyDouyinColors provides tokens,
             LocalTvPalette provides palette,
             content = content,
         )

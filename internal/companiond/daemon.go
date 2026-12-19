@@ -20,12 +20,13 @@ import (
 	"douyin/internal/hub"
 	"douyin/internal/netproxy"
 	"douyin/internal/plugin"
+	"douyin/internal/tvbox"
 )
 
-const (
-	// Version is the companion daemon release version (overridable via ldflags or Config.Version).
-	Version = "0.3.0"
+// Version is the companion daemon release version (overridable via ldflags or Config.Version).
+var Version = "0.3.0"
 
+const (
 	// DefaultCompanionPort is the TCP port paired Android TV devices connect to.
 	DefaultCompanionPort = companion.DefaultPort
 
@@ -130,8 +131,9 @@ type Server struct {
 	accounts    *accountManager
 	comp        *companion.Server
 
-	adminLn  net.Listener
-	adminSrv *http.Server
+	television *iptv
+	adminLn    net.Listener
+	adminSrv   *http.Server
 
 	pairMu        sync.Mutex
 	pairCode      string
@@ -171,6 +173,10 @@ func New(cfg Config) (*Server, error) {
 		return nil, err
 	}
 
+	tv, err := newIPTV(dataDir)
+	if err != nil {
+		return nil, err
+	}
 	settingsPath := filepath.Join(dataDir, "Douyin", "settings.json")
 	settings, err := openSettingsStore(settingsPath, defName)
 	if err != nil {
@@ -213,7 +219,9 @@ func New(cfg Config) (*Server, error) {
 	tvb := newTVBoxManager(dataDir, settings.ProxyURL())
 	accts := newAccountManagerWithPlugins(dataDir, outboundHTTP, cfg.endpoints, reg)
 
+	tv.ctx, tv.cancel = context.WithCancel(context.Background())
 	s := &Server{
+		television:     tv,
 		cfg:            cfg,
 		dataDir:        dataDir,
 		version:        ver,
@@ -371,6 +379,9 @@ func pickFreeTCPPort() (int, error) {
 // Close shuts down the Admin HTTP server, Companion server, TVBox JVM engine,
 // and flushes the watch history log to disk.
 func (s *Server) Close() error {
+	if s.television != nil {
+		s.television.close()
+	}
 	var firstErr error
 	if s.adminSrv != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -515,6 +526,16 @@ func (s *Server) exportCompanionFiles(_ context.Context, parts []string) (compan
 		raw, err := os.ReadFile(filepath.Join(s.dataDir, filepath.FromSlash(rel)))
 		if err != nil || len(raw) == 0 {
 			return
+		}
+		if rel == "Douyin/tvbox/tvbox-state.json" {
+			state, extra, err := tvbox.PortableState(filepath.Join(s.dataDir, "Douyin", "tvbox"), raw)
+			if err != nil {
+				return
+			}
+			raw = state
+			for _, f := range extra {
+				out.Files = append(out.Files, companion.File{Path: "Douyin/tvbox/" + f.Path, Data: f.Data})
+			}
 		}
 		seen[rel] = struct{}{}
 		out.Files = append(out.Files, companion.File{

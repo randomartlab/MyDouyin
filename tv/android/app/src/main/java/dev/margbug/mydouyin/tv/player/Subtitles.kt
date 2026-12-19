@@ -3,6 +3,9 @@ package dev.margbug.mydouyin.tv.player
 /** One timed caption; a bilingual cue carries one line per language, primary first. */
 data class Cue(val startMs: Long, val endMs: Long, val lines: List<String>)
 
+/** What a compact subtitle pill shows: the primary line, and the translation under it when there is one. */
+data class SubtitleDisplayCue(val primary: String, val secondary: String?)
+
 /** Parses WebVTT and SRT (the core serves either, contract §6 `/api/v1/subtitle`). */
 object SubtitleParser {
     private val TIMING = Regex("""((?:\d+:)?\d{1,2}:\d{2}[.,]\d{1,3})\s*-->\s*((?:\d+:)?\d{1,2}:\d{2}[.,]\d{1,3})""")
@@ -54,6 +57,14 @@ class CueTrack(private val cues: List<Cue>, private val bilingual: Boolean) {
             scanned++
         }
         return out
+    }
+
+    /** A mono caption keeps its line breaks. Only bilingual tracks have a translation. */
+    fun displayAt(positionMs: Long, showBoth: Boolean): SubtitleDisplayCue? {
+        val lines = linesAt(positionMs, showBoth)
+        if (lines.isEmpty()) return null
+        if (!bilingual || !showBoth) return SubtitleDisplayCue(lines.joinToString("\n"), null)
+        return SubtitleDisplayCue(lines.first(), lines.drop(1).joinToString(" ").ifEmpty { null })
     }
 
     val all: List<Cue> get() = cues

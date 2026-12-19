@@ -112,7 +112,12 @@ func TestShortcutGlobalPlayPause(t *testing.T) {
 	p := stub("推荐", 1)
 	ready(t, p.list[0])
 	a := withRoots(&app{pages: []*page{p}, globalKeys: host})
+	stubOfflineServices(a)
 	a.loadSettings(file)
+	t.Cleanup(func() {
+		a.hgClose()
+		a.settingsSave.cancel()
+	})
 
 	if a.bound(actGlobalPlay).name != "未设置" || len(host.callbacks) != 0 {
 		t.Fatalf("expected 全局播放 / 暂停 unbound by default: bound=%q registered=%d", a.bound(actGlobalPlay).name, len(host.callbacks))

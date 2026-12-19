@@ -9,10 +9,11 @@ import (
 	"image/png"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // A picture loads once however often it is asked for, a failed one is not
-// asked for again, and past keepPictures those not shown in a frame go.
+// asked for again, and a full cache keeps recent pictures ahead of older ones.
 func TestImages(t *testing.T) {
 	t.Parallel()
 	var buf bytes.Buffer
@@ -48,10 +49,12 @@ func TestImages(t *testing.T) {
 		im.get(fmt.Sprint("k", i))
 		settle(1)
 	}
-	im.sweep()  // the frame that showed them all
-	im.get("a") // the next frame shows only a
+	im.get("a")
 	im.sweep()
-	if len(im.m) != 1 || im.m["a"] == nil {
+	im.get("a")
+	im.get("k0")
+	im.sweep()
+	if len(im.m) != keepPictures || im.m["a"] == nil || im.m["bad"] != nil {
 		t.Fatalf("after sweeping %d pictures", len(im.m))
 	}
 	var none *images
@@ -59,6 +62,106 @@ func TestImages(t *testing.T) {
 		t.Fatal("a nil images had a picture")
 	}
 	none.sweep()
+}
+
+func TestFeedCoversSurvivePlaybackAndTabSwitch(t *testing.T) {
+	const perTab = 20
+	a := withRoots(&app{pages: []*page{stub("推荐", 1)}, posted: make(chan func(), 64)})
+	a.initFeedImages()
+	raw := makeJPEG(640, 480)
+	var fetches atomic.Int32
+	a.img.fetch = func(string) ([]byte, error) { fetches.Add(1); return raw, nil }
+	a.follow, a.friends = stub("关注", perTab), stub("朋友", perTab)
+	for _, p := range []*page{a.follow, a.friends} {
+		p.grid = true
+		for i, s := range p.list {
+			s.v.ID = fmt.Sprintf("%s%d", p.title, i)
+			s.v.Desc, s.v.Cover = s.v.ID, "https://p3-pc-sign.douyinpic.com/"+s.v.ID+".webp"
+		}
+	}
+	tt := newTesterSized(a, 2000, 1680)
+	show := func(p *page) {
+		t.Helper()
+		a.root(p)
+		tt.Frame()
+		waitUntil(t, a, tt, p.title, func() bool {
+			for _, s := range p.list {
+				if pic := a.img.m[s.v.Cover]; pic == nil || pic.bmp == nil {
+					return false
+				}
+			}
+			return true
+		})
+	}
+	check := func(p *page) {
+		t.Helper()
+		tt.Frame()
+		for _, s := range p.list {
+			if a.img.getSized(s.v.Cover, coverEdge) == nil {
+				t.Fatalf("%s cover missing on return to %s", s.v.ID, p.title)
+			}
+		}
+	}
+	show(a.follow)
+	if err := tt.Click("关注0"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !a.follow.playing {
+		t.Fatal("card did not open")
+	}
+	a.back()
+	check(a.follow)
+	show(a.friends)
+	a.root(a.follow)
+	check(a.follow)
+	a.root(a.friends)
+	check(a.friends)
+	if got := fetches.Load(); got != 2*perTab {
+		t.Fatalf("%d fetches for %d covers", got, 2*perTab)
+	}
+}
+
+func TestFeedCoverSignedURL(t *testing.T) {
+	const base = "https://p3-pc-sign.douyinpic.com/tos-cn/item~tplv-cover.webp?"
+	const expired = base + "x-expires=0&x-signature=expired&l=0"
+	const first = base + "x-expires=1&x-signature=old&l=1"
+	const next = "https://p9-pc-sign.douyinpic.com/tos-cn/item~tplv-cover.webp?x-expires=2&x-signature=new&l=2"
+	a := &app{cacheDir: t.TempDir(), posted: make(chan func(), 4)}
+	a.initFeedImages()
+	var fetches atomic.Int32
+	raw := makeJPEG(320, 240)
+	a.img.fetch = func(u string) ([]byte, error) {
+		fetches.Add(1)
+		if u == expired {
+			return nil, errors.New("expired")
+		}
+		if u != first {
+			return nil, errors.New("unexpected cover URL")
+		}
+		return raw, nil
+	}
+	load := func(u string) {
+		t.Helper()
+		a.img.getSized(u, coverEdge)
+		select {
+		case fn := <-a.posted:
+			fn()
+		case <-time.After(3 * time.Second):
+			t.Fatal("cover did not load")
+		}
+	}
+	load(expired)
+	load(first)
+	if a.img.getSized(next, coverEdge) == nil {
+		t.Fatal("renewed signature missed the memory cache")
+	}
+	waitCoverFile(t, coverCacheFile(a.coverCacheDir(), douyinCoverKey(first), coverEdge))
+	a.img.clear()
+	load(next)
+	if a.img.getSized(next, coverEdge) == nil || fetches.Load() != 2 {
+		t.Fatal("renewed signature missed the disk cache")
+	}
 }
 
 func TestAnimatedWebPShowsFirstFrame(t *testing.T) {

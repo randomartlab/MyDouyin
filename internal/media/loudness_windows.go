@@ -40,16 +40,20 @@ func (l *Live) SetLoudnessMeta(meta LoudnessMeta) {
 	vp.SetVolume(vol)
 }
 
-// volumeLocked returns the user's volume, levelled when levelling is on,
-// for the caller to hand the engine once mu is unlocked (Live). It gives the
-// split sound its volume and starts or stops the meter to match.
+// volumeLocked returns the user's volume up to 1, levelled when levelling
+// is on, for the caller to hand the engine once mu is unlocked (Live). It
+// gives the split sound its volume, and its boost the rest over 1 (#922):
+// Media Foundation's own sound stops at 1. It starts or stops the meter.
 func (l *Live) volumeLocked() float64 {
-	l.appliedVol = l.leveler.EffectiveVolume(l.userVol, l.normEnabled)
-	engVol := min(1, l.appliedVol)
-	l.lastEffVol.Store(math.Float64bits(engVol))
+	l.appliedVol = l.leveler.EffectiveVolume(min(l.userVol, 1), l.normEnabled)
+	l.boost.Set(l.userVol)
+	engVol := l.appliedVol
+	metered := engVol // what the session's meter hears the source through
 	if l.split != nil && l.split.p != nil {
 		l.split.p.SetVolume(l.splitVolumeLocked())
+		metered *= l.boost.load()
 	}
+	l.lastEffVol.Store(math.Float64bits(metered))
 	l.syncMeterLocked()
 	return engVol
 }
@@ -67,7 +71,7 @@ func (l *Live) splitVolumeLocked() float64 {
 // the meter moved the leveler to, for the engine, once it moved 0.1 dB or
 // more; -1 otherwise.
 func (l *Live) levelLocked() float64 {
-	v := l.leveler.EffectiveVolume(l.userVol, true)
+	v := l.leveler.EffectiveVolume(min(l.userVol, 1), true)
 	if v != l.appliedVol && (v == 0 || l.appliedVol == 0 || math.Abs(linearToDB(v/l.appliedVol)) >= 0.1) {
 		return l.volumeLocked()
 	}
@@ -80,8 +84,9 @@ func (l *Live) syncMeterLocked() {
 	want := l.normEnabled && !l.paused && !l.muted && !l.closed && !l.meta.Valid
 	switch {
 	case want && l.meterStop == nil:
-		l.meterStop = make(chan struct{})
-		go l.runMeter(l.meterStop)
+		stop := make(chan struct{})
+		l.meterStop = stop
+		playback.jobs.Go(func() { l.runMeter(stop) })
 	case !want && l.meterStop != nil:
 		close(l.meterStop)
 		l.meterStop = nil

@@ -46,6 +46,23 @@ MyDouyin organizes its ten built-in modes into six content groups (installed plu
 - **Global AI subtitles**: Connect a local `whisper-server` or OpenAI-compatible transcription API (such as `whisper-large-v3-turbo` or `FunAudioLLM/SenseVoiceSmall`) to generate live captions and optional bilingual subtitles for videos without native captions.
 - **Custom download folder and WebDAV backup**: Change the download folder under **Settings > General > Download location** or the download panel; back up settings, Fanqie shelf/bookmarks, and custom sources via **Settings > WebDAV Backup** (machine-specific download paths stay excluded).
 
+#### Local AI subtitles on Windows x64
+
+In settings, open **Danmaku & AI Subtitles > AI live subtitle settings**, select **Local model** for transcription, choose a Whisper model, and click **Download model**. You can also open these settings from the player's **Set up AI subtitles…** action. Selecting a model, enabling GPU acceleration, or starting playback does not download files. To reuse existing weights, place them in the **Model download folder**. The app checks file size and verifies SHA-256 before loading. Matching weights only require a runtime download.
+
+| Task | Model | Approximate model file size |
+| --- | --- | --- |
+| Transcription | Whisper Tiny / Base / Small / Medium | 78 MB / 148 MB / 488 MB / 1.53 GB |
+| Translation | Qwen2.5 0.5B / 1.5B, Q4_K_M | 491 MB / 1.12 GB |
+
+Transcription and translation can each use a local model or an API. For fully offline subtitle processing, select **Local translation** or **Transcribe only, no translation**. The default **Built-in free translation** still uses the network. Video playback requests are separate. Local transcription does not send audio or reuse the saved transcription API key.
+
+The **Model download folder** supplies existing weights and receives new downloads. Changing or resetting it does not move or delete files. Runtime files stay in `%APPDATA%\Douyin\ai-subtitles\runtime`. Settings backups exclude API keys and the machine's model path. Weights come from the [Whisper GGML repository](https://huggingface.co/ggerganov/whisper.cpp) and [Qwen GGUF repositories](https://huggingface.co/Qwen). Runtimes come from [whisper.cpp](https://github.com/ggml-org/whisper.cpp), [Whisper.net](https://github.com/sandrohanea/whisper.net), and [llama.cpp](https://github.com/ggml-org/llama.cpp). Failed downloads remove incomplete temporary files. Retrying reuses verified complete files.
+
+**GPU acceleration** uses a Vulkan device when available. Missing runtime files or initialization failures fall back to CPU and display a warning with the subtitles. Use the model's download or repair button to install GPU components, then run **Test setup** to check the actual device. Larger models on CPU may fall behind playback; choose a smaller model or use GPU acceleration. **Keep models loaded** retains models until the subtitle session ends, reducing repeated loads while occupying RAM or VRAM. Turning off AI subtitles, changing videos, or exiting ends the session and releases its models.
+
+Local inference currently excludes Windows ARM64, macOS, Linux, and Android. The existing desktop API mode remains available. Recognition works in audio chunks, so initial loading and live playback have a delay. If subtitles stop, inspect the `aisub:` entries in `%APPDATA%\Douyin\logs\app.log` for chunk read times, recognition times, and the actual device. These entries do not contain recognized text.
+
 ### Windows D3D11 compatibility rendering and diagnostics
 
 - **Compatibility rendering mode**: If Windows game OSD overlays, RTX HDR, or Auto HDR cause blown-out or washed-out video, enable **Compatibility rendering mode (disable GPU UI rendering)** under **Settings > Appearance & Window**.
@@ -125,11 +142,11 @@ Linux builds render UI with MyGo (OpenGL), decode video with **GStreamer** (auto
 1. Install dependencies (requires **Go 1.27.3+**):
 
 ```sh
-# Arch Linux / CachyOS
-sudo pacman -S --needed go gtk3 webkit2gtk-4.1 gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugins-ugly gst-libav
+# Arch Linux / CachyOS (libayatana-appindicator is optional, required for system tray)
+sudo pacman -S --needed go gtk3 webkit2gtk-4.1 gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugins-ugly gst-libav libayatana-appindicator
 
-# Debian / Ubuntu (ensure Go >= 1.27.3)
-sudo apt install libgtk-3-0 libwebkit2gtk-4.1-0 gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav
+# Debian / Ubuntu (ensure Go >= 1.27.3; libayatana-appindicator3-1 is optional, required for system tray)
+sudo apt install libgtk-3-0 libwebkit2gtk-4.1-0 gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav libayatana-appindicator3-1
 ```
 
 2. Build and run:

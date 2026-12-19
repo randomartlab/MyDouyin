@@ -32,7 +32,6 @@ type web struct {
 	a        *app
 	v        *mygo.WebView
 	signOnly bool // loaded signPage rather than a full Douyin page
-	verified bool // the current document passed interactive verification
 	layout   bool // laid out under the app, for a script that finds things by their place
 	idle     *time.Timer
 	idleGen  int
@@ -41,7 +40,15 @@ type web struct {
 	// session holds the data of the account in use (dy_accounts.go), which
 	// the page opens in and Cookies reads; nil is the default session.
 	session atomic.Pointer[mygo.Session]
+	// docs counts the documents the page committed, docWant the one a load
+	// over an earlier document waits for: until it commits, the earlier one
+	// still answers, complete, as if it were the page asked for (#754).
+	docs, docWant atomic.Int64
 }
+
+// errPageHeld is a load refused while the login or verification panel shows
+// the page: going elsewhere would take the user's captcha or code away.
+var errPageHeld = errors.New("抖音页面正在登录或验证，请完成后再试")
 
 const (
 	douyinHome = dy.LoginURL // no video plays there; logged out, it shows the login
@@ -101,7 +108,8 @@ func (w *web) open(url string) error {
 	defer w.touch()
 	if w.v != nil {
 		if url != "" {
-			w.signOnly, w.verified = false, false
+			w.signOnly = false
+			w.docWant.Store(w.docs.Load() + 1)
 			return w.v.Page().LoadURL(url)
 		}
 		return nil
@@ -114,6 +122,7 @@ func (w *web) open(url string) error {
 		return err
 	}
 	v.Page().SetAudioMuted(true)
+	v.Page().OnDidNavigate(func(string) { w.docs.Add(1) })
 	w.v = v
 	w.signOnly = false
 	return nil
@@ -140,7 +149,8 @@ func (w *web) expire(gen int) {
 	if gen != w.idleGen || w.v == nil {
 		return
 	}
-	if !w.warmIdle() {
+	// While the comments show, logged in, their replies and likes go through the page (warm).
+	if w.busy > 0 || w.a.loginOpen || w.layout || w.a.sheet != nil && w.a.signedIn {
 		w.touch()
 		return
 	}
@@ -167,7 +177,7 @@ func (w *web) destroy() {
 		w.v.Destroy()
 		w.v = nil
 	}
-	w.signOnly, w.verified = false, false
+	w.signOnly = false
 	w.touch()
 }
 
@@ -248,7 +258,11 @@ func (w *web) page(ctx context.Context) (*mygo.Page, error) {
 		if wantFull {
 			checkJS = fullPageCheckJS
 		}
-		state, err := p.EvalContext(ctx, checkJS)
+		var state any
+		var err error
+		if w.docs.Load() >= w.docWant.Load() {
+			state, err = p.EvalContext(ctx, checkJS)
+		}
 		if err == nil {
 			switch state {
 			case "ready":
@@ -301,20 +315,12 @@ func (w *web) Eval(ctx context.Context, js string) ([]byte, error) {
 	return []byte(s), err
 }
 
-// EvalVerified never opens a page. The verified document may have expired
-// while the request was waiting for another operation to finish.
-func (w *web) EvalVerified(ctx context.Context, js string) ([]byte, error) {
-	return w.evalFullPageNow(ctx, js, true)
-}
-
-func (w *web) evalFullPageNow(ctx context.Context, js string, verifiedOnly bool) ([]byte, error) {
+func (w *web) evalFullPageNow(ctx context.Context, js string) ([]byte, error) {
 	defer w.use()()
 	var p *mygo.Page
 	var err error
 	w.a.call(func() {
 		switch {
-		case verifiedOnly && (!w.verified || w.v == nil || w.signOnly):
-			err = dy.ErrVerify
 		case w.v == nil:
 			err = errors.New("抖音页面没打开")
 		case w.signOnly:
@@ -337,6 +343,16 @@ func (w *web) Load(ctx context.Context, url string, layout bool) error {
 	var err error
 	var there bool
 	w.a.call(func() {
+		if w.a.loginOpen {
+			err = errPageHeld
+			return
+		}
+		// call runs fn without a frame, and only a frame lays the page out:
+		// until one, WebView2 keeps a page the window does not place hidden,
+		// where the share script runs on late timers (#993).
+		if w.layout != layout && w.a.win != nil {
+			w.a.win.Invalidate()
+		}
 		w.layout = layout
 		// There already, as a video's page is once its share panel opened or
 		// after one friend it went to (#134): Eval waits for it, not a reload.
@@ -351,7 +367,6 @@ func (w *web) Load(ctx context.Context, url string, layout bool) error {
 	if err != nil || url == "" || there {
 		return err
 	}
-	time.Sleep(500 * time.Millisecond) // past the page before, still complete
 	_, err = w.page(ctx)
 	return err
 }
@@ -487,6 +502,7 @@ func (a *app) startLogin() {
 		}
 		a.post(func() {
 			a.acctBusy = false
+			defer dmLoginChanged(a)
 			if a.isTikTok() {
 				if a.dySnap == nil {
 					a.dySnap = &platformSnapshot{}
@@ -547,6 +563,18 @@ type login struct {
 const captchaLoadTimeout = 8 * time.Second
 
 const captchaHint = "验证码没能载入：网络或代理可能拦截了抖音的验证服务（rmc.bytedance.com）"
+
+// verifyPageStall is how long the verification page may go unanswered (no
+// Douyin page ready to say whether it holds a captcha) before the panel
+// loads it again, rather than waiting out the verification silently (#754).
+// verifyLookTimeout bounds each look, so a page that never gets ready is
+// told as captchaUnknown in time.
+const (
+	verifyPageStall   = 15 * time.Second
+	verifyLookTimeout = 4 * time.Second
+)
+
+const verifyReloadHint = "验证页没有响应，已重新载入；仍然没有验证码可以点「重新载入」"
 
 // hiddenCaptcha follows looks at the page, one after another, for a captcha
 // that stays hidden.
@@ -650,6 +678,9 @@ func (w *web) checkSignedIn(ctx context.Context) loginCheck {
 // under the app, to scan with the Douyin app. The login is in once Douyin,
 // asked from the page, says so; a cookie alone is not enough.
 func (a *app) openLogin() {
+	if !a.signedIn && !a.isTikTok() {
+		dmLoginChanged(a) // an expired login also ends its notification session
+	}
 	if a.loginOpen {
 		return
 	}
@@ -709,7 +740,7 @@ func (a *app) pollLogin(gen int) {
 			if inVerify {
 				js = "window.__mdNoTabClick = true;\n" + dy.LoginStateJS
 			}
-			if b, err := a.web.evalFullPageNow(ctx, js, false); err == nil {
+			if b, err := a.web.evalFullPageNow(ctx, js); err == nil {
 				json.Unmarshal(b, &st)
 			}
 			cancel()
@@ -799,7 +830,7 @@ func (a *app) finishLogin(gen int, confirmed bool) {
 			confirmed = false
 		}
 		stateCtx, cancel := context.WithTimeout(ctx, time.Second)
-		state, _ := a.web.evalFullPageNow(stateCtx, dy.CaptchaStateJS, false)
+		state, _ := a.web.evalFullPageNow(stateCtx, dy.CaptchaStateJS)
 		cancel()
 		if string(state) == `"shown"` || string(state) == `"hidden"` {
 			break
@@ -824,6 +855,7 @@ func (a *app) finishLogin(gen int, confirmed bool) {
 			return
 		}
 		a.signedIn = true
+		dmLoginChanged(a)
 		a.toast = "已登录"
 		a.loadAccount()
 		a.liveReloadPlatformCells("douyin")
@@ -872,13 +904,17 @@ func (a *app) loginPanel(c *ui.Context) {
 		panel.Radius(16).Clip().Background(pal.popover).Border(1, pal.popoverBd).
 			Shadow(0, 10, 30, -6, pal.cardShadow).Label(tl("扫码登录抖音"))
 		if verify {
-			w, h := c.Size()
-			panel.Width(min(960, w-48)).Height(min(660, h-48))
+			panel.Size(verifyPanelSize(c.Size()))
 			ui.Row(c).Height(52).PaddingX(18).Gap(12).AlignItems(ui.Center).Children(func() {
 				if l.hint != "" {
 					ui.Text(c, tl(l.hint)).FontSize(13).FontWeight(600).TextColor(pal.accent).Grow(1)
 				} else {
 					ui.Text(c, tl("请在下方完成登录或身份验证")).FontSize(14).FontWeight(600).TextColor(pal.strong).Grow(1)
+				}
+				if ui.Button(c.Key("reload"), tl("重新载入")).Clicked() {
+					if err := a.web.open(douyinHome); err != nil {
+						l.hint = "验证页打不开：" + err.Error()
+					}
 				}
 				if ui.Button(c.Key("later"), tl("以后再说")).Clicked() {
 					a.loginOpen = false
@@ -943,6 +979,15 @@ func (a *app) loginPanel(c *ui.Context) {
 	a.settleAccountLogin()
 }
 
+// verifyPanelSize is the verification panel's size in a w by h window: as
+// tall as the window allows, 24 DIP clear of each edge, up to 900. Douyin's
+// tallest captcha, the 3×3 drag (#903), stands about 760 with its prompt
+// above the grid and its submit button under the drop area; the old 660 cap
+// cut both off however tall the window was.
+func verifyPanelSize(w, h float32) (float32, float32) {
+	return max(0, min(960, w-48)), max(0, min(900, h-48))
+}
+
 // verify shows Douyin's verification (dy.ErrVerify) over the window for the
 // user to pass, then the page asks path, a read Douyin held back, itself,
 // and retry runs once it has its answer. The page always loads douyinHome
@@ -978,7 +1023,6 @@ func (a *app) verifyPanel(key any, retry, onCancel func(), verify func(context.C
 		}
 		return false
 	}
-	wasFull := a.web.v != nil && !a.web.signOnly
 	if err := a.web.open(douyinHome); err != nil {
 		a.toast = "验证页打不开：" + err.Error()
 		return false
@@ -990,18 +1034,13 @@ func (a *app) verifyPanel(key any, retry, onCancel func(), verify func(context.C
 	gen := a.loginGen
 	go func() {
 		defer cancel()
-		if wasFull {
-			// Reloading douyinHome over a previous full page: wait past the old
-			// document's readyState === "complete" before polling for the new one.
-			select {
-			case <-ctx.Done():
-			case <-time.After(500 * time.Millisecond):
-			}
-		}
 		passed := verify(ctx, gen)
 		if passed && a.c != nil {
 			a.c.SyncCookies()
 			_ = a.c.RefreshGuard()
+			// Keep replies routed through the just-verified page during cooldown:
+			// Douyin continues holding back direct Go requests right after page verification.
+			a.c.KeepReplyPage()
 		}
 		a.post(func() {
 			if a.loginGen != gen { // closed already
@@ -1011,10 +1050,6 @@ func (a *app) verifyPanel(key any, retry, onCancel func(), verify func(context.C
 			a.loginOpen, a.web.layout, a.login = false, false, login{}
 			a.loginGen++
 			if passed {
-				a.web.verified = true
-				if a.c != nil {
-					a.c.KeepReplyPage()
-				}
 				a.web.touch()
 				for _, r := range retries {
 					if r.run != nil {
@@ -1080,40 +1115,64 @@ func verifyDataPresent(raw json.RawMessage) bool {
 	return s != "" && s != "null" && s != `""` && s != "false" && s != "0" && s != "{}" && s != "[]"
 }
 
+// verifyPage is what runVerificationLoop needs of the page the panel shows.
+type verifyPage struct {
+	// state looks at the page once, within a bounded time: captchaUnknown
+	// when no Douyin page answered.
+	state func(context.Context) captchaState
+	// probe has the page ask the held read: whether Douyin gave it.
+	probe func(context.Context) bool
+	// reload loads the verification page anew; nil for none.
+	reload func()
+	// hint tells the panel's line over the page; nil for none.
+	hint func(string)
+}
+
 // runVerificationLoop probes Douyin's held endpoint whenever no captcha is
 // showing, returning true only once the endpoint yields a genuine non-verify
 // response. If a probe returns a verify challenge (e.g. HTTP 200 with
 // search_nil_type:"verify_check"), it keeps the panel open so the captcha can
-// mount and be solved, then re-probes once the captcha closes (#421).
-func runVerificationLoop(
-	ctx context.Context,
-	pollInterval, retryBackoff time.Duration,
-	stateFn func(context.Context) captchaState,
-	probeFn func(context.Context) bool,
-	hintFn func(string),
-) bool {
+// mount and be solved, then re-probes once the captcha closes (#421). A page
+// that stays unanswered for stall is loaded again, and the panel says so (#754).
+func runVerificationLoop(ctx context.Context, pollInterval, retryBackoff, stall time.Duration, pg verifyPage) bool {
 	answer := make(chan bool, 1)
 	inFlight := false
 	sawCaptcha := false
 	var nextProbe time.Time
 	var captcha hiddenCaptcha
+	var unknownSince time.Time
+	reloaded := false
 	shownHint := ""
 	for {
-		st := stateFn(ctx)
+		st := pg.state(ctx)
+		now := time.Now()
 		if st == captchaShown || st == captchaHidden {
 			sawCaptcha = true
 		}
-		if !inFlight && st == captchaNone && (sawCaptcha || nextProbe.IsZero() || !time.Now().Before(nextProbe)) {
+		switch {
+		case st != captchaUnknown:
+			unknownSince, reloaded = time.Time{}, false
+		case unknownSince.IsZero():
+			unknownSince = now
+		case now.Sub(unknownSince) >= stall && pg.reload != nil && ctx.Err() == nil:
+			pg.reload()
+			unknownSince, reloaded = now, true
+		}
+		if !inFlight && st == captchaNone && (sawCaptcha || nextProbe.IsZero() || !now.Before(nextProbe)) {
 			inFlight = true
 			sawCaptcha = false
 			go func() {
-				answer <- probeFn(ctx)
+				answer <- pg.probe(ctx)
 			}()
 		}
-		if hint := captcha.hint(st == captchaHidden, time.Now()); hint != shownHint {
+		hint := captcha.hint(st == captchaHidden, now)
+		if hint == "" && reloaded {
+			hint = verifyReloadHint
+		}
+		if hint != shownHint {
 			shownHint = hint
-			if hintFn != nil {
-				hintFn(hint)
+			if pg.hint != nil {
+				pg.hint(hint)
 			}
 		}
 		select {
@@ -1144,26 +1203,41 @@ func (a *app) passVerification(ctx context.Context, gen int, path string) bool {
 	probeJS := `while (!(innerWidth > 0 && innerHeight > 0)) await new Promise(r => setTimeout(r, 100));
 const r = await fetch(` + string(q) + `, { credentials: "include" });
 return { status: r.status, verifyHeader: r.headers.get("x-vc-bdturing-parameters") || "", text: await r.text() };`
-	return runVerificationLoop(ctx, 500*time.Millisecond, 2*time.Second, a.web.captchaState, func(pctx context.Context) bool {
-		b, err := a.web.Eval(pctx, probeJS)
-		if err != nil {
-			return false
-		}
-		var res struct {
-			Status       int    `json:"status"`
-			VerifyHeader string `json:"verifyHeader"`
-			Text         string `json:"text"`
-		}
-		if json.Unmarshal(b, &res) != nil {
-			return false
-		}
-		return verifyProbePassed(res.Status, res.VerifyHeader, res.Text)
-	}, func(hint string) {
-		a.post(func() {
-			if a.loginGen == gen {
-				a.login.hint = hint
+	return runVerificationLoop(ctx, 500*time.Millisecond, 2*time.Second, verifyPageStall, verifyPage{
+		state: func(ctx context.Context) captchaState {
+			ctx, cancel := context.WithTimeout(ctx, verifyLookTimeout)
+			defer cancel()
+			return a.web.captchaState(ctx)
+		},
+		probe: func(pctx context.Context) bool {
+			b, err := a.web.Eval(pctx, probeJS)
+			if err != nil {
+				return false
 			}
-		})
+			var res struct {
+				Status       int    `json:"status"`
+				VerifyHeader string `json:"verifyHeader"`
+				Text         string `json:"text"`
+			}
+			if json.Unmarshal(b, &res) != nil {
+				return false
+			}
+			return verifyProbePassed(res.Status, res.VerifyHeader, res.Text)
+		},
+		reload: func() {
+			a.post(func() {
+				if a.loginGen == gen {
+					_ = a.web.open(douyinHome)
+				}
+			})
+		},
+		hint: func(hint string) {
+			a.post(func() {
+				if a.loginGen == gen {
+					a.login.hint = hint
+				}
+			})
+		},
 	})
 }
 

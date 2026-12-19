@@ -1,5 +1,282 @@
 # PROGRESS
 
+## MyXHS 评论滚到底自动加载下一页（2026-12-17）
+
+- 笔记页的评论不用再点「展开更多评论」：滚到底部附近会自动加载下一页，和网页一样。用的是瀑布流同一套 `autoPager`（底部进入视口 300ms 后请求，空页连续几次就停）。按钮还保留，加载失败或停下来时可以手动点（`pluginNoteComments`，`pluginComments.auto`）。楼中楼的「展开 N 条回复」还是手动点，网页也是这样。测试 `TestWaterfallNoteCommentsLoadAsTheyScroll`：三页评论只靠滚动就全部加载完；去掉这个改动就失败。
+
+## MyXHS 再点一次「发现」或当前频道 tab 会刷新（2026-12-17）
+
+- 侧栏的频道（发现、视频、我）已经选中时再点一次，或者顶部已选中的 tab（推荐、穿搭…）再点一次，会从第一页重新加载（推荐流会换一批），并回到顶部（`pluginWaterfallSelect` → `pluginWaterfallRefresh`）。和其他模式的侧栏一样：点已选中的项就是刷新。测试 `TestWaterfallPressedAgainRefreshes`（去掉这个改动就失败）。
+
+## MyXHS 返回不再重新加载封面；标题表情和话题；别人的主页、@、话题可点（2026-12-17）
+
+- **返回时封面重新加载**：插件的图片缓存用的是默认上限（48 张、12MB 解码后像素）。一屏瀑布流就有 20 多张封面（每张约 1.2MB）加 20 多个头像，打开笔记时的大图（最多约 8MB）一进来，封面就全被挤掉，返回后只能一张张重新加载。和 B 站 #349 是同一个问题。现在 waterfall 插件的上限改成 240 张、64MB（`pluginWaterfallPictureKeep/Budget`，`initImages`）。卡片上的头像和笔记页的头像共用一个缓存键（`@cmav:`，96），不再下载两次。测试 `TestWaterfallKeepsCoversAcrossANote`：24 张真实 JPEG 封面，打开笔记再返回，封面一张不少、没有一张被重新下载；改回默认上限时，12 张只剩 3 张。
+- **文字排版**（`pluginNoteText`，`plugin_people.go`）：标题、正文、评论、回复、瀑布流卡片标题都改用它。`[xxR]` 表情显示成图片，`#话题[话题]#` 显示成蓝色 `#话题`，`@昵称` 是蓝色链接。点话题按话题名搜索，点 @ 打开那个人的主页。卡片标题里的话题和 @ 只上色，不能点（点卡片就是打开笔记）。写法照 B 站评论：在 RichText 里内嵌 `ui.Link`。
+- **别人的主页**：笔记页作者（头像和昵称）、评论和回复的作者（头像和昵称）、瀑布流卡片上的作者都可以点，点开的页面压在当前页上面，返回会回到原来的页面。主页头部用插件新钩子 `userProfile`（契约 `plugin.Profiler`），接口是网页同款 `user/otherinfo`：头像、昵称、小红书号、IP 属地、简介、关注、粉丝、获赞与收藏，还有「关注」按钮（`Interact("user:<id>:<token>", follow)`，不是自己时才显示）。下面是 TA 的笔记瀑布流，用 `BrowseCatalog` 的 list `user:<id>:<xsec_token>`，接口是 `user_posted`（`xsec_source=pc_note`），按 cursor 翻页。
+- **契约**：`CatalogCard.AuthorID/AuthorToken`；`NoteSocial.AuthorToken/AtUsers`；`CommentItem.AuthorID/AuthorToken/AtUsers`；`NoteUser`、`UserList()`、`UserProfile`、`Profiler`。`clone.go` 已覆盖这些新字段。xhs 插件从笔记 `at_user_list`、评论 `at_users` 和 `user_info` 里取 `user_id` 和 `xsec_token`（字段名是线上实测的）。
+- **测试**：`TestXHSPeoplePages`（作者、@、评论作者的 id 和 token；otherinfo 的解析；user_posted 带 token 翻两页；从主页关注时请求的是那个用户）、`TestWaterfallPeopleAndLinks`（标题里的表情和话题；点 @、作者、卡片作者都打开对应主页，头部和笔记都对，返回回到笔记；点话题会搜索）。开发版里看到话题显示成蓝色；开发版窗口当时主人在用，所以没有点进主页截图。
+
+## MyWXRead：分类页里搜索、继续阅读封面和条数（2026-12-17）
+
+- 分类页里搜索返回分类的书：书单页和搜索页是同一种页（`pluginPageSearch`），在书单页搜索时沿用这一页只改了 `query`，`list` 还在，而 `list` 优先。现在书单页上的搜索另开一页，返回键回到分类（`pluginSearchFor`）；扫码登录后重建页面也带上 `list`。
+- 继续阅读没封面：记录的书名、封面取自打开它的卡片，没封面的记录点开后写出的新记录还是没封面，一直循环。现在卡片缺书名或封面时，打开前先取一次书籍详情（`pluginOpenReaderWork`）。
+- 继续阅读只有几本：插件自己的阅读记录（`weread-history.json`）是 a2d30db7 才开始写的。v0.3.21 读过的书只在 MyFanqie 的进度库里（`fanqie-shelf.json`，外部来源），不进继续阅读。首页加载后每次启动补一遍（`pluginFillReading`）：进度库里有、记录里没有的书补进来，缺书名或封面的从详情补上。
+- 云端：`/web/shelf/sync` 只有书架上的书，这个账号的网页书架本身也只有 1 本；`/web/readdata/*`、`/web/mine/readbook` 是 404，App 接口 `i.weread.qq.com/mine/readbook` 不认网页会话（401 登录超时）。网页版目前拿不到书架以外的阅读记录列表。
+- 验证：`TestReaderPluginHomeAndQRSignIn`（分类页搜索、返回）、`TestReaderPluginReadingTilesComplete`（旧进度补进来、无封面记录补全、无封面卡片打开后记录带封面），这四处逐一改回旧代码都会让测试失败。开发数据副本离屏加载首页：继续阅读从 3 本变成 14 本，全部带书名和封面地址。
+
+
+## MyXHS 视频笔记的滚轮也切笔记，Alt+滚轮调音量；鼠标侧键返回（2026-12-17）
+
+- **大图显示不出来**：桌面端解码图片有上限，16M 像素（`maxPicturePixels`，`internal/app/images.go:218`）。小红书原图可以到 4080×4400（约 1800 万像素），超了就显示「图片没载入」。插件统一用 `ciImageURL` 拼 ci 链接，加上 `imageView2/2/w/2560/h/2560`，长边最多 2560，小图不放大；实测《巴菲特遗嘱里还免除了牌友的债务》这张从 1.1MB 降到 0.54MB，能正常解码。笔记图和评论图都走这里。
+- **侧键实测**：在开发版窗口上用 CGEvent 发一次标准后退键（buttonNumber 3），笔记页能回到列表。主人反馈侧键没反应，当时是远程控制这台 Mac：用事件监听在 90 秒里只录到键盘事件，没有任何鼠标侧键事件，说明远程工具没把侧键转发过来，App 根本没收到。
+- 修了 `TestWaterfallNotePageAndInteract` 的一处竞态：表情是异步加载的，测试没等加载完就去检查。
+- 之前视频笔记上滚轮调音量，图文笔记上滚轮切换笔记，两边不一致。现在 waterfall 插件的视频笔记（非全屏时）也用 `pluginNoteWheel` 切上一篇/下一篇，按住 Alt 再滚才调音量（和红果 `hgWheelVolume` 的 Alt 习惯一致）。入口在 `pluginStage` 的画面输入。全屏时保持原样，滚轮仍调音量。
+- 鼠标侧键（后退）本来就走 `a.escape` → `pluginEscape` → `pluginPopFor`（#33）。这次在测试里给图文笔记和视频笔记都按了一下，确认能回到列表。
+- 测试：`TestWaterfallVideoNoteWheelAndMouseBack`（滚轮切到下一篇且音量不变、Alt+滚轮改音量、侧键返回；去掉修复时卡在「滚轮切下一篇」，音量被调到 0%）、`TestWaterfallNoteStepsThroughItsList` 加了侧键。开发版窗口在台前调度条里，点击发不进去，没在真窗口上滚过，也没按过实体侧键。
+
+## MyXHS 表情显示成图片、评论图片点开看大图（2026-12-17）
+
+- 表情：插件新钩子 `emojis()`（契约 `plugin.Emojier`），读网页同款 `GET /api/im/redmoji/detail`，取 `data.emoji.tabs[].collection[].emoji[]` 的 `image_name → image`。访客也能拿到，实测 166 个，名字形如 `[微笑R]`；结果在 kv 里缓存一天。桌面端打开笔记时请求一次，存在 `p.wf.emojis`（失败的话下一篇再请求）。笔记正文、评论和回复都用 `pluginNoteText` 排版：表情名换成 1.25 倍字高的内嵌图（复用 B 站评论的 `emojiPics` / `DrawObjects`），话题照旧是蓝色。不在表里的方括号保持原样。开发版实测评论里的表情能显示成图片。
+- 评论图片：`pluginNoteCommentPics`，一张时 140 见方，多张时 96 见方，点击用 App 现有的图片查看器（`openPicViewer`，能缩放、复制、保存）打开大图。
+- 测试：`TestXHSNoteSocialAndInteract`（表情表的解析，第二次请求走缓存，只请求一次接口）、`TestWaterfallNotePageAndInteract`（表情已加载，点评论图片打开查看器）。
+
+## MyXHS 视频笔记黑屏、翻帖子更顺手（2026-12-17）
+
+- **视频黑屏**：原生播放器把画面画在窗口底层，舞台上面那一块必须是透明的（`nativeSurface.background` 留出的洞）。笔记卡片原来铺了 `pal.raised` 底色，左侧又铺了黑底，把画面盖住了，只剩进度在走。现在卡片本身不画底色，只给右侧面板和图文笔记的左侧画底色（`pluginNoteLayout`）。开发版实测视频能出画面（H264 720p）。
+- **翻帖子**：笔记左上角有 ✕，点卡片外面也会返回，Esc 原来就能返回。右上角有 ︿/﹀，↑/↓ 键也行，在打开这篇时所在的列表里切到上一篇或下一篇，后来翻页加载的也算在内（`pluginWaterfall.seq`，`pluginNoteStep` 会替换当前页，所以返回还是回到列表）。在图文笔记上滚滚轮也能切换：滚一格，或者触控板划过 80 点就切一篇，惯性滚动不算，切完 450ms 内不再切（`pluginNoteWheel`）。视频上的滚轮还是调音量，和其他播放器一样。
+- 测试：`TestWaterfallNoteStepsThroughItsList`（↓、上一篇、✕）。
+
+## MyXHS 侧栏换回悬浮栏、回复直接显示、海外图片 404（2026-12-17）
+
+- 侧栏：按主人的意见换回和其他模式一样的悬浮栏（`pluginDock` 列出插件频道），删掉了常驻宽侧栏 `pluginWaterfallSidebar`。页面左边距回到 `a.pageLeft()`。
+- 评论：和网页一样，一级评论下面直接列出接口带回来的前几条回复（`sub_comments`），还有更多时才在下面靠左显示「展开 N 条回复」。契约新增 `CommentItem.Replies / ReplyCursor / ReplyHasMore`；桌面端在 `pluginNoteReplies` 里用它们作为回复列表的起点，继续展开时从 `ReplyCursor` 接着翻。评论里的回复图标改成描边，不再是黑色实心。
+- 图片打不开：根子在 `imageTraceToken`。存在海外节点的图，路径里多一段区域（`oss-sg/notes_pre_post/…`），重建 `ci.xiaohongshu.com` 链接时把这一段丢了，结果 404。现在保留区域段；实测补上区域段返回 200 image/jpeg（`TestXHSNoteSocialAndInteract` 断言了重建结果）。
+
+## MyWXRead 生僻字图片排在句子里，不再当插图（2026-12-17）
+
+- 用户报《平凡的世界》第一章出现半页大的「塄」。原文是 `山乡圪<img class="s-pic" … data-w="175px" data-ratio="1.143"/>，谁没在…`：书里没有字形的生僻字用图代替，网页按字号排在行内。上次的插图解析把文字段里的图也拎成了单独的插图段（宽 175px 过了 60px 的小图门槛），句子里反而少了这个字。
+- 插件（`chapter.ts` `xhtmlContent`）：文字段里的图原地留 U+FFFC，`images` 记 `inline: true`；脚注角标（note 类、相对路径）连占位符一起去掉；只有图没有字的段落照旧当插图。进度定位的探针取占位符前面的字。
+- 桌面（`prepareChapter`）把 U+FFFC 换成同为 3 字节的全角空格并记下位置 `rd.inlineAt`；`fqReaderInlinePictures` 用 `ShapeText` + `CaretAt(…, TextDownstream)` 求出那个空格的位置，把图按一个字宽、按比例的高度（最多 1.3 个字高）叠上去。单页用段落外包盒子上一帧的宽度排版，双页用 `layout.textW` 并只画落在本页切片里的。核心层给 TV/手机的正文去掉占位符（它们不画图）。
+- 验证：`TestWeReadWireDecryptsEncryptedFragments`（s-pic 留在句子里且标 inline）、`TestWeReadCryptoGoldens`（脚注角标仍去掉）、`TestReaderPluginInlineGlyph`（单页/双页：句子显示一个字宽空位、不产生插图段、段高是一行）。真实账号离屏渲染该章：大图消失，「圪塄」在句中；用真实「塄」字图片渲染确认大小与正文一致。开发数据里 11 本书的微信读书章节缓存移到临时目录（旧格式）。
+- 市场版 0.2.0 不跟进这次改动：v0.3.21 不认识 U+FFFC，会把它显示成方框。
+- **会话续期修好（见下一节）**。
+
+## MyWXRead 登录 1.5 小时后掉线：续期参数照网页版（2026-12-17）
+
+- 现象：`wr_skey` 过期后插件续期失败，`/web/login/renewal` 回 `-2013 鉴权失败` 并下发清空 `wr_vid/wr_skey/wr_rt/wr_pf` 的 Set-Cookie，宿主照存，等于登出。
+- 根因（读网页阅读器 `app.js` 的续期代码 + 真实账号实测）：`ql` 应是 `wr_ql` Cookie 是否为 `"1"`，插件写死 `true`（该账号 `wr_ql=0`）；网页版把 `-12013「继续购买需跳转到微信重新登录」`在非购买页当作续上了，这个回包同时带新的 `wr_vid/wr_skey/wr_pf/wr_rt`，插件把它当失败。另外网页对 `-2010` 也续期。扫码流程本身没问题：新版网页（nuxt）扫码后同样只写 `wr_vid/wr_skey`，不调 `weblogin`（之前的猜测不对）。
+- 修复：`renewSession`（`weread/api.ts`）按 `wr_ql` 发 `ql`，`succ === 1` 或 `-12013` 都算续上；接口与正文碎片遇 `-2012/-2010` 都续期重试一次。
+- 验证：`TestWeReadResumeAndProgressUpload` 的续期桩照真实服务端行为（`ql` 不对回 -2013 并清 Cookie，对了回 -12013 带新 Cookie）；把 `ql` 改回写死 `true` 时该测试失败。真实账号：开发数据里已过期会话的副本经插件读《平凡的世界》第一章，自动续期（`wr_skey` 换新、`wr_rt` 不变）并读到正文。
+
+## MyXHS 照网页版：5 列、宽侧栏、大搜索框、笔记详情页，点赞/收藏/关注（2026-12-17）
+
+- 瀑布流：最小列宽 250，最多 5 列（`plugin_waterfall.go`），窗口铺满时和网页一样是 5 列。
+- 侧栏：waterfall 插件不再用浮动的 dock，改成常驻的 200 宽侧栏（`pluginWaterfallSidebar`，入口 `pluginView`），有 发现 / 视频 / 我 / 历史，未登录时底部是红色「登录」。页面左边距统一走 `pluginContentLeft`。
+- 搜索框：44 高的长条圆角，最宽 600，在笔记区上方居中（`pluginWaterfallSearchField`，`pluginTopBar`）。
+- 笔记详情（`plugin_note.go`）：图文（`pluginGalleryView`）和视频（`pluginPlayerView`，非全屏时）都走 `pluginNoteLayout`。左边是图片或视频；右边依次是作者头像、昵称和「关注」，标题，正文（`#xx[话题]#` 显示成蓝色 #xx），日期和地点，「共 N 条评论」，评论按网页样式排（头像 36、♡ 数、💬 回复数、回复缩进、「展开 N 条回复」）；底部是「说点什么…」（点开是输入框加发送和取消）和 ♡ ☆ 💬 计数。
+- 契约：`WorkDetail.Social`（`NoteSocial`：作者、时间、地点、话题、各项计数、自己是否点赞/收藏/关注），`clone.go` 已覆盖。新能力 `interact`、钩子 `interact(workID, action, on)` 对应 `plugin.Interactor`。xhs 用的接口是 `note/like|dislike {note_oid}`、`note/collect {note_id}`、`note/uncollect {note_ids}`、`user/follow|unfollow {target_user_id}`，写法照开源 xhs 客户端，**还没在真账号上按过**。界面先变，失败就退回并显示错误；未登录点击会打开扫码登录。
+- 测试：`TestXHSNoteSocialAndInteract`（详情的 social 字段、未登录不能点赞、六个接口的路径和参数）、`TestWaterfallNotePageAndInteract`（详情页内容、话题不显示原始标记、未登录点赞打开登录、登录后关注 / 赞 / 收藏，计数 +1）。
+- 开发版实测（已登录）：5 列、图文详情布局正常。（宽侧栏后来换回悬浮栏；图片打不开的原因见上一条。）
+- 还没做：侧栏的 通知 / 消息 / 直播，需要先在网页上登录后抓接口。
+
+## MyWXRead 阅读进度与网页/App 双向同步（2026-12-17）
+
+- **打开书谁新用谁**：插件 `readChapter("")` 带回云端记录的时间（`/web/book/getProgress` 的 `updateTime` → 契约 `ChapterContent.ProgressAt`）。`pluginRecordNewer`（`internal/app/plugin_reader.go`）比较它和本机记录（`fq.LocalReadTime`）：云端晚 1 分钟以上就从云端位置打开，同一章也一样（原来同一章一律用本机位置，手机上往后读的部分接不上）；1 分钟的余量是本 App 自己的上报，它比本机保存晚几秒到。云端胜出时显式传段落号（原来传 -1 会回到本机那章的旧位置）。
+- **边读边传**：复用番茄阅读器的停留上报（`fqProgressUploadCurrent`，翻页后停 25 秒上报一次），外部书源走 `pluginUploadReadProgress`；`fqReaderCheckpoint` 也走同一个函数（换章、退出照旧上报）。
+- **继续阅读并入云端**：契约卡片加 `ReadAt`（登录用户在任一端最后读它的时间）。插件书架卡片里在读的书带上 `/web/shelf/sync` 的 `updateTime`；`pluginReadingSection` 把本机记录和首页里带 `ReadAt` 的卡片合并，同一本书取更晚的那条，按时间倒序。
+- 触发入口：打开书 → `pluginOpenReaderWork`；阅读中翻页停留 → `fqReaderView` 的 idle 检查 → `fqProgressUploadCurrent`；首页 → `pluginHomeView` → `pluginReadingSection`。
+- 验证：`TestReaderPluginOpensAtTheLaterReading`（手机上更晚读过 → 云端位置；本 App 自己 20 秒前的上报 → 本机位置；本机更晚 → 本机位置）、`TestReaderPluginUploadsWhileReading`、`TestReaderPluginReadingSection`、`TestWeReadResumeAndProgressUpload`（ProgressAt）、`TestWeReadShelfSection`（ReadAt）。真实账号确认 `getProgress` 返回 `updateTime`。
+- 已知局限：不在书架、只在网页/App 读过的书，微信读书没有接口能查到，进不了「继续阅读」（打开时仍会续读到云端位置）；同步只在打开书时拉一次，阅读中不轮询别的设备。
+
+## MyXHS 桌面端对标 xiaohongshu.com：侧栏频道、顶部频道 tab、瀑布流笔记卡；访客不再当已登录（2026-12-17）
+
+- **侧栏**：manifest 新增 `"layout": "waterfall"`（`plugin.LayoutWaterfall`）。这类插件的侧栏直接列插件自己的频道（`Channels()`），不再写死「推荐 / 影视库」：历史、发现、视频，登录后多一个「我」。入口 `pluginDock`（`internal/app/plugin_ui.go`）→ `pluginWaterfallSelect`；登录状态变了会重新读频道（`pluginWaterfallEnsure`）。
+- **发现页**：顶部一排频道 tab，照网页 `__INITIAL_STATE__.feed.channels`（ego lite 抓的）：推荐 穿搭 美食 彩妆 影视 职场 情感 家居 游戏 旅行 健身。网页 tab 里的「视频」放在侧栏（`homefeed.video_v3`）。去掉了「小红书推荐 / 热播影视精选」这种影视站的标题。tab 是频道的第一个 filter，`BrowseCatalog{Kind: 频道 id, Filters: {key: tab}}`。
+- **瀑布流**（`internal/app/plugin_waterfall.go`）：封面按原图宽高比（限制在 3:4 到 4:3，和网页一样），卡片进当前最短的一列；卡片是标题最多两行、头像加昵称、♡ 点赞数，视频右上角 ▶，不再出现两遍「图文」角标。搜索结果也用同样的瀑布流。契约新增 `CatalogCard.PosterAspect`、`AvatarURL`。`clone.go` 的卡片复制改成先整体拷贝再分离字符串，新字段不会再被漏掉（之前 `FeedSection.More` 被漏过一次）。
+- **「视频」**：请求网页的 `homefeed.video_v3`。开发版里访客拿到的是空列表（没有报错）。这时改从推荐流里挑视频笔记，后面几页也接着翻推荐流（`videoFeedPage`，`TestXHSVideoChannelFallsBackToRecommendVideos`）。`video_v3` 对登录用户返回什么还没验证：当时连续探测触发了 IP 风控，推荐流也开始要人机验证，就停了。
+- **「我」**：笔记 / 收藏 / 点赞，接口是 `user_posted`、`note/collect/page`、`note/like/page`，按 cursor 翻页（cursor 按页码存 kv）。**还没用真账号验证**，开发版没登录小红书；返回结构照 `user_posted`（`notes` / `cursor` / `has_more`）写的。
+- **访客误判成已登录（老 bug）**：访客激活也会发 `web_session`，`user/me` 对访客返回 `{guest:true, user_id}`（线上实测），原来照样算已登录，右上角显示「已导入会话」。现在 guest 算未登录并标 `is_guest`；风控挡住 `user/me` 时，只有以前真登录过（kv 里有 user_id）才继续算登录。
+- 访客翻页撞到人机验证时，底部显示「登录后继续浏览更多笔记」和「登录」按钮，不再出现红色 Error。
+- **开发版 CLI 修复**：`MYGO_DEV=1 mydouyin-dev plugin install` 以前装进了正式版的插件目录（registry 在定 profile 路径之前就打开了）。现在 `main.go` 先调 `app.InitRuntimePaths()` 再跑 CLI，`RunCLI` 本身不改进程级路径。第一版把这一步放进了 `RunCLI`，结果 `TestRunCLI` 把 mygo 的 WebKit 目录改到别处，后面的 companion 测试在 `Cookies.List` 上卡死，所以改成放在 main 里（`TestDevBuildCLIInstallsIntoDevProfile`）。
+- 验证：`TestXHSChannelsAndMyNotes`（访客 / 登录的频道、我的收藏按 cursor 翻页、封面比例、头像、1.2万 解析；去掉 guest 修复时这个测试失败）、`TestXHSExploreChannelFollowsCategoryAndCursor`、`TestWaterfallPluginSidebarTabsAndNotes`（侧栏频道、tab、封面高度不同、访客第 2 页提示登录、美食 tab、视频、登录后出现「我」）。开发版实测发现页、翻页和访客状态都正常。
+## MyWXRead 首页「继续阅读」与「我的书架」分开 + 阅读器书评（2026-12-17）
+
+- **继续阅读**：微信读书没有阅读记录接口（`/web/shelf/sync` 只给书架上的书的进度），没加书架的书只有本机知道。复用插件自带、由宿主持久化的观看历史 `p.hist`（`<id>-history.json`）：读书时记 hub 历史的同一处（`fqRecordHubProgress`，`internal/app/fq_hg_link.go`）同时写一条（书名、封面、作者、读到的章节）；阅读类插件首页用阅读首页的小横卡画成「继续阅读」（`pluginReadingSection`，`internal/app/plugin_reader_home.go`；`pluginHomeView` 原来对阅读类插件隐藏这份历史）。点卡片照常从阅读器自己的记录续读。插件 kv 只在内存里，不能拿来存。
+- **我的书架**：插件首页的书架分区改名「我的书架」（id `shelf`），在读的排前面带「已读 N%」，「查看全部」打开整个书架。
+- **书评**：插件加 `comments` 能力，`/web/review/list`（`listType=3` 按时间倒序；`maxIdx` 是偏移，接口回前 `maxIdx+count` 条，`hasMore` 恒为 0，所以按偏移切页，每页 20 条），评分显示为「推荐/一般/不行 · 日期」。阅读器的「评论」按钮对有评论能力的阅读类插件重新显示，打开的评论窗标题「书评」，内容复用插件评论面板 `pluginCommentsSection`（加了 title 参数，阅读器里不重复标题）。
+- 触发入口：桌面微信读书首页 → `pluginHomeView`（继续阅读 / 我的书架）；阅读器顶栏「评论」→ `fqReaderToggleComments` → `fqReaderCommentsDrawerContent` → `fqReaderPluginComments`。
+- 验证：`TestWeReadShelfSection`、`TestWeReadReviewsPage`（插件）、`TestReaderPluginBookHistoryOpensInPlugin`（读完首页出现继续阅读与章节）、`TestReaderPluginBookOpensInFanqieReader`（评论按钮打开插件书评，不出番茄评论）。真实账号离屏渲染：首页「继续阅读」「我的书架」两栏；《非暴力沟通》书评弹窗显示真实书评。
+- 已知局限：此前（本次之前）读过的书不在「继续阅读」里，重新打开读一次才会出现；TV 端没有这份历史，只有「我的书架」；书评只读，不能发。
+
+## MyWXRead 历史记到微信读书名下 + 插图显示 + 付费章试读（2026-12-17）
+
+- **历史**：读微信读书的书原来记成番茄的条目（`src:plugin-weread:<id>`，没有书名封面，点开进番茄）。现在 `fqRecordHubProgress`（`internal/app/fq_hg_link.go`）对 `plugin-` 书源改记到插件自己的来源（`weread`），带书名、作者、封面，副标题显示「第 N 章」；点开走 `pluginHubOpen` → `pluginOpenReaderWork`，回到微信读书的阅读器。书名等来自打开时的卡片：`pluginBookSource.remember`（`internal/app/plugin_reader.go`），同时填进章节的 `BookName/Author`，阅读器页眉也有了书名。测试 `TestReaderPluginBookHistoryOpensInPlugin`。
+- **插图**：插件把 XHTML 里的 `<img>` 解析成 `images`（`chapter.ts` `xhtmlContent`，每张占一个空段，`data-ratio` 定高宽比）；契约加 `plugin.ChapterImage`、`fq.ChapterContent.Images`（段落下标 → 图）。番茄阅读器单页（`fq_reader.go` `fqReaderBody`）和双页（`fq_dual_page.go` `buildFQBookLayout`）都给图片排版：宽度撑满正文、高度不超过一页；剩余空间够六成时缩小放在本页，不跨页。跳过：脚注角标（class 含 note、相对路径）、宽不到 60px 的行内图、`basemap` 底图页上的装饰纹理（透明底白花纹，放在纸色上只是空白）。测试 `TestWeReadCryptoGoldens`、`TestWeReadWireDecryptsEncryptedFragments`、`TestReaderPluginChapterPicture`。
+- **付费章节**：原来的「（本章只有图片）」多数其实是没买的章节——epub 书没买时回约 200 字的试读纯文本（无标签、结尾「...」），XHTML 解析不出段落。现在显示试读正文，下面接「试读结束」的购买提示（锁定卡片）。测试 `TestWeReadTrialChapterShowsTrialThenLocks`。
+- 验证：真实账号（开发数据副本，进度上报替换为空操作，没有写回微信读书）离屏渲染《非暴力沟通》：封面章双页/单页都完整显示封面；第一章不再有章首空白；第二章显示试读 + 购买提示；读完后历史条目为 weread 来源、书名封面正确、第 9 章。
+- 已知局限：TV 端不画图片，图片位置是空段；开发数据里此前记下的 11 条 `src:plugin-weread:*` 番茄历史条目不迁移（功能未发布，只存在于开发数据）。
+
+
+## MyWXRead 首页收紧成网页版版式 + 分类；修双页阅读点「重新加载」崩溃（2026-12-17）
+
+- **首页对齐 weread.qq.com**（ego lite 对照网页截图）：最近热搜 4 个 → 继续阅读（书架，小横卡 4 列 2 行，右上「我的书架」看全部）→ 猜你喜欢（一行封面 +「换一批」）→ 榜单（只留网页的 4 个：飙升/新书/总榜/神作，每个 6 本两列，底部「查看全部」）→ **分类**（22 个，小横卡显示封面和「N 本书籍」，先显示 3 行，「查看全部 · 22 个」展开）。原来 12 张大封面 + 6 个榜单各 10 行，页面约 5 屏，现在约 2 屏。
+- 契约只加两样：`FeedSection.More`（查看全部对应的书单 id）和卡片 `content_kind: "list"`（分类卡片），都由 `browseCatalog` 的 `filters.list` 打开：`shelf`、`rank:<id>`（`/web/bookListInCategory/<id>?rank=1&maxIndex=`）、`cat:<id>`（同接口不带 rank），每页 20 本可继续加载。分类数据来自 `/api/rank/indexPage`（与榜单同一个请求）。桌面新增 section 类型 `tiles`、`batch`（`internal/app/plugin_reader_home.go`）；TV 端过滤掉 list 卡片（TV 没有书单页）。
+- 触发入口：桌面 MyWXRead 首页 → `pluginHomeView`；点分类卡片或「查看全部」→ `pluginOpenListFor` → 书单页（复用搜索结果页，标题是榜单/分类名）。
+- **崩溃修复**：用户 13:55 的 crash.log 是 `fqReaderDualLeaf` 空指针（`fq_dual_page.go:882`）。双页模式下左页的按钮（锁定卡片的「重新加载」、章末「下一章」）在绘制中途同步换章，右页随后读到 nil 章节。`fqReaderDualBody` 画完左页后发现章节变了就停止本帧绘制。番茄自己的书同样会触发，是番茄阅读器的老问题。双页锁定卡片也改成和单页共用 `fqLockedCopy`/`fqLockedActions`：微信读书的书显示插件给的原因，「登录」走微信读书扫码，不再出现番茄的「登录网页账号 / 配置外部解析」。
+- 验证：`TestWeReadHomeMirrorsWebIndex`（分区顺序、分类解析、分类书单第 2 页请求 maxIndex=20）、`TestReaderPluginHomeAndQRSignIn`（猜你喜欢一行、换一批、分类展开、查看全部与分类打开书单）、`TestReaderPluginLockedChapterInDualSpread`（去掉守卫时复现同一个 `fq_dual_page.go:882` 崩溃，加上后通过）。开发版实测首页、「精品小说」分类书单、飙升榜全部书单都正常。
+
+## MyWXRead 用番茄阅读器读书 + 进度同步微信读书（2026-12-17）
+
+- **桌面阅读复用 MyFanqie 阅读器**：`internal/fq` 新增外部书源（`fq.ExternalSource`，id 前缀 `plugin-`，见 `internal/fq/external.go`），`Service.BookDetail/Directory/Chapter` 把 `plugin-weread` 路由到插件的 `detail/allEpisodes/readChapter`。点开微信读书的书 → `pluginOpenReaderWork`（`internal/app/plugin_reader.go`）注册书源并调用 `fqOpenChapterAt`，番茄阅读器在插件页全屏渲染（`pluginView` → `pluginReaderView` → `fqReaderView`）：整章分页/双页、翻页手势与点击区、五套背景与字体、自动阅读、听书（非番茄官方音色）、书签、书内查找、目录抽屉、本地续读都直接沿用。番茄专属的段评/评论按钮对外部书源隐藏；锁定卡片显示插件给的原因，「登录」走插件的扫码登录；右下角来源显示「微信读书」。
+- 删除泛化阅读器 `internal/app/text_reader.go`（765 行）及测试、设置里的 `trFontSize/trLineHeight`、`i18n_en_weread.go`（仍在用的 8 条并入 `plugin_i18n.go`）。
+- 本地进度存番茄的 shelf store（续读到段落/滚动比例），`Store.ListShelf/ListRecent` 过滤 `plugin-` 书源，不进番茄书架/最近阅读（桌面与 core 两处都生效）；导入的规则书源不能用 `plugin-` 开头的 id。离开插件模式时把阅读器还给番茄（记下书，回来自动重开），插件页的旧「继续观看」行对阅读类插件隐藏，打开书不再用观看记录里的章节（之前会把人带回第 1 章「封面」）。
+- **进度上报改成网页同款**（ego lite 抓 reader chunk 的 `FETCH_READER_BOOK_READ`）：`appId`=wb+UA 前 12 段长度个位数+h+UA 滚动哈希、`b/c`=encodeE、`ci/co/sm/pr/rt/ts/rn`、`sg`=sha256(ts+rn+token)（token 来自 `/web/getConfig`）、`ps/pc`=e(时间戳)、`s`=chapterSign(sortedQS)。`co` 是段落在解密 XHTML 里的字符位置（实测「版权信息」= 384，与网页记录一致）。打开书时读 `/web/book/getProgress`，从任一设备的阅读位置续读；与本机上次读的是同一章时用本机更细的位置。`wr_skey` 约 1.5 小时过期，接口回 -2012 时用 `wr_rt` 调 `/web/login/renewal` 续期后重试一次（含正文碎片）；图片章节（封面）不再当成锁定章节。
+- 触发入口：桌面 MyWXRead 首页/搜索点书 → `pluginOpenCardFor` → `pluginOpenReaderWork`；翻章/退出 → `fqReaderCheckpoint` → `pluginUploadReadProgress`。TV 走同一插件的 `readChapter/saveChapterProgress`，续读与进度上报应同样生效（未在 TV 上实测）。
+- 验证：`TestReaderPluginBookOpensInFanqieReader`（桌面：在番茄阅读器打开、按插件记录续读、观看记录不改变打开位置、退出后上报进度且不进番茄最近阅读、无评论按钮、来源显示微信读书）、`TestWeReadResumeAndProgressUpload`（续读段落、会话续期、上报字段与签名）、`TestWeReadAppIDDigits`（UA 段长个位数与真实账号记录一致）。真实账号：开发版打开《三体全集》进入番茄阅读器并定位到服务端记录的「版权信息」；同一位置上报被接受（updateTime 更新、offset 384、summary「版权信息」），中途一次测试上报曾把位置写成第 7 段，已用修正后的上报写回原位。
+- 已知局限：会话续期按网页逻辑实现，但本机还没等到真实 `wr_skey` 过期验证过；外部书源的目录走 24h 目录缓存，书更新后最多一天才看到新章。
+
+## MyWXRead 首页仿网页版 + 微信扫码登录（2026-12-17）
+
+- **首页照 weread.qq.com 排版**（接口用 ego lite 从网页版抓的，全部免登录）：居中 Logo 与大搜索框、「最近热搜」chips（`/api/rank/indexPage` 的 hot_search 前 5）、登录后的在读/书架、「大家都在看」（`/api/promo/list`，带推荐语或推荐值）、6 个榜单（飙升/新书/小说/总榜/神作/神作潜力，两列面板、名次、「N 人在读」）。插件契约只加了两种 section type：`chips` 与 `ranking`，桌面通用插件界面按 type 渲染（`internal/app/plugin_reader_home.go`）。任一来源失败只少一块。
+- **微信扫码登录，不再粘贴 Cookie**：照网页版流程，`GET /api/auth/getLoginUid` 拿 uid，二维码内容 `https://weread.qq.com/web/confirm?uid=<uid>`；`/api/auth/getLoginInfo` 是长轮询（未扫码约 55s 回 LOGIN_TIMEOUT），确认后回 `webLoginVid`/`accessToken`，即 `wr_vid`/`wr_skey`。插件实现现有 `qrStart`/`qrPoll` 契约（每次长轮询最多 20s，适配 TV 的 45s 读超时），TV 自动可用；桌面新增 `plugin_qr.go` 原生二维码弹窗，声明 `qr_login` 的插件（微信读书、小红书）点登录直接出二维码，设置页的账号行也改为「登录微信读书 / 退出登录」。
+- 触发入口：桌面切到 MyWXRead → 首页 `pluginHomeView` → `pluginReaderHero`；右上角「登录」或首页「扫码登录」→ `pluginOpenAuth` → `pluginStartQR`（`internal/app/plugin_qr.go`）。
+- 验证：`TestWeReadHomeMirrorsWebIndex`、`TestWeReadQRLogin`（插件）、`TestReaderPluginHomeAndQRSignIn`（桌面界面）；线上实测首页 8 个分区数据齐全；真实微信扫码登录成功（开发版），登录后书架出现、《三体全集》第 15/109 章正文正常解密显示，重启开发版后仍是登录状态（`weread-session.json`）。
+- 已知局限：扫码后若微信要求输入手机上的 4 位验证码（`NEED_OTP`），目前只提示刷新重试，契约里还没有输入通道；本次实测未触发。（进度上报已在下一条修好。）
+
+## MyWXRead 只剩插件：删除桌面原生实现（2026-12-17）
+
+- 删除 `internal/weread`（Go 客户端与加密链）、`cmd/wrsign`、桌面原生界面 `internal/app/wr_state.go`/`wr_ui.go`/`wr_auth.go`、`modeWeread` 及其 Logo；桌面不再隐藏 weread 插件，微信读书在桌面、TV、手机上都是同一个 `internal/plugin/builtin/weread` 插件。旧设置里保存的模式名 `myweread`（当前模式、排序、隐藏）通过 `legacyModeNames` 映射到插件 `weread`；CLI `wr`、`myweread` 照常可用。
+- golden 向量迁到插件：原来插件的 `TestWeReadCryptoGoldens` 只检查能否编译，golden 全在被删的 Go 包里、测的也是 Go 版。现在 `internal/plugin/weread_crypto_test.go` 直接调用 TS 的 `encodeE`/`chapterSign`/`chkStrip`/`decryptDT`/`xhtmlParagraphs` 对照真实抓包（`internal/plugin/testdata/weread/`，段落基线由 Go 版删除前导出）。实测改坏 chapterSign 种子或 dT 置换各一处，测试都会失败。
+- 顺带修的插件问题（真实渲染/线上实测发现）：
+  - 搜索参数是 `keyword` 不是 `query`：传 `query` 服务端照样 200 但 books 恒为空，原生 Go 版同样有这个错误，此前搜索一直搜不到书。
+  - 封面 `replace("s:", "t6:")` 把 `https:` 改成了 `httpt6:`，所有封面都是坏链；改为路径上的 `s_` → `t6_` 大图。
+  - `authStatus` 返回 `authenticated`，宿主读的是 `signed_in`，所以无论是否登录都显示未登录（MyXHS 同样问题，一并修复）。
+  - 未登录时详情/目录/正文返回 -2010「用户不存在」，改为提示先登录；只有搜索免登录。
+- 桌面通用插件界面为阅读类插件（reader 能力）调整：首页标题「我的书架」、未登录时显示登录引导并可直接打开导入；搜索页显示「本相关书籍」；阅读类插件不再被当成电台（原来 read_listen 分组一律按电台渲染）；右上角未登录显示「登录」（有额度的插件仍显示「会话 / 额度」）；插件 Cookie 导入支持粘贴 DevTools 的 Copy as cURL（原来提示可以粘贴 cURL，实际会因为换行被拒绝）。微信读书去掉了没有内容的 catalog 能力。
+- 触发入口：桌面选择 MyWXRead（`internal/app/plugin_ui.go` `pluginHomeView`/搜索页，`plugin_state.go` `pluginImportCookieFor`）。测试：`TestReaderPluginSignedOutShelfImportsCurlCookie`、`TestWeReadImportedCookieSignsIn`、`TestWeReadSearchSendsKeyword`、`TestWeReadCryptoGoldens`、`TestModeLayoutSettings`（旧名迁移）。真实开发版截图确认：书架登录引导、搜索 24 本带封面、未登录打开书显示登录提示。
+- 已知局限：（登录后书架与正文已在下一条之前用真实账号验证；进度上报见最上面一条。）
+
+## MyXHS / MyWXRead 评审修复（2026-12-17，插件 0.1.1）
+
+- **MyWXRead 书架在 TV 上为空**：`shelf` 频道原为 `kind: grid`，core 把它路由到 `browseCatalog`（空 query 直接返回空），`homeFeed` 从未被调用；改为 `kind: shelves`。没有实现的「榜单」频道已删除。触发：TV 进入微信读书 → 默认/书架 tab（`internal/core/mode_plugin.go:353` → `weread/plugin.ts` `homeFeed`）。回归测试 `TestWeReadShelfChannelServesHomeFeed`。
+- **MyXHS「频道」tab**：`browseCatalog` 原先忽略 `filters.category`、也不带 cursor，10 个分类和每一页都是同一份推荐流；现在按分类映射 homefeed category，并把每页的 `cursor_score` 存进 kv，下一页按页码取回。触发：TV 小红书 → 频道 tab → 选分类/下滑翻页。线上实测「美食」返回美食笔记。回归测试 `TestXHSExploreChannelFollowsCategoryAndCursor`。
+- **MyXHS 信息流卡片标题全是「小红书笔记」**：homefeed 的 note_card 只给 `display_title`，`noteToCard` 只读 `title`。线上实测修复后标题正常。
+- **MyXHS 扫码登录**：会话原存在模块变量里，宿主是 worker 池，轮询期间只要有并发 hook（例如加载信息流），`qrPoll` 就会落到另一个 worker 上，误报「二维码已过期」；改存 kv。回归测试 `TestXHSQRPollOnAnotherWorker`。
+- **网络白名单**：两个 manifest 都删掉了 `"*"`（moejs 见到 `"*"` 就放行所有 host），以及 `sns-img-*.xhscdn.com` 这类 moejs 不支持的中间通配符。封面和视频走 media client，不受影响；`TestXHSLiveSmoke` 线上通过。
+- **0101 签名回归**：`TestXHSCmpUpstream` 原先只打日志，现在断言 x3/x-s/x-s-common。实测把 `MNS0101_KEYSTREAM` 改坏一个字符，新断言会失败，而原有的 0301 golden 测试照样通过。
+- 少发请求：小红书最近一条笔记缓存 5 分钟（详情→播放不再重复请求 `/feed`）；微信读书记住每本书的 epub/txt 格式，翻章不再每章都拉一次书籍信息。
+- 已知局限：
+  - 小红书游客会话第二次请求 homefeed（任何分类，包括推荐翻页）就会触发人机验证，详情、联想、评论则不受影响；登录态下未测。这是之前就有的问题，此前线上只测过第 1 页。
+  - （已修，见最上面一条）微信读书进度上报 `/web/book/read` 的参数格式不对：网页版实际发 `b/c`（encodeE）、`ci`、`co`、`pr`、`rt`、`sg=sha256(ts+rn+KEY)`、`s=chapterSign(sortedQS)`（公开实现 funnyzak/weread-bot、findmover/wxread），插件（`weread/api.ts` `uploadProgress`）发的是 `bookId/progress/sig:""`。`appId`/`ps`/`pc` 的生成规则需要拿真实账号抓一次包才能确定。
+  - （已解决，见上条）当时桌面走 Go、TV 走 TS 两份实现。
+
+## MyWXRead 微信读书插件化：reader 契约 + 加密链 TS 移植（2026-12-17）
+
+- **插件契约扩展**：`internal/plugin` 新增 `CapReader`/`ChapterContent`/`ChapterProgress`/`ChapterReader` 可选接口（与 QRAuthenticator 同模式），`readChapter`/`saveChapterProgress` 两个沙箱 hook；core 新增泛化端点 `GET /api/v1/modes/{mode}/chapter` 与 `POST /api/v1/modes/{mode}/progress`（任何实现 chapterServer 的 adapter——fanqie/weread/reader 插件），legacy `/api/v1/weread/chapter` 保留转发兼容旧 TV 客户端。
+- **weread 彻底插件化**：builtin Go mode 移除（modeMeta/builtinModes/adapter），`internal/plugin/builtin/weread` 作为预装插件独占 `weread` id（与 dongpian 同机制），插件市场种子表登记 MyWXRead。
+- **加密链 TS 移植**（逆向结论见 testdata/weread/ANALYSIS.md）：`crypto.ts`（encodeE/sortedQS/chapterSign/chkStrip/dtPositions/decryptDT）+ `chapter.ts`（chapterContentParams/decryptFragments/xhtmlParagraphs/splitLines）。golden 验证 20/20：encodeE 三向量、chapterSign a6287e40、decryptDT 对真实捕获 7706 字节级一致、xhtmlParagraphs 11 段逐条一致；Go 沙箱 wire 测试用逆置换加密 fixture 端到端解密通过。
+- **api.ts/plugin.ts**：书架同步（homeFeed）、web 搜索免登录（browseCatalog/suggest）、detail/episodes 目录映射（chapterUid token 化 + kv 缓存）、readChapter（epub e0..e3 / txt t0/t1 碎片并行解密、{} 空响应→locked）、saveChapterProgress（/web/book/read）、cookie 导入登录。
+- **TV 端泛化**：`readChapter/saveReadProgress` 统一走 `modes/{id}/chapter` 泛化路由；reader 入口判定 `isReadableSource` 支持任何带 reader 能力的插件模式。
+- 桌面壳泛化阅读器另见下条（进行中）。
+- internal/weread Go 包保留为算法参考实现与 golden 测试载体（core 不再接线）。
+
+## 小红书插件评论区 + 图文无水印修复（2026-12-17）
+
+- 插件契约新增 `comments`/`comment_post` 能力与 `Commenter`/`CommentPoster` 可选接口：`comments(workID, cursor, rootCommentID, replyCursor)` 一级分页与楼中楼展开合一（rootCommentID 非空走 `comment/sub/page`）、`postComment` 发表一级或回复；桌面端 `plugin_comments.go` 通用评论区挂在图文画廊侧栏与视频播放页抽屉（头像/作者/时间/IP 属地/点赞数/带图评论/展开回复/分页/回复输入框）。
+- 图文图片修复：`notes_pre_post`/`spectrum`/`.jpg` 三种已知形状重建为 `ci.xiaohongshu.com` 无水印永久链（token 必须保留 `notes_pre_post/` 目录段，上游 Spider_XHS 同款规则），其余形状直接用接口返回的原始签名 `url_default`（裸 token 重建是死链）。线上实测 13/13 张全部 200。
+- 验证：wire 测试覆盖 comment/page+sub/page+post 的字段映射与游标；`TestXHSLiveSmoke` 线上实测一级评论真实数据（作者/内容/点赞/楼中楼数/分页游标）。已知局限：游客态 `comment/sub/page` 触发人机验证（服务端风控），登录态解锁；发表评论需登录态（`/comment/post` 需 x-rap-param，已实现但未在真实账号上实测）。
+
+## 小红书（MyXHS）插件：Web 端签名栈还原 + 扫码登录契约（2026-12-16）
+
+- 新增内置插件 `internal/plugin/builtin/xhs`（市场按需安装，不在首启预装列表）：`crypto.ts`（CRC32/gens9、xxHash32、murmur3_32、SHA-1、RC4、XXTEA、AES-128-ECB 可换 S 盒、AES-256-GCM 解密、X25519 BigInt、gzip 存储块、自定义 Base64/58 字母表）、`sign.ts`（144 字节明文帧、dsf、MNS 0101/0201/0301 三档签名、`XYS_` 信封、x-s-common、xy-direction、`x-rap-param` 指纹模板、XYW_ 回退；signVersion 4.4.3 / webBuild 6.57.6 常量内嵌）、`api.ts`（a1/webId 本地生成、`_dsl`/b1 会话自举、webSsk X25519+AES-256-GCM 激活、riskHeaders、签名请求与错误映射）、`plugin.ts`（契约 hooks）。完整算法与常量基线见 `docs/xhs-web-signing-spec.md`。
+- 内容侧：推荐首页 cursor 翻页；视频频道走 `short_feed` 沉浸式播单；搜索走 `so.xiaohongshu.com` 的 `search/notes`（综合/最新/最热/评论最多/收藏最多排序 + 全部/视频/图文类型筛选 + `search/hint_list` 联想）；详情区分视频笔记（`video.media.stream.h264/h265/av1` 多码率流 + `origin_video_key` 兜底）与图文笔记（`content_kind="gallery"` 图集，优先 `ci.xiaohongshu.com` 无水印原图）。note_id 编码为 `xhs:<id>:<xsecToken>`，搜索框可直开 `xiaohongshu.com` 链接。
+- 契约扩展：`plugin/types.go` 新增 `CapQRLogin` + 可选接口 `QRAuthenticator`（`QRSessionStart/QRSessionPoll`），`scriptInstance` 实现两个新 hook（`qrStart`/`qrPoll`），`pluginMode.Auth/QRStart/QRPoll` 据此暴露扫码登录——小红书 App 扫一扫 `qrcode/create`+`status` 轮询，确认后 `web_session` 落盘；Cookie 导入仍是兜底通道（461/471/`-1` 风控时建议走扫码助手/桌面伴侣导入）。
+- 验证：`TestXHSSignGoldenVector` 用固定输入（version/ts/loadts/seq/envConst/a1）复现抓包 golden vector 的 x-s 与 x3（逐字节一致）；`TestXHSCryptoPrimitives` 校验 CRC32/gens9/xxHash32/murmur3 参考值；`TestXHSWireSearchAndDetail` 用 httptest 假服务端验证签名头（x-s/x-s-common/x-rap-param/xy-direction）+ 搜索/信息流/详情/联想的 wire 行为；`TestXHSBundleInstallAndOpen` 走市场安装链路。全仓 `go test -short . ./internal/...` 通过。
+- 线上实测（2026-12-17）：推荐信息流（24 卡片）、笔记详情、图文图集、视频播放 URL 解析、搜索联想全部通过真实服务器签名验证；`webprofile`/`login/activate`/QR create 全链 200。根因修复：`MNS0101_KEYSTREAM` 内嵌少 3 个 b64 字符导致 keystream 全错（406），已用上游权威常量替换并加 `TestXHSCmpUpstream` 逐字节回归；信封补 `x5`/`x6`/`x7`（webSsk 激活后）；视频流 codec 键适配 EF4–EF7；suggest 改 `search/recommend`（成功码 1000）。
+- 已知局限：`search/notes`（so 域）签名正确但服务端返回 -104 要求登录态（游客会话权限策略，导入 Cookie 或扫码登录后可用）；JSVMP websectiga 已移植为 `websectiga.ts`（moejs 内 eval 服务端 VM 程序）但未在完整风控链路压测；B1 指纹模板是抓包基准值；Go `net/http` 无法精确控制请求头顺序（风控的一个维度）；未在真实登录账号上实测扫码登录闭环。
+
+## 央视官方直播只有声音没画面（2026-12-16）
+
+- 央视 VDN 的 `cdrm` 线路是 H5E 加密 H.264：片数据被加扰，系统播放器解出来是整片灰屏，只有声音。桌面端用隐藏 WebView 加载 tv.cctv.com，跑官方 `CNTVModule`（WASM）解每个片，本地代理把解好的 NAL 塞回 TS（`internal/media/h5e_live.go`、`internal/app/cctv_h5e.go`）。
+- 后处理照官方 `liveplayer_controls.js`：只解大于 128 字节的 1/5 型片（更小的片本来就是明文）；SPS 只喂给模块，保留原字节、清掉保留位；解出的片中点（输出长度 >> 1）的 16 字节还要和 xorshift 密钥流异或（种子是媒体标签 `h5player_player` 的 FNV-1a）；模块输出自带 `00 00 03`，只转义 `00 00 00/01/02`。整页只建一个模块（每个 16 MB），和官方一致，切频道不再泄漏。
+- 插件宿主在装了解密器时给 `host.config().cctvH5E = true`。CCTV 插件 0.1.6 只在有这个标志时把官方线路排在前面，否则明文公共源优先（旧版 app、Android TV、iOS、网页版都没有解密器，插件 0.1.5 在它们上面默认只有声音）。
+- 已知局限：官方对 liveVersion 3（SPS 第 3 字节低 2 位为 3）还会对片头字节做一次查表替换，2026-12-16 所有频道都是 2，没有流可以验证，所以没做；以后出现 3 时画面会花。
+- 验证：抓 CCTV-1/2/5/6/13/14/5+ 的真实切片，用无头 Chrome 跑官方模块、用这里的 Go 代码重建 TS，ffmpeg 解码 14 个切片全是 0 错误（原始切片每个 15–107 条错误）。装好的测试版（11707646）在 macOS 上点开 CCTV-1，默认「腾讯云 · 自适应」加密线路出画、画面在动，诊断日志 36 个切片全部解密、0 失败（首个 2.6 秒含 WebView 冷启动，之后 50–250 ms）。Windows、Linux 没有实测。
+
+## 手机端同步并切换抖音多账号（2026-12-15，#787）
+
+- 桌面端每个抖音账号的 Cookie 存在各自的 WebView 会话里，以前同步只带走当前账号的 `cookies.json`。现在桌面导出（客厅伴侣与 WebDAV 共用 `companionExportWithPlugins`）额外写 `Douyin/douyin-accounts-cookies.json`（`dy.LoginsFile`）：每个已保存账号的 sec_uid、昵称、头像和它会话里的 Cookie；登录已失效的账号不导出。文件名以 `-cookies.json` 结尾，WebDAV 现有规则直接把它当登录文件。
+- 手机或电视导入时与本机已有的账号合并（同一账号用新来的 Cookie，只在本机的账号保留），被同步覆盖的本机当前登录也先存进列表。「正在用哪个账号」不单独存：就是 `cookies.json` 里 sessionid 对上的那个，两个文件不会互相矛盾。
+- core 给抖音实现了已有的 `accountSwitcher`（列表、切换、移除）并标 `multiAccount`，Android 沿用 YouTube 那套账号弹窗：点账号切换，「移除」忘掉，「添加账号」在手机上开网页登录、电视上开扫码。添加前先清掉 WebView 里的抖音 Cookie，不然登录页会直接显示当前账号；新登录导入时，原来的账号自动留在列表里。退出当前账号后，列表里剩下的第一个接替，和桌面一致。切换后清掉推荐、评论、私信等缓存，下一次 WebView 调用会按新账号重新注入 Cookie。
+- 已知局限：手机切到「不是电脑当前账号」的同步账号后，点赞、评论这类写操作仍走电脑的页面，core 会因为电脑登录对不上而提示重新登录；要在手机上写，需要在手机上用网页登录这个账号。手机上加的账号不会回传给桌面的多账号列表（桌面只认它自己的 WebView 会话）。B 站等其他平台的多账号同步没有做。
+- 用 Go 测试（模拟桌面账号文件导出、导入合并、切换、移除、退出接替）和 Robolectric（账号列表一键切换、添加账号打开网页登录、只清抖音 Cookie）验证。未在真机和真实抖音账号上切换过。
+
+## Android 抖音二级评论的验证（2026-12-15，#761）
+
+- 实测（2026-12-15）：游客 Go 客户端请求 `/aweme/v1/web/comment/list/reply/`，3 个视频 3/3 都带 `X-Vc-Bdturing-Parameters` 被扣下，一级评论正常；在真实 Chromium 的抖音页里 fetch 同一个回复接口，页面直接弹出「依次点击文字」验证码。所以触发验证不是缺签名参数，是抖音对回复列表本身的风控。桌面端能用，是因为它有可见的验证面板；Android 只把错误映射成「去配对的电脑上刷一下」，用户在手机上没有任何地方能过验证，去官方 App 也不算（不同设备）。
+- dy 层把被扣下的读请求包成 `*dy.VerifyError{URL}`（仍是 `ErrVerify`），记下页面该怎么请求它。core 在本机 WebView 负责读页面时（本机网页登录，或根本没配对电脑）把评论、回复的这类错误改成 `need_verify`，`Error.verify` 带 `pageUrl`（`dy.LoginURL`）和 `probeUrl`。action 仍是 companion，iOS 等旧客户端照旧。新增 `POST /api/v1/auth/{mode}/verified`：保存页面 Cookie，并让回复在 10 分钟内走页面（Douyin 刚验证完仍会扣 Go 客户端的请求，与桌面一致）。
+- Android 手机端：评论或回复失败带 `verify` 时显示「去验证」，弹出可见的抖音页（与隐藏签名页共用 Cookie），在页面里反复 fetch 被扣的那个请求，抖音脚本会在这个可见页面弹出验证码；判定规则照搬桌面 `verifyProbePassed`。通过后通知 core 并自动重试。电视遥控器点不了验证码，TV 端仍只给「连接桌面伴侣」。
+- 登录保存在已配对电脑上的账号，页面读请求走电脑，本机验证没用，所以不提供。
+- 用 Go 测试（模拟 Douyin 扣请求、模拟桥）和 Robolectric（点「去验证」、通过后重试拿到回复）验证。未在 Android 16 真机、真实账号上过一遍真验证码；验证通过后 Douyin 会放行多久、隐藏页与可见页是否总能共享通过状态，都还没实测。
+
+## 电脑关机后电视 T3 卡住（2026-12-15，#812）
+
+- 电视每 15 秒在伴侣事件流上 ping 一次电脑，10 秒没回就断开、算离线。以前电脑断电不会发 FIN，事件流要等 TCP 超时几分钟才断，期间 `Online()` 一直是真，T3 请求全发给已关机的电脑。离线后，打开了本机解析的电视直接走本机 DEX，不再先去连电脑。
+- tvbox 连桌面引擎的 HTTP 连接加了 5 秒建连超时。离线判定前发出的那次请求不再等系统几分钟的 connect 超时，失败后马上交给本机引擎。
+- 已配对但电脑离线、本机解析关闭时，片库报错改说「已配对的电脑现在不在线」，错误码仍是 `need_local_t3`，Android 报错页照旧给「本机解析 T3」一键开启。
+- 本机解析仍默认关闭：它会下载并以应用权限运行订阅里的代码（#690 的安全边界），由用户在报错页或设置里明确开启。
+- 用 synctest 模拟断电（连接静默、无 FIN）和 Go 测试（模拟订阅、模拟桥、离线伴侣）验证。未在真机电视和真实电脑断电下实测。
+
+## Windows 开系统代理后 B 站无法播放（2026-12-15，#772）
+
+- Media Foundation 报 `0xc00d0035`（NS_E_SERVER_NOT_FOUND，网络源连不上本地回环代理）时，AVC 的 DASH 点播和 MP4 改走已有的 Source Reader 兜底：Go 下载整段写成本地文件，MF 只读文件、不再联网。红果的重试判定 `hgSourceReaderError` 同样收下这个错误码。
+- 引擎已经报错的播放器不再被无画面计时器判成卡住：之前最后一档失败 20 秒后会记一条 `player stall`，并把界面上的 MF 错误换成「no picture for 20 s」。
+- `MF server not found` 日志补上 `media_requests`，下次能直接看出 MF 有没有请求过分片。
+- **已知局限**：没有在真机 Windows + Sparkle 上复现或验证，当时 MSI 离线。MF 的 HLS 网络源明明设了「回环不走代理」的定位器，为什么还是连不上本地代理，仍然只是推断（与 #258 同类），没有抓到 MF 把分片请求发到了哪里。兜底要先下完整段才出画面，受 45 秒和 512 MiB 限制，长视频或慢网会超时，之后再换下一档清晰度。HEVC 的 DASH 候选不走兜底（`sourceReaderCandidate` 只收 AVC），会先失败一次再换到 AVC 候选。
+
+## iOS 评论数、听抖音、片库搜索与按平台分组的热搜（2026-12-14）
+
+- 短视频右侧栏的评论数取自内核播放会话里的 `commentCount`，会话到达后连同点赞数一起刷新；没有评论数的平台（TikTok、红果等）仍显示「评论」。
+- 听抖音（TikTok 叫「听音频」）是右侧栏的耳机按钮，和桌面端一样只在本次短视频流里有效，不写进设置。开启后画面换成封面，切到后台或锁屏也继续播放，播完自动接下一条。锁屏可以暂停、播放、切上一条和下一条，但只在短视频流还在屏幕上时生效；离开短视频流页面会交还锁屏控制。锁屏谁说了算由 `NowPlayingOwner` 决定，最后开始播放的一方（喜马拉雅或听抖音）拥有锁屏。
+- 搜索页默认只搜当前平台，热搜也只显示这个平台的；「全部」才做全平台聚合搜索，热搜按平台分组、每组前 5 条。内核不标注内置平台有没有热搜，「全部」页只请求抖音、B 站、红果、人人、喜马拉雅和声明了 suggest 的插件，这份名单写在 `SearchViewController.hotSearchModes`，内核新增 `Hot` 实现时要同步改。
+- 片库搜索框跨继续观看、收藏追剧、书架订阅和离线下载查找片名、简介和作者，只在本机已加载的数据里找：继续观看是内核最近 60 条，收藏和书架是各平台第一页。
+
+## iOS 投币三连、抖音不感兴趣、红果云同步与隐藏精选（2026-12-14）
+
+- B 站视频的互动区新增「投币」「三连」，仅当 core 对该视频给出 `canLike` 时显示，番剧季没有。core 固定投 1 枚且不顺带点赞，PlayActions 里没有投币状态，所以按钮不会显示「已投」。硬币不足、投满等 B 站错误以「操作失败：…」提示。模拟器只验证了未登录时 core 返回 need_login、界面提示去登录，没有用登录账号实际投币。
+- 抖音「不感兴趣」入口在短视频流分享面板。浏览页网格卡片（如「精选」）还没有这个入口。
+- 红果在进入模式时同步（45 秒节流），登录后立即同步。回到前台不会触发同步，TV 端会。模拟器里没有红果账号，同步节流只有单测覆盖。「我的预约」只在登录后出现，长按删除没有在模拟器里实际点过。
+
+## iOS 插件市场与插件 AI 找片（2026-12-14）
+
+- 市场列表和安装都放在 Go core：`GET /api/v1/plugins/market` 合并官方索引和本机已装插件，由 core 用 `plugin.CompareVersions` 判定未安装、已安装或可更新。`POST /api/v1/plugins/market/{id}/install` 下载市场插件包并安装，更新走同一路由。TV 也能直接用这两个路由。`DELETE /api/v1/plugins/{id}` 改用 `Registry.Uninstall`，和桌面一样可以卸载预装的懂片帝，之后可从市场重装。
+- iOS「设置 → 平台与账号 → 插件市场」支持列出、安装、更新、卸载。模式切换面板、侧栏和「平台显隐与分组」只显示 core 已安装的插件模式。当前插件模式声明 `ai_search` 时，搜索页多一个「AI 找片」范围。
+- 局限：iOS 的模式列表是固定的 `ModeID` 枚举，只有懂片帝有模式页。网络电台等其他插件可以安装，市场里会标注「iOS 暂无该插件的模式页」，但不会出现在模式切换里。
+- 局限：AI 找片要等插件生成完整回答才返回，iOS 请求空闲超时 45 秒，超过会失败。本机实测懂片帝一次在 13 秒内返回。懂片帝的 AI 结果不带海报，iOS 显示占位图，普通搜索结果有海报。
+- core 没有用户自定义的市场订阅源，只读官方索引（R2，失败回退 GitHub）。iOS 也没有桌面端那样的后台更新检查和红点，可更新状态要打开插件市场才看得到。
+- 用独立 iPhone 17 Pro 模拟器（iOS 27.2）和真实 core 跑了一个临时 XCUITest（未提交）：卸载预装的懂片帝后模式消失，从市场安装后模式重新出现，在懂片帝里搜「凡人修仙传」返回 19 条，AI 找片返回回答和 36 条结果，最后卸载，模式再次消失。
+
+## Windows 红果首帧黑屏和 HEVC 解码失败（2026-12-14，#701）
+
+- 红果收到视频数据却连续 20 秒没有首帧时，用 Source Reader 重试同一条流。收到解码错误时立即重试。红果负责切换清晰度和重试，通用播放器不再重复下载同一档。
+- 如果 Windows 拒绝解码，播放器用内置 HEVC 解码器读取已下载的 MP4，音频仍由 Windows 解码。当前支持索引在前、带关键帧表的恒定帧率 MP4，限 8 位 4:2:0 有限范围，按 BT.709 转色，单帧最多 2,359,296 像素。分片 MP4 和 10 位视频仍依赖系统解码器。软解也失败时保留系统错误码和 HEVC 扩展安装入口。
+- 内置软解连续播放时，解码和 BT.709 转色并行进行。预读队列最多保留 36 帧 4:2:0 画面，1080p 的像素平面约占 107 MiB。拖动时停掉旧队列，暂停时保留已解出的帧。正常系统解码和清晰度选择保持原样。
+- 在 MSI（Windows 11，Core Ultra 9 185H）上用反馈剧集第 1 集的 1080p 原片做离屏测试。模拟系统拒绝输出 RGB32 后，从第 35 秒起播放 4 秒，交替测 5 轮，软解帧率中位数从 25.20 提高到 29.89 FPS，正常系统解码为 29.94 FPS。整集 2,614 帧用时 87.175 秒，视频时长 87.133 秒。首秒后音画时钟差中位数 7 毫秒，95 分位 47 毫秒，最大 188 毫秒。仍有短暂缓冲。测试进程每 3 秒采样的 Go 堆分配量最高 361 MiB。
+- macOS 上逐帧对比 360p、540p 和 1080p，7,842 帧的 RGBA 校验值与优化前一致，27 次跳转均与顺序播放一致。MSI 已装 HEVC 扩展，尚未在反馈者的 HD Graphics 4600 机器上实测。
+
+## MyTV 电视本机解析 T3 源（2026-12-14，#690）
+
+- 「设置 → 平台与账号」和 MyTV「片源」共用一个实验开关，默认关闭。已配对且桌面引擎可用时优先用桌面。开启后，在未配对、离线或引擎不可用时，Go 经已有的鉴权 WebSocket 调用 Android 的 `DexClassLoader`。没有新增监听端口或运行时依赖。
+- 只加载含 `classes.dex` 的只读 JAR。下载上限 32 MiB，归档展开和磁盘缓存上限各 96 MiB。单次调用最多等待 15 秒，失败按 JAR、类、站点和扩展参数组合记忆一分钟。片源页和搜索结果分别标出「本机可解析」与「必须伴侣」。
+- 第三方代码使用应用自身权限，只应启用可信订阅。超时和取消可停止等待并请求中断，不能强制结束忽略中断的代码。需要 JVM、额外原生库或 Spider 专用代理转发的源仍需伴侣。
+- Android TV API 31 ARM64 模拟器上，用 D8 编译测试 Spider，实测默认关闭不取 JAR、打开后片库和混合搜索返回结果、纯 JVM 源提示伴侣、冷启动保留开关并复用只读文件、关闭后恢复原提示。R8 映射保留三个 CatVod 宿主类名。未实测 Android TV 11 真机、Android 14 及以上的 ART、第三方订阅或真实桌面配对。
+
+## MyTV 本机 T3 的入口（2026-12-15，#747）
+
+- 本机解析关闭且没有可用桌面引擎时，解码器会丢掉全部 type-3 站点，报错只能让人配对电脑。现在丢掉时另记其中含 Java 类名和 JAR 的站点数。片库、搜索和按片名找片报错时，若这些站点能由本机 DEX 引擎运行，错误码改为 `need_local_t3`（动作仍是 companion）。Android 报错页和搜索分区直接给「本机解析 T3」，开启后重试，同时保留「连接桌面伴侣」。iOS 把它当 need_companion。仅含 Python / JS 的订阅仍只提示伴侣。
+- 引擎没改。`;md5;` 后缀、站点自己的 jar 覆盖全局 spider、插件自带 Init 都已支持。仍需伴侣的情况：Spider 播放地址走 `proxy://` 或本机 `/proxy`（需要宿主调用 `proxyLocal` 转发），drpy / Python 脚本源，以及依赖宿主提供的 CatVod 辅助类（如 `com.github.catvod.net.OkHttp`）的 JAR。最后一种这里只提供了 `Spider`、`SpiderDebug`、`Init`，没有用真实第三方 JAR 核对过缺哪些类。
+- 用 Go 测试（模拟订阅和桥）与 Robolectric 验证。未在真机、真实订阅或 iOS 上运行。
+
 ## 抖音私信发送（2026-12-13，#638）
 
 - 文字、表情、图片、视频和文件在发送前核对会话与网页登录状态，由抖音网页的 IM 身份组件补齐设备信息。附件仍由客户端上传。身份组件超时后不再发起发送请求。私信和分享统一解析 JSON 与 Protobuf 回执，遇到仅自己可见或回执缺失时不显示成功。

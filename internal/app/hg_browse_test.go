@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/beilunyang/openhongguo/sdk"
@@ -638,6 +639,33 @@ func TestHGFilterPanelReloadAndDropStaleGen(t *testing.T) {
 	if len(a.hg.filterResult.items) != 1 || a.hg.filterResult.items[0].ID != "new" || tt.HasText("过期古装剧") {
 		t.Fatalf("stale filter response overwrote newer results: %+v", a.hg.filterResult.items)
 	}
+}
+
+func TestSearchSuggestionsCancelOnModeSwitch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var requests []string
+		svc := &stubHGService{suggestFn: func(_ context.Context, q string) ([]string, error) {
+			requests = append(requests, q)
+			return []string{q + "第二季"}, nil
+		}}
+		a := withRoots(&app{mode: modeHongguo, pages: []*page{stub("推荐", 1)}, posted: make(chan func(), 16)})
+		a.hg = &hgApp{svc: svc}
+		for _, ch := range "搜索联想连续输入" {
+			a.query += string(ch)
+			a.hgSuggest()
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if !slices.Equal(requests, []string{"搜索联想连续输入"}) || len(a.posted) != 1 {
+			t.Fatalf("before the UI drains: requests=%v, window updates=%d", requests, len(a.posted))
+		}
+		result := <-a.posted
+		a.switchMode(modeDouyin)
+		result()
+		if len(a.hg.sugs) != 0 {
+			t.Fatalf("stale suggestions after leaving Hongguo: %v", a.hg.sugs)
+		}
+	})
 }
 
 // A press near the top of the dropdown searches this mode: the row that

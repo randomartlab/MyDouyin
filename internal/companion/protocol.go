@@ -114,14 +114,23 @@ type HistorySync struct {
 	Items []hub.Item `json:"items"`
 }
 
+type YTBgChallenge struct {
+	Program        string `json:"program"`
+	GlobalName     string `json:"globalName"`
+	InterpreterURL string `json:"interpreterUrl,omitempty"`
+	InterpreterJS  string `json:"interpreterJs,omitempty"`
+}
+
 // YTPrepareRequest asks the desktop's YouTube signer: with ServerABRURL the n
 // parameter solved and a poToken minted for VideoID; with VideoID alone a
 // poToken; with OrigN and PlayerJSURL alone n solved.
 type YTPrepareRequest struct {
-	VideoID      string `json:"videoId"`
-	ServerABRURL string `json:"serverAbrUrl"`
-	PlayerJSURL  string `json:"playerJsUrl"`
-	OrigN        string `json:"origN"`
+	VideoID      string         `json:"videoId"`
+	ServerABRURL string         `json:"serverAbrUrl"`
+	PlayerJSURL  string         `json:"playerJsUrl"`
+	OrigN        string         `json:"origN"`
+	BgChallenge  *YTBgChallenge `json:"bgChallenge,omitempty"`
+	YTCfgRaw     string         `json:"ytCfgRaw,omitempty"`
 }
 
 type YTPrepareResult struct {
@@ -147,10 +156,13 @@ type WebEvalRequest struct {
 }
 
 type WebCookie struct {
-	Name   string `json:"name"`
-	Value  string `json:"value"`
-	Domain string `json:"domain"`
-	Path   string `json:"path"`
+	Name     string `json:"name"`
+	Value    string `json:"value"`
+	Domain   string `json:"domain"`
+	Path     string `json:"path"`
+	Expires  int64  `json:"expires,omitempty"`
+	Secure   bool   `json:"secure,omitempty"`
+	HTTPOnly bool   `json:"httpOnly,omitempty"`
 }
 
 type WebEvalResult struct {

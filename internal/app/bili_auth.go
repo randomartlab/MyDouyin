@@ -1,8 +1,17 @@
 package app
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -221,6 +230,117 @@ func biliReadACTimeValue(ctx context.Context, p *mygo.Page) string {
 	return strings.TrimSpace(s)
 }
 
+// Settings shows all accounts before their modes have been visited. Only
+// open the local Bilibili profile here if a store exists. Verification waits
+// for entry into MyBili.
+func (a *app) restoreBiliProfile() {
+	dir := a.biliDir()
+	if dir == "" {
+		return
+	}
+	for _, name := range []string{"bilibili-accounts.json", "bilibili-session.json"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		b := a.ensureBili()
+		b.signedIn, b.account = b.svc.LoggedIn(), b.svc.CurrentAccount()
+		if !b.signedIn {
+			raw, err := os.ReadFile(filepath.Join(dir, name))
+			log.Printf("bili: startup no active session store=%s readable=%t valid_json=%t saved_accounts=%d", name, err == nil, json.Valid(raw), len(b.savedAccounts()))
+		}
+		return
+	}
+	log.Print("bili: startup session stores missing")
+}
+
+// NavAccount clears persisted credentials on a negative result. Validate
+// its response before that decision, using the same device and WBI cache.
+// Supplying an API client to bili.New would also set a whole-stream timeout
+// on videos, so keep the library's separate streaming client.
+type desktopBili struct {
+	*bili.Client
+	media *http.Client
+}
+
+func (b *desktopBili) MediaClient() *http.Client { return b.media }
+
+// Only account verification interprets a negative reply as logout. Other
+// callers of /nav (e.g. anonymous WBI key refresh) need the original reply.
+func (b *desktopBili) NavAccount(ctx context.Context) (bili.Account, bool, error) {
+	return b.Client.NavAccount(context.WithValue(ctx, biliNavCheck{}, b.Client))
+}
+
+func newDesktopBili(cfg bili.Config) bili.Service {
+	media := cfg.HTTPClient
+	if media == nil {
+		media = bili.New(bili.Config{Direct: cfg.Direct}).MediaClient()
+		// Match bili.New's API timeouts and connection pool.
+		tr := media.Transport.(*http.Transport).Clone()
+		tr.DialContext = (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+		tr.TLSHandshakeTimeout = 0
+		tr.ResponseHeaderTimeout = 15 * time.Second
+		cfg.HTTPClient = &http.Client{Transport: tr, Timeout: 20 * time.Second}
+	}
+	hc := *cfg.HTTPClient
+	if hc.Transport == nil {
+		hc.Transport = http.DefaultTransport
+	}
+	hc.Transport = biliNavTransport{hc.Transport}
+	cfg.HTTPClient = &hc
+	return &desktopBili{Client: bili.New(cfg), media: media}
+}
+
+type biliNavCheck struct{}
+
+var errBiliNavIncomplete = errors.New("bili: inconclusive nav response")
+
+type biliNavTransport struct{ http.RoundTripper }
+
+func (tr biliNavTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := tr.RoundTripper.RoundTrip(req)
+	svc, _ := req.Context().Value(biliNavCheck{}).(*bili.Client)
+	if err != nil || svc == nil || req.URL.Path != "/x/web-interface/nav" {
+		return resp, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		log.Printf("bili: nav HTTP %d", resp.StatusCode)
+		return resp, nil
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil {
+		return nil, err
+	}
+	var nav struct {
+		Code *int `json:"code"`
+		Data struct {
+			Login *bool           `json:"isLogin"`
+			MID   json.RawMessage `json:"mid"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(raw, &nav) != nil || nav.Code == nil {
+		return nil, errBiliNavIncomplete
+	}
+	mid, _ := strconv.ParseInt(strings.Trim(string(nav.Data.MID), `"`), 10, 64)
+	if *nav.Code != -101 && (*nav.Code != 0 || nav.Data.Login == nil || *nav.Data.Login && mid <= 0) {
+		log.Printf("bili: inconclusive nav code=%d", *nav.Code)
+		return nil, errBiliNavIncomplete
+	}
+	// A switch while /nav was in flight must not invalidate the new account.
+	cookie, _ := req.Cookie("SESSDATA")
+	if cookie == nil || !svc.LoggedIn() {
+		return nil, errBiliNavIncomplete
+	}
+	for _, saved := range svc.Accounts() {
+		if saved.Active && (saved.Session.SESSDATA != cookie.Value || mid > 0 && saved.MID != strconv.FormatInt(mid, 10)) {
+			log.Print("bili: nav account mismatch, ignoring reply")
+			return nil, errBiliNavIncomplete
+		}
+	}
+	resp.Body = io.NopCloser(bytes.NewReader(raw))
+	return resp, nil
+}
+
 // biliCheckAuth validates any persisted Bilibili session on entry to MyBili
 // and triggers RSA-OAEP cookie rotation in the background if needed.
 func (a *app) biliCheckAuth() {
@@ -231,7 +351,9 @@ func (a *app) biliCheckAuth() {
 	b.authChecked = true
 	b.signedIn = b.svc.LoggedIn()
 	b.account = b.svc.CurrentAccount()
-	a.biliRefreshActiveAccountAsync(b)
+	if b.signedIn {
+		a.biliRefreshActiveAccountAsync(b)
+	}
 }
 
 func (a *app) biliRefreshActiveAccountAsync(b *biliApp) {
@@ -240,38 +362,35 @@ func (a *app) biliRefreshActiveAccountAsync(b *biliApp) {
 	}
 	svc := b.svc
 	gen := b.acctGen
-	go func() {
+	verify := func() bool {
 		ctx, cancel := context.WithTimeout(context.Background(), biliRequestTimeout)
+		defer cancel()
 		acc, ok, err := svc.NavAccount(ctx)
-		cancel()
-		if err != nil {
-			return
-		}
 		a.post(func() {
 			if a.bili != b || b.acctGen != gen {
 				return
 			}
-			b.signedIn = ok
-			b.account = acc
-		})
-		if ok {
-			rctx, rcancel := context.WithTimeout(context.Background(), 25*time.Second)
-			refreshed, rerr := svc.CheckAndRefreshCookie(rctx)
-			rcancel()
-			if rerr == nil && refreshed {
-				nctx, ncancel := context.WithTimeout(context.Background(), biliRequestTimeout)
-				acc2, ok2, nerr := svc.NavAccount(nctx)
-				ncancel()
-				if nerr == nil {
-					a.post(func() {
-						if a.bili != b || b.acctGen != gen {
-							return
-						}
-						b.signedIn = ok2
-						b.account = acc2
-					})
-				}
+			if err != nil {
+				log.Printf("bili: nav verification inconclusive (%s), keeping local session", authFailure(err))
+				return
 			}
+			if !ok {
+				log.Print("bili: nav rejected login, signed out")
+			}
+			b.signedIn, b.account = ok, acc
+		})
+		return err == nil && ok
+	}
+	go func() {
+		if !verify() {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+		defer cancel()
+		if refreshed, err := svc.CheckAndRefreshCookie(ctx); err != nil {
+			log.Printf("bili: cookie refresh failed (%s)", authFailure(err))
+		} else if refreshed {
+			verify()
 		}
 	}()
 }
@@ -839,6 +958,9 @@ func (a *app) biliResetAccountViews(b *biliApp) {
 	if b.dynamic != nil {
 		b.dynamic.reset()
 	}
+	if b.liveFollowing != nil {
+		b.liveFollowing.reset()
+	}
 	if b.mine != nil {
 		b.mine.resetAll()
 	}
@@ -848,6 +970,17 @@ func (a *app) biliResetAccountViews(b *biliApp) {
 		}
 	}
 	a.liveReloadPlatformCells("bilibili")
+
+	for _, p := range b.stack {
+		if p.post != nil {
+			p.post.panel = newBiliPostPanel(p.video)
+			a.biliLoadComments(p.post.panel.comments, false)
+		}
+		if p.space != nil && p.space.posts != nil {
+			p.space.posts.resetFeed()
+			a.biliLoadPosts(p.space.posts)
+		}
+	}
 
 	// Immediately upgrade/refresh active player stream, subtitles, video relations,
 	// and comments across the main player and any open child video windows.
@@ -864,7 +997,7 @@ func (a *app) biliResetAccountViews(b *biliApp) {
 		}
 		bp.relLoaded = false
 		a.biliLoadRelations(bp)
-		if bp.comments != nil && bp.comments.aid > 0 {
+		if bp.comments != nil && bp.comments.oid > 0 {
 			a.biliLoadComments(bp.comments, true)
 		}
 	}
@@ -880,6 +1013,8 @@ func (a *app) biliResetAccountViews(b *biliApp) {
 				}
 			case biliRootDynamic:
 				a.biliLoadDynamic(true)
+			case biliRootLiveFollowing:
+				a.biliLoadLiveLobby(false)
 			case biliRootPGC:
 				if b.pgcType == biliPGCMine {
 					a.biliLoadPGCActive(true)
@@ -897,6 +1032,9 @@ func (a *app) biliClearSignedOutViews(b *biliApp) {
 	}
 	if b.dynamic != nil {
 		b.dynamic.reset()
+	}
+	if b.liveFollowing != nil {
+		b.liveFollowing.reset()
 	}
 	if b.mine != nil {
 		b.mine.resetAll()

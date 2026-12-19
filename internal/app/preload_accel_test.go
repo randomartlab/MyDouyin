@@ -13,7 +13,98 @@ import (
 
 	"douyin/internal/dy"
 	"douyin/internal/media"
+	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/ui"
 )
+
+func TestDouyinRefreshesExpiredFeedURLOnce(t *testing.T) {
+	var stale, fresh atomic.Int32
+	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/expired" {
+			stale.Add(1)
+		} else {
+			fresh.Add(1)
+		}
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer cdn.Close()
+	client, asked := fakeDouyin(t, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"status_code":0,"aweme_detail":{"aweme_id":"123","video":{"play_addr":{"url_list":[%q]}}}}`, cdn.URL+"/aweme/v1/play/?id=fresh")
+	})
+	s := &slot{v: dy.Video{ID: "123", PlayURL: cdn.URL + "/expired"}}
+	p := &page{list: []*slot{s}, done: true}
+	a := withRoots(&app{mode: modeDouyin, c: client, pages: []*page{p}, posted: make(chan func(), 4)})
+	a.prepare(s)
+	drain(t, a, func() bool { return !s.loading })
+	if stale.Load() != 1 || fresh.Load() != 1 || len(asked()) != 1 || s.err == nil {
+		t.Fatalf("expired requests=%d detail=%d fresh=%d err=%v", stale.Load(), len(asked()), fresh.Load(), s.err)
+	}
+}
+
+func TestStallRecheckKeepsRecoveredStream(t *testing.T) {
+	var received int64
+	now := time.Now()
+	sp := &streamPlayer{waitFrom: now.Add(-vodStallReload), lastUpdate: now,
+		progressFn: func() (int64, time.Time) { return received, now }}
+	s := &slot{players: players{vp: sp}}
+	a := &app{posted: make(chan func(), 1)}
+	if !a.reloadStalledVideo(s) {
+		t.Fatal("expected a queued reopen")
+	}
+	received += 150 << 10
+	(<-a.posted)()
+	if sp.closed || s.vp != sp {
+		t.Fatal("reopened after the CDN resumed")
+	}
+}
+
+func TestDouyinPreloadYieldsToStalledPicture(t *testing.T) {
+	started, stopped := make(chan struct{}), make(chan struct{})
+	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-r.Context().Done()
+		close(stopped)
+	}))
+	defer cdn.Close()
+	vp, err := ui.NewVideoPlayer(still{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vp.Close()
+	sp := &streamPlayer{engine: vp}
+	current := &slot{players: players{vp: sp}}
+	next := &slot{v: dy.Video{ID: "2", PlayURL: cdn.URL + "/next"}}
+	p := &page{list: []*slot{current, next}}
+	a := withRoots(&app{win: &mygo.Window{}, mode: modeDouyin, pages: []*page{p}})
+	defer a.preload.close()
+	a.preloadNextVideo(p)
+	if a.preload.asset != nil {
+		t.Fatal("preloaded before first picture")
+	}
+	now := time.Now()
+	sp.watchState(now, true, false, true, 0, 1)
+	a.watch(current, 0)
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("no preload after first picture")
+	}
+	copySlot := &slot{v: next.v}
+	p.list[1] = copySlot
+	asset := a.preload.asset
+	a.preloadNextVideo(p)
+	if a.preload.asset != asset || a.preload.matches(copySlot, next.v.PlayURL+"?renewed") {
+		t.Fatal("did not reuse identical video or kept a stale signature")
+	}
+	// The clock advances while Media Foundation shows the same frame.
+	sp.watchState(now.Add(seekBufferDelay), true, false, true, seekBufferDelay, 1)
+	a.watch(current, seekBufferDelay)
+	select {
+	case <-stopped:
+	case <-time.After(2 * time.Second):
+		t.Fatal("preload still using bandwidth during picture stall")
+	}
+}
 
 // #392: A fresh feed batch prewarms connections for its first 3 VOD items
 // (skipping live rooms and photo albums), and preloadNextVideo prewarms the

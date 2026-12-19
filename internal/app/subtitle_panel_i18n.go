@@ -1,0 +1,32 @@
+package app
+
+// English for 字幕 beside the video, subtitle export and their switches (#920, #921).
+func init() {
+	enText["启用侧栏字幕列表"] = "Subtitle list in side panel"
+	enText["播放器侧栏显示「字幕」，列出全部字幕，可搜索、点击跳转"] = "Adds a Subtitles tab to the player's side panel that lists every line, searchable and clickable to seek"
+	enText["启用侧栏字幕列表开关"] = "Subtitle list in side panel switch"
+	enText["AI 字幕识别完成后自动缓存为本地 .srt"] = "Cache finished AI subtitles as local .srt"
+	enText["视频播放到结尾且识别完整时保存，再次播放直接载入，不再重复识别"] = "Saved once a video plays to the end fully transcribed; loaded next time instead of transcribing again"
+	enText["AI 字幕自动缓存开关"] = "AI subtitle cache switch"
+	enText["下载视频时同步下载可用字幕"] = "Download subtitles with videos"
+	enText["抖音、TikTok 与 B 站视频有字幕时，同时保存同名 .srt 到视频旁，不含弹幕"] = "Saves a matching .srt beside Douyin, TikTok and Bilibili videos that have subtitles, without bullet comments"
+	enText["下载视频时同步下载可用字幕开关"] = "Download subtitles with videos switch"
+	enText["译文"] = "Translation"
+	enText["双语"] = "Bilingual"
+	enText["暂无可导出的字幕"] = "No subtitles to export"
+	enText["保存字幕失败：%s"] = "Couldn't save subtitles: %s"
+	enText["已保存字幕：%s"] = "Subtitles saved: %s"
+	enText["已复制字幕全文"] = "Full transcript copied"
+	enText["搜索字幕"] = "Search subtitles"
+	enText["自动跟随"] = "Auto-follow"
+	enText["自动跟随开关"] = "Auto-follow switch"
+	enText["%d 条匹配"] = "%d matches"
+	enText["开启字幕或 AI 实时字幕后，这里会列出全部字幕"] = "Turn on subtitles or AI live subtitles to list every line here"
+	enText["没有匹配的字幕"] = "No matching lines"
+	enText["下载字幕 .%s"] = "Download subtitles as .%s"
+	enText["复制全文"] = "Copy all"
+	enText["复制字幕全文"] = "Copy full transcript"
+	enText["带时间复制"] = "Copy with times"
+	enText["复制带时间戳的字幕全文"] = "Copy full transcript with timestamps"
+	enText["导出字幕：%s"] = "Export subtitles: %s"
+}

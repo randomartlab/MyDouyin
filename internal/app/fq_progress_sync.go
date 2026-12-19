@@ -549,6 +549,16 @@ func (a *app) fqProgressUploadCurrent(f *fqApp, rd *fqReaderState) {
 	if f == nil || rd == nil || !a.fqRecordHistoryEnabled() {
 		return
 	}
+	if fq.IsExternalSource(rd.sourceID) {
+		// A reader plugin's book goes up to the plugin (weread.qq.com's
+		// progress), but not before layout restored the saved position,
+		// which it would clobber.
+		if rd.chapter != nil && !rd.chapter.Locked && rd.pendingPara < 0 && rd.pendingRestoreRatio < 0 {
+			a.pluginUploadReadProgress(rd.sourceID, rd.bookID, rd.itemID, rd.currentParagraphIndex())
+			f.progressSync.idleDirty = false
+		}
+		return
+	}
 	if !a.fqCanSyncCloudProgress(f, rd.sourceID) {
 		return
 	}

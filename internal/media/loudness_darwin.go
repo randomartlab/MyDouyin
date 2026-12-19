@@ -1,3 +1,5 @@
+//go:build darwin && !ios
+
 package media
 
 import (
@@ -35,12 +37,14 @@ var (
 	acDispose    func(conv uintptr) int32
 	acSetProp    func(conv uintptr, id, size uint32, data unsafe.Pointer) int32
 	acFillBuffer func(conv, proc, userData uintptr, packets *uint32, out *audioBufferList1, descs uintptr) int32
+	acGetProp    func(conv uintptr, id uint32, size *uint32, data unsafe.Pointer) int32
 
 	cmFormatSubType func(desc uintptr) uint32
 	cmAudioASBD     func(desc uintptr) uintptr // *audioStreamBasicDescription
 
-	tapCallbacks   [52]byte // MTAudioProcessingTapCallbacks, packed to 4 bytes but for clientInfo
-	acInputProcPtr uintptr
+	tapCallbacks    [52]byte // MTAudioProcessingTapCallbacks, packed to 4 bytes but for clientInfo
+	acInputProcPtr  uintptr
+	pcmInputProcPtr uintptr // live_boost_darwin.go's encoder input
 )
 
 const (
@@ -108,6 +112,7 @@ func loudnessInit() {
 	purego.RegisterLibFunc(&acDispose, at, "AudioConverterDispose")
 	purego.RegisterLibFunc(&acSetProp, at, "AudioConverterSetProperty")
 	purego.RegisterLibFunc(&acFillBuffer, at, "AudioConverterFillComplexBuffer")
+	purego.RegisterLibFunc(&acGetProp, at, "AudioConverterGetProperty")
 
 	// version 0 at 0; clientInfo, init, finalize, prepare, unprepare and
 	// process at 4, 12, ... 44: the header packs the struct to 4 bytes.
@@ -118,6 +123,7 @@ func loudnessInit() {
 		binary.LittleEndian.PutUint64(tapCallbacks[12+8*i:], uint64(fn))
 	}
 	acInputProcPtr = purego.NewCallback(aacInputProc)
+	pcmInputProcPtr = purego.NewCallback(pcmInputProc)
 }
 
 // ptrAt turns an address C gave into a pointer to T.
@@ -131,11 +137,13 @@ type tapState struct {
 	enabled atomic.Bool // levelling, rather than passing the audio through
 	active  atomic.Bool // the tap has had audio: it, not the volume, levels
 	meta    atomic.Pointer[LoudnessMeta]
+	boost   softBoost // the volume over 1, which AVPlayer's own cannot give (#922)
 
 	// Set by prepare, read by process; prepared orders them.
 	prepared    atomic.Bool
 	format      bool // float32 PCM with at most loudnessMaxChannels channels
 	channels    int
+	rate        float64
 	interleaved bool
 	chans       [loudnessMaxChannels][]float32
 
@@ -220,6 +228,7 @@ func tapPrepare(tap, maxFrames, format uintptr) {
 	}
 	f := ptrAt[audioStreamBasicDescription](format)
 	st.channels = int(f.ChannelsPerFrame)
+	st.rate = f.SampleRate
 	st.interleaved = f.FormatFlags&audioFlagNonInterleaved == 0
 	st.format = f.FormatID == fourccLPCM && f.FormatFlags&audioFlagIsFloat != 0 && f.BitsPerChannel == 32 &&
 		st.channels >= 1 && st.channels <= loudnessMaxChannels
@@ -247,7 +256,7 @@ func tapProcess(tap, frames, flags, bufferList, framesOut, flagsOut uintptr) {
 	if n > 0 {
 		st.active.Store(true)
 	}
-	if n > 0 && st.enabled.Load() && st.prepared.Load() && st.format {
+	if n > 0 && st.prepared.Load() && st.format {
 		buffers := int(*ptrAt[uint32](bufferList))
 		for i := range min(buffers, loudnessMaxChannels) {
 			b := ptrAt[struct {
@@ -256,10 +265,17 @@ func tapProcess(tap, frames, flags, bufferList, framesOut, flagsOut uintptr) {
 			}](bufferList + 8 + uintptr(i)*16)
 			st.chans[i] = unsafe.Slice((*float32)(b.data), b.size/4)
 		}
+		level := st.enabled.Load()
 		if st.interleaved && buffers >= 1 {
-			st.proc.ProcessInterleaved(st.chans[0], n, st.channels)
+			if level {
+				st.proc.ProcessInterleaved(st.chans[0], n, st.channels)
+			}
+			st.boost.applyInterleaved(st.chans[0][:min(len(st.chans[0]), n*st.channels)], st.channels, st.rate)
 		} else if !st.interleaved && buffers == st.channels {
-			st.proc.ProcessNonInterleaved(st.chans[:buffers], n)
+			if level {
+				st.proc.ProcessNonInterleaved(st.chans[:buffers], n)
+			}
+			st.boost.applyNonInterleaved(st.chans[:buffers], n, st.rate)
 		}
 	}
 	c := st.callbacks.Add(1)

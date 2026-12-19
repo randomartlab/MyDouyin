@@ -775,6 +775,29 @@ func TestFQReaderDualPageInlineBubblePlacementAndStableTTSSpeedControl(t *testin
 		}
 	}
 
+	// The read-aloud strip sits under the glyphs: the darkest ink of the
+	// highlighted paragraph is as dark as a plain paragraph's.
+	inkOf := func(shown string) uint32 {
+		r, ok := tt.Find(shown)
+		if !ok {
+			t.Fatalf("missing paragraph %q", shown)
+		}
+		img := tt.Image()
+		darkest := uint32(math.MaxUint32)
+		for y := int(r.Y); y < int(r.Y+r.H); y++ {
+			for x := int(r.X); x < int(r.X+r.W); x++ {
+				cr, cg, cb, _ := img.At(x, y).RGBA()
+				darkest = min(darkest, cr+cg+cb)
+			}
+		}
+		return darkest
+	}
+	plainInk := inkOf("\u3000\u3000" + paras[1])
+	readInk := inkOf("\u3000\u3000" + paras[2])
+	if readInk > plainInk+3*0x0300 {
+		t.Fatalf("highlight covers the text being read: darkest ink %#x, plain paragraph %#x", readInk, plainInk)
+	}
+
 	baseSpeedBtn, okSpd := tt.Access("切换语速")
 	basePauseBtn, okPause := tt.Access("暂停朗读")
 	baseStopBtn, okStop := tt.Access("停止听书")

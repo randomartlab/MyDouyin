@@ -207,7 +207,12 @@ func (rc *vodRouteCache) put(offset int64, data []byte) {
 
 // hasAt reports whether offset is currently cached.
 func (rc *vodRouteCache) hasAt(offset int64) bool {
-	if rc == nil || offset < 0 {
+	return rc.covers(offset, offset+1)
+}
+
+// covers checks the entire buffered span [offset, end), without copying it.
+func (rc *vodRouteCache) covers(offset, end int64) bool {
+	if rc == nil || offset < 0 || offset >= end {
 		return false
 	}
 	p := rc.pool
@@ -216,12 +221,15 @@ func (rc *vodRouteCache) hasAt(offset int64) bool {
 	if rc.closed {
 		return false
 	}
-	e := rc.chunks[offset/p.chunkSize]
-	if e == nil {
-		return false
+	for offset < end {
+		e := rc.chunks[offset/p.chunkSize]
+		rel := int(offset % p.chunkSize)
+		if e == nil || rel < e.lo || rel >= e.hi {
+			return false
+		}
+		offset += int64(e.hi - rel)
 	}
-	rel := int(offset % p.chunkSize)
-	return rel >= e.lo && rel < e.hi
+	return true
 }
 
 // readPrefix returns a copy of the longest contiguous cached prefix starting

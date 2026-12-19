@@ -2,8 +2,10 @@ package app
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -32,6 +34,7 @@ func TestBiliFeedWideLayoutAndDensityColumns(t *testing.T) {
 	}{
 		{1280, "", 3},
 		{1920, "", 3},
+		{1920, "large", 3},
 		{2560, "", 3},
 		{3200, "", 3},
 		{1920, "medium", 4},
@@ -196,6 +199,92 @@ func TestBiliCardDisplaysLikeCountTagAndHoverWatchLater(t *testing.T) {
 	}
 }
 
+func TestBiliDynamicGridDensity(t *testing.T) {
+	t.Parallel()
+	var videos []bili.Video
+	for i := 1; i <= 6; i++ {
+		videos = append(videos, bili.Video{BVID: fmt.Sprintf("BV1dyn%06d", i), Title: fmt.Sprintf("动态卡片%d", i)})
+	}
+	svc := &stubBiliService{
+		loggedIn: true,
+		account:  bili.Account{MID: 1, Name: "测试号"},
+		dynamicFn: func(context.Context, bili.DynamicQuery) (bili.DynamicPage, error) {
+			return bili.DynamicPage{Items: videos}, nil
+		},
+	}
+	a, tt, _ := newBiliTestApp(t, svc)
+	a.settingsFile = filepath.Join(t.TempDir(), "settings.json")
+	tt.SetSize(1920, 960)
+	a.switchMode(modeBili)
+	a.biliSelectRoot(biliRootDynamic)
+	waitUntil(t, a, tt, "dynamic feed", func() bool { return tt.HasText("动态卡片1") })
+	checkColumns := func(want int) {
+		t.Helper()
+		tt.Frame()
+		tt.Frame()
+		first, ok := tt.Access("动态卡片1")
+		last, okLast := tt.Access(fmt.Sprintf("动态卡片%d", want))
+		next, okNext := tt.Access(fmt.Sprintf("动态卡片%d", want+1))
+		if !ok || !okLast || !okNext || first.Bounds.Y != last.Bounds.Y || next.Bounds.Y <= first.Bounds.Y {
+			t.Fatalf("want %d columns, first=%v last=%v next=%v", want, first.Bounds, last.Bounds, next.Bounds)
+		}
+	}
+	checkColumns(4)
+	tt.SetSize(1460, 960)
+	checkColumns(3)
+	before, _ := tt.Access("动态卡片1")
+	a.dockAwayMode = dockAwayAlways
+	checkColumns(4)
+	after, _ := tt.Access("动态卡片1")
+	if before.Bounds.X-after.Bounds.X != contentLeft-dockAwayLeft {
+		t.Fatalf("first card did not use the freed dock width: %v -> %v", before.Bounds, after.Bounds)
+	}
+	tt.SetSize(1920, 960)
+	a.biliGridDensity = "compact"
+	checkColumns(4)
+	refresh, ok := tt.Find("刷新动态")
+	standard, found := tt.Find("标准视图")
+	if !ok || !found || standard.X >= refresh.X || standard.Y < refresh.Y || standard.Y >= refresh.Y+refresh.H {
+		t.Fatalf("density bar %v should precede refresh %v", standard, refresh)
+	}
+	for _, tc := range []struct {
+		label, key string
+		cols       int
+	}{{"大卡视图", "large", 3}, {"紧凑视图", "compact", 5}, {"标准视图", "medium", 4}} {
+		if err := tt.Click(tc.label); err != nil {
+			t.Fatal(err)
+		}
+		checkColumns(tc.cols)
+		for _, tab := range []string{"综合", "视频"} {
+			if err := tt.Click(tab); err != nil {
+				t.Fatal(err)
+			}
+			waitUntil(t, a, tt, tab, func() bool { return a.bili.dynamic.loaded && tt.HasText("动态卡片1") })
+			checkColumns(tc.cols)
+		}
+		flushTestSettings(t, a)
+		next := &app{}
+		next.loadSettings(a.settingsFile)
+		if next.biliGridDensity != "compact" || next.biliDynamicGridDensity != tc.key {
+			t.Fatalf("after %s, reloaded home=%q dynamic=%q", tc.label, next.biliGridDensity, next.biliDynamicGridDensity)
+		}
+	}
+	a.openModeSettings(modeBili)
+	tt.Frame()
+	row, ok := tt.Find("动态卡片密度选择")
+	if !ok {
+		t.Fatal("missing dynamic density setting")
+	}
+	tt.ClickAt(row.X+row.W/6, row.Y+row.H/2)
+	tt.Frame()
+	a.settingsOpen = false
+	checkColumns(3)
+	if a.biliGridDensity != "compact" {
+		t.Fatal("changing the dynamic density setting also changed Home")
+	}
+	flushTestSettings(t, a)
+}
+
 // 关注动态 (#280): a panel of followed UPs beside the cards filters to one
 // of them, 综合 / 视频 pick what the feed holds, and a picture post opens
 // its page rather than the player.
@@ -282,5 +371,65 @@ func TestBiliDynamicUpPanelAndKindTabs(t *testing.T) {
 	tt.Frame()
 	if tt.HasText("全部动态") || !tt.HasText("全站新片") {
 		t.Fatalf("narrow 动态: %q", tt.Texts())
+	}
+}
+
+// Showing an UP's posts clears their update dot, and a portal answer that
+// still says has_update while they are shown does not bring it back (#780).
+func TestBiliDynamicViewedUpLosesDot(t *testing.T) {
+	t.Parallel()
+	var portals atomic.Int32
+	svc := &stubBiliService{
+		loggedIn: true,
+		account:  bili.Account{MID: 1, Name: "测试号"},
+		dynamicFn: func(_ context.Context, q bili.DynamicQuery) (bili.DynamicPage, error) {
+			return bili.DynamicPage{Items: []bili.Video{{BVID: fmt.Sprintf("BV1dynmid%03d", q.MID), CID: 1, Title: fmt.Sprintf("新片%d", q.MID)}}}, nil
+		},
+		dynamicUpsFn: func(context.Context) ([]bili.DynamicUp, error) {
+			portals.Add(1)
+			return []bili.DynamicUp{
+				{Author: bili.Author{MID: 99, Name: "影视飓风"}, Updated: true},
+				{Author: bili.Author{MID: 7, Name: "老师好"}, Updated: true},
+			}, nil
+		},
+	}
+	a, tt, _ := newBiliTestApp(t, svc)
+	tt.SetSize(1920, 960)
+	a.switchMode(modeBili)
+	a.biliSelectRoot(biliRootDynamic)
+	waitUntil(t, a, tt, "UPs loaded", func() bool { return tt.HasText("影视飓风") && tt.HasText("新片0") })
+	dots := func() map[int64]bool {
+		out := map[int64]bool{}
+		for _, u := range a.bili.dynamic.ups {
+			out[u.MID] = u.Updated
+		}
+		return out
+	}
+	if got := dots(); !got[99] || !got[7] {
+		t.Fatalf("dots before viewing: %v", got)
+	}
+
+	if err := tt.Click("影视飓风"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, a, tt, "the UP's posts", func() bool { return tt.HasText("新片99") })
+	if got := dots(); got[99] || !got[7] {
+		t.Fatalf("dots after viewing 影视飓风: %v", got)
+	}
+
+	if err := tt.Click("刷新动态"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, a, tt, "the portal again", func() bool { return portals.Load() == 2 && a.bili.dynamic.upsLoaded })
+	if got := dots(); got[99] || !got[7] {
+		t.Fatalf("dots after 刷新 on 影视飓风: %v", got)
+	}
+
+	if err := tt.Click("全部动态"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, a, tt, "every UP again", func() bool { return tt.HasText("新片0") })
+	if got := dots(); got[99] || !got[7] {
+		t.Fatalf("dots after 全部动态: %v", got)
 	}
 }

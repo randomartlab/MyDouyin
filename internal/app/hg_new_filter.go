@@ -135,6 +135,8 @@ func (a *app) hgSelectNewKindFilter(kind hgNewKindFilter) {
 	}
 	h.newFilter.ensureInit()
 	h.newFilter.kind = kind
+	a.settingsSave.hgNewKind = kind
+	a.hgSaveCategories()
 	h.newFilter.autoPages = 0
 	h.newFilter.resetScroll()
 	if kind != hgNewKindAll {

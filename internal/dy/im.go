@@ -107,8 +107,7 @@ func imRequest(cmd int, seq, inboxType uint64, body pb) pb {
 		uint(5, 3).uint(6, inboxType).str(7, "0d50935:feat/pc-im-group").bytes(8, pb(nil).bytes(cmd, body)).
 		str(9, "0").str(11, "douyin_pc").str(14, "360000")
 	for _, kv := range [][2]string{{"session_aid", "6383"}, {"session_did", "0"}, {"app_name", "douyin_pc"},
-		{"priority_region", "cn"}, {"user_agent", ua}, {"cookie_enabled", "true"},
-		{"browser_language", "zh-CN"}, {"browser_platform", "MacIntel"}} {
+		{"priority_region", "cn"}} {
 		req = req.bytes(15, pb(nil).str(1, kv[0]).str(2, kv[1]))
 	}
 	return req.uint(18, 1).str(21, "douyin_web").str(22, "web_sdk")
@@ -118,6 +117,11 @@ func imRequest(cmd int, seq, inboxType uint64, body pb) pb {
 // reply's body for it.
 func (c *Client) imCall(path string, cmd int, body pb) ([]byte, error) {
 	req := imRequest(cmd, uint64(10000+c.imSeq.Add(1)), 1, body)
+	// Reads use the Go client's Windows UA. Sends use the page's navigator.
+	for _, kv := range [][2]string{{"user_agent", ua}, {"cookie_enabled", "true"},
+		{"browser_language", "zh-CN"}, {"browser_platform", "Win32"}} {
+		req = req.bytes(15, pb(nil).str(1, kv[0]).str(2, kv[1]))
+	}
 	hr, err := http.NewRequest("POST", "https://imapi.douyin.com"+path, bytes.NewReader(req))
 	if err != nil {
 		return nil, err
@@ -201,6 +205,7 @@ type Message struct {
 	Text      string
 	Share     Share // what it shares, its ID "" for none
 	Sticker   *Sticker
+	Picture   *DMPicture
 	Time      time.Time
 }
 
@@ -335,14 +340,22 @@ func (c *Client) sendIM(ch Chat, kind uint64, content []byte, sent Message, clie
 	now := time.Now()
 	req := buildSendMessageRequest(ch, uint64(10000+c.imSeq.Add(1)), clientMsgID, kind, content, now)
 	deadline, _ := ctx.Deadline()
-	b, err := c.web.Eval(ctx, imSendScript(req, deadline))
+	b, err := c.web.Eval(ctx, imSendScript(req, deadline, c.imRefreshFor == ch.ownerSession))
 	var reply imSendReply
 	if err != nil || json.Unmarshal(b, &reply) != nil {
 		return Message{}, errIMUnconfirmed
 	}
+	if reply.HTTP != 0 {
+		c.imRefreshFor = ""
+	}
 	if err := reply.outcome(); err != nil {
-		if challenge, ok := err.(*IMVerifyError); ok {
-			challenge.uid = ch.ownerUID
+		// The page forces a new identity on retry. Keep the retry manual.
+		switch e := err.(type) {
+		case *IMVerifyError:
+			e.uid = ch.ownerUID
+			c.imRefreshFor = ch.ownerSession
+		case imIdentityRejected:
+			c.imRefreshFor = ch.ownerSession
 		}
 		return Message{}, err
 	}
@@ -369,7 +382,13 @@ func buildSendMessageRequest(ch Chat, seq uint64, clientMsgID string, kind uint6
 	return imRequest(100, seq, ch.InboxType, msg.str(8, clientMsgID))
 }
 
-var errIMUnconfirmed = errors.New("私信发送结果未确认，请稍后刷新私信确认")
+var (
+	errIMUnconfirmed = errors.New("私信发送结果未确认，请稍后刷新私信确认")
+	errIMRestricted  = errors.New("私信发送受限（8610），请在抖音 App 查看提示或稍后再试")
+	errIMSelfVisible = errors.New("这条私信仅自己可见，对方未收到")
+)
+
+type imIdentityRejected struct{ error }
 
 type imSendReply struct {
 	HTTP     int
@@ -435,6 +454,8 @@ func imSendError(raw string, fallback error) error {
 	}
 	var check struct {
 		Code     *int            `json:"status_code"`
+		RawCode  int             `json:"raw_check_code"`
+		Extra    json.RawMessage `json:"extra"`
 		Msg      json.RawMessage `json:"status_msg"`
 		Tips     string          `json:"tips"`
 		Decision json.RawMessage `json:"decision_conf"`
@@ -452,6 +473,13 @@ func imSendError(raw string, fallback error) error {
 	if decision := imDecision(check.Decision); decision != "" {
 		return newIMVerifyError(decision)
 	}
+	// The web IM SDK distinguishes receiver-visible (0) from self-visible
+	// (1) and errors, even when the receipt includes a server message ID.
+	if check.RawCode == 1 {
+		fallback = errIMSelfVisible
+	} else if check.RawCode != 0 && fallback == nil {
+		fallback = errIMUnconfirmed
+	}
 	if check.Code != nil && (*check.Code == 0 || *check.Code == 8101 || *check.Code == 7174) {
 		return fallback
 	}
@@ -463,7 +491,16 @@ func imSendError(raw string, fallback error) error {
 		_ = json.Unmarshal(check.Msg, &detail)
 		msg = detail.Content.text()
 	}
-	if tip := cmp.Or(strings.TrimSpace(msg), strings.TrimSpace(check.Tips)); tip != "" {
+	tip := cmp.Or(strings.TrimSpace(msg), strings.TrimSpace(check.Tips))
+	if check.Code != nil && *check.Code == 7914 {
+		var extra struct {
+			Status string `json:"identity_token_check_status"`
+		}
+		if json.Unmarshal([]byte(imDecision(check.Extra)), &extra) == nil && extra.Status == "fail" {
+			return imIdentityRejected{errors.New(cmp.Or(tip, "私信发送失败（状态码 7914）"))}
+		}
+	}
+	if tip != "" {
 		return errors.New(tip)
 	}
 	if check.Code == nil {
@@ -471,7 +508,7 @@ func imSendError(raw string, fallback error) error {
 	}
 	switch *check.Code {
 	case 8610:
-		return errors.New("私信发送受限（8610），请在抖音 App 查看提示或稍后再试")
+		return errIMRestricted
 	case 7400, 8201, 8402:
 		return errors.New("请在抖音 App 完成实名认证后再发送私信")
 	}
@@ -520,6 +557,9 @@ func parseSendMessageResponse(b []byte) error {
 	if status == 8 {
 		return ErrNeedLogin
 	}
+	if status == 8610 {
+		return imSendError(statusMsg, errIMRestricted)
+	}
 	if status != 0 {
 		return imSendError(statusMsg, fmt.Errorf("私信发送失败（状态 %d）", status))
 	}
@@ -550,7 +590,7 @@ func parseSendMessageResponse(b []byte) error {
 		var failure error
 		switch {
 		case state == 4:
-			failure = errors.New("这条私信仅自己可见，对方未收到")
+			failure = errIMSelfVisible
 		case state != 0:
 			failure = fmt.Errorf("私信发送被拒绝（状态 %d）", state)
 		case id == 0:
@@ -661,16 +701,20 @@ func chat(b []byte, mySecUID string) (Chat, error) {
 		var body struct {
 			imTip
 			Text      string
-			ItemID    string `json:"itemId"` // a shared work's
-			Title     string `json:"content_title"`
-			Cover     addr   `json:"cover_url"`
-			Comment   string // a shared comment's, on the work
-			Commenter string `json:"comment_user_name"`
-			FileName  string `json:"name"`
-			AweType   int    `json:"aweType"`
-			Name      string `json:"display_name"`
-			Width     int    `json:"width"`
-			Height    int    `json:"height"`
+			ItemID    string     `json:"itemId"` // a shared work's
+			Title     string     `json:"content_title"`
+			Cover     addr       `json:"cover_url"`
+			Comment   string     // a shared comment's, on the work
+			Commenter string     `json:"comment_user_name"`
+			FileName  string     `json:"name"`
+			Resource  imResource `json:"resource_url"`
+			Poster    imResource `json:"poster"`
+			Image     addr       `json:"image_url"`
+			Inline    string     `json:"inline_pic"`
+			AweType   int        `json:"aweType"`
+			Name      string     `json:"display_name"`
+			Width     int        `json:"width"`
+			Height    int        `json:"height"`
 			URL       struct {
 				addr
 				URI string `json:"uri"`
@@ -684,10 +728,12 @@ func chat(b []byte, mySecUID string) (Chat, error) {
 		switch {
 		case kind == 1 || body.Tips != "":
 			m.Tip, m.Text = true, body.Tips
-		case kind == 27:
+		case kind == 27 || body.AweType == 2702 || body.AweType == 2703:
 			m.Text = "[图片]"
+			m.Picture = body.Resource.picture(content, body.Inline, false, body.Image.URLs, body.Cover.URLs, body.URL.URLs)
 		case kind == 30:
 			m.Text = "[视频]"
+			m.Picture = body.Poster.picture(content, body.Inline, true, body.Cover.URLs)
 		case kind == 150:
 			m.Text = strings.TrimSpace("[文件] " + body.FileName)
 		case kind == 5 || kind == 51 || body.AweType >= 500 && body.AweType <= 508 || body.AweType == 510:
@@ -755,7 +801,7 @@ func (c *Client) names(chats []Chat) error {
 	users, err := c.imUsers(ids)
 	name := func(u *User) {
 		if got, ok := users[u.ID]; ok {
-			u.Name, u.Avatar = got.Nickname, got.Avatar.first()
+			u.Name, u.Nickname, u.Avatar = got.name(), got.Nickname, got.Avatar.first()
 			u.UID, u.FollowStatus = string(got.UID), got.FollowStatus
 		}
 	}
@@ -875,18 +921,26 @@ func (s *flexID) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
-// imUser is an account as im/user/info and the share panel's list carry it.
+// imUser is an account as im/user/info and the share panel's list carry it,
+// with the remark the user gave it in Douyin, if any (#830).
 type imUser struct {
 	UID          flexID `json:"uid"`
 	SecUID       string `json:"sec_uid"`
 	Nickname     string
-	Avatar       addr `json:"avatar_thumb"`
-	FollowStatus int  `json:"follow_status"`
-	Blocked      bool `json:"is_block"`
+	Remark       string `json:"remark_name"`
+	Avatar       addr   `json:"avatar_thumb"`
+	FollowStatus int    `json:"follow_status"`
+	Blocked      bool   `json:"is_block"`
+}
+
+// name is what Douyin shows the user for the account: their remark for it,
+// else its nickname.
+func (u imUser) name() string {
+	return cmp.Or(strings.TrimSpace(u.Remark), u.Nickname)
 }
 
 func (u imUser) sharee() Sharee {
-	return Sharee{ID: u.SecUID, UID: string(u.UID), Name: u.Nickname, Avatar: u.Avatar.first()}
+	return Sharee{ID: u.SecUID, UID: string(u.UID), Name: u.name(), Nickname: u.Nickname, Avatar: u.Avatar.first()}
 }
 
 // imUsers asks for the accounts with the given sec_uids, 40 at a time as the

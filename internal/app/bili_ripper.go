@@ -20,21 +20,21 @@ import (
 // (media.DASHAccel). Outside mainland China one connection to a B站 node
 // gives a few Mbps, which 1080P+ outruns; several do not.
 
-// biliAccelFile, in the app's folder, keeps 加速's two switches.
+// biliAccelFile keeps 加速's switches and optional host measurements.
 const biliAccelFile = "bili-accel.json"
 
 type biliAccelPrefs struct {
-	On      bool `json:"on"`      // 多线程加速
-	Mirrors bool `json:"mirrors"` // 大陆 CDN 节点扩展
+	On      bool          `json:"on"`      // 多线程加速
+	Mirrors bool          `json:"mirrors"` // 大陆 CDN 节点扩展
+	CDN     *biliCDNCache `json:"cdn,omitempty"`
 }
 
-// biliAccel is one player's 加速: its switches, the accelerator of the
-// stream playing, and its menu.
+// All players share preferences on the UI thread.
 type biliAccel struct {
-	prefs    biliAccelPrefs
-	loaded   bool
-	handle   *media.DASHAccel // nil while off or between streams
-	menuOpen bool
+	record     func([]media.DASHNodeStat)
+	nextRecord time.Time
+	handle     *media.DASHAccel // nil while off or between streams
+	menuOpen   bool
 }
 
 // loadBiliAccelPrefs reads dir's bili-accel.json: 多线程加速 on and no
@@ -58,20 +58,32 @@ func saveBiliAccelPrefs(dir string, p biliAccelPrefs) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(dir, biliAccelFile), b, 0o644)
+	return writeFileAtomicSynced(filepath.Join(dir, biliAccelFile), b, 0o644)
 }
 
-func (a *app) biliAccelPrefs(bp *biliPlayer) biliAccelPrefs {
-	if !bp.accel.loaded {
-		bp.accel.prefs, bp.accel.loaded = loadBiliAccelPrefs(a.dir), true
+func (a *app) biliAccelPrefs() biliAccelPrefs {
+	if a.biliCDN.prefs == nil {
+		p := loadBiliAccelPrefs(a.dir)
+		a.biliCDN.prefs = &p
 	}
-	return bp.accel.prefs
+	return *a.biliCDN.prefs
+}
+
+func (a *app) saveBiliAccel(p biliAccelPrefs) {
+	a.biliCDN.prefs = &p
+	if err := saveBiliAccelPrefs(a.dir, p); err != nil {
+		log.Printf("bilibili: save %s: %v", biliAccelFile, err)
+		a.toast = "无法保存 CDN 设置"
+	}
 }
 
 func (x *biliAccel) stop() {
 	if x.handle != nil {
 		x.handle.Close()
-		x.handle = nil
+		if x.record != nil {
+			x.record(x.handle.Stats().Nodes)
+		}
+		x.handle, x.record = nil, nil
 	}
 }
 
@@ -79,19 +91,20 @@ func (x *biliAccel) stop() {
 // on the UI thread, and returns what sets each DASH candidate up with it.
 func (a *app) biliAccelStart(bp *biliPlayer) func(*media.DASHSource) {
 	bp.accel.stop()
-	p := a.biliAccelPrefs(bp)
+	p := a.biliAccelPrefs()
 	if !p.On {
 		return func(*media.DASHSource) {}
 	}
-	h := media.NewDASHAccel(media.DASHAccelConfig{})
-	bp.accel.handle = h
+	// Snapshot before handing the source builder to the opener goroutine.
+	cfg := p.CDN.config(time.Now())
+	h := media.NewDASHAccel(cfg)
+	bp.accel.handle, bp.accel.record = h, a.recordBiliCDN
+	bp.accel.nextRecord = time.Now().Add(10 * time.Second)
 	return func(src *media.DASHSource) {
 		src.Accel = h
-		if p.Mirrors {
-			src.Video.URLs = biliMirrorURLs(src.Video.URLs)
-			if src.Audio != nil {
-				src.Audio.URLs = biliMirrorURLs(src.Audio.URLs)
-			}
+		src.Video.URLs = biliRankURLs(src.Video.URLs, p.Mirrors, cfg)
+		if src.Audio != nil {
+			src.Audio.URLs = biliRankURLs(src.Audio.URLs, p.Mirrors, cfg)
 		}
 	}
 }
@@ -99,10 +112,7 @@ func (a *app) biliAccelStart(bp *biliPlayer) func(*media.DASHSource) {
 // biliSetAccel saves 加速's switches and opens the video again where it is,
 // so they take effect now.
 func (a *app) biliSetAccel(bp *biliPlayer, p biliAccelPrefs) {
-	bp.accel.prefs, bp.accel.loaded = p, true
-	if err := saveBiliAccelPrefs(a.dir, p); err != nil {
-		log.Printf("bilibili: save %s: %v", biliAccelFile, err)
-	}
+	a.saveBiliAccel(p)
 	if bp.pb.DASH != nil && (bp.pl.vp != nil || bp.pl.live != nil) && !bp.loading {
 		pos := bp.currentPos()
 		bp.releasePlayer()
@@ -189,7 +199,7 @@ func biliAccelLines(st media.DASHAccelStats) []string {
 // and watch what the accelerator does while the menu is open.
 func (a *app) biliAccelMenu(c *ui.Context, bp *biliPlayer) {
 	x := &bp.accel
-	p := a.biliAccelPrefs(bp)
+	p := a.biliAccelPrefs()
 	btn := chip(c.Key("bili-accel"), "加速", p.On)
 	if btn.Clicked() {
 		x.menuOpen = !x.menuOpen

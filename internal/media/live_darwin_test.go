@@ -1,3 +1,5 @@
+//go:build darwin && !ios
+
 package media
 
 import (
@@ -131,6 +133,67 @@ func TestLiveBuffersLongAndLargeVideos(t *testing.T) {
 		l.Close()
 		if waits != c.waits || buffer != c.buffer {
 			t.Errorf("%s: waits to minimize stalling %v, forward buffer %g s; want %v, %g s", filepath.Base(c.path), waits, buffer, c.waits, c.buffer)
+		}
+	}
+}
+
+// DY_TEST_BOOST_DIR holds a local 60 fps clip.mp4 (at least 60 seconds)
+// and its two tracks copied to video.mp4 and audio.mp4. Measure new pictures
+// across each rate change, including the gap from the last picture before it.
+func TestLiveBoostFrameIntervals(t *testing.T) {
+	dir := os.Getenv("DY_TEST_BOOST_DIR")
+	if dir == "" {
+		t.Skip("DY_TEST_BOOST_DIR not set")
+	}
+	srv := httptest.NewServer(http.FileServer(http.Dir(dir)))
+	defer srv.Close()
+	for _, source := range []string{"muxed", "separate"} {
+		for _, boost := range []int{2, 3} {
+			t.Run(source+"/"+strconv.Itoa(boost)+"x", func(t *testing.T) {
+				var l *Live
+				var err error
+				if source == "separate" {
+					l, err = openDASH(srv.URL+"/index.m3u8", &dashPlan{audio: &dashTrackState{}}, true)
+				} else {
+					l, err = OpenVideo(t.Context(), srv.URL+"/clip.mp4", nil)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer l.Close()
+				l.SetMuted(false)
+				l.Play()
+				next := func() time.Time {
+					if _, err := l.Next(); err != nil {
+						t.Fatal(err)
+					}
+					return time.Now()
+				}
+				var last time.Time
+				for range 35 {
+					last = next()
+				}
+				for i := range 40 {
+					rate := 1
+					if i%2 == 0 {
+						rate = boost
+					}
+					pos, start := l.Position(), time.Now()
+					l.SetSpeed(float64(rate))
+					call := time.Since(start)
+					var gap time.Duration
+					for last.Sub(start) < 480*time.Millisecond+time.Duration(i%5)*7*time.Millisecond {
+						now := next()
+						gap = max(gap, now.Sub(last))
+						last = now
+					}
+					speed := float64(l.Position()-pos) / float64(last.Sub(start))
+					t.Logf("rate=%d gap=%v SetSpeed=%v measured=%.2fx", rate, gap, call, speed)
+					if speed <= 0 {
+						t.Fatal("playback did not advance")
+					}
+				}
+			})
 		}
 	}
 }

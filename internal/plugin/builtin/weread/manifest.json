@@ -1,0 +1,45 @@
+{
+  "id": "weread",
+  "version": "0.2.6",
+  "name": "MyWXRead",
+  "label": "微信读书",
+  "aliases": ["mywxread", "weread", "wxread", "wr", "微信读书", "wechatread"],
+  "group": "read_listen",
+  "accentColor": "#1B6FF2",
+  "entry": "plugin.ts",
+  "icon": "icon.svg",
+  "iconPng": "icon.png",
+  "searchHint": "搜索书名或作者，或粘贴 weread.qq.com 链接直开…",
+  "network": {
+    "baseUrl": "https://weread.qq.com",
+    "loginUrl": "https://weread.qq.com/web/user",
+    "proxyPolicy": "system",
+    "allowedHosts": [
+      "weread.qq.com",
+      "*.weread.qq.com",
+      "res.weread.qq.com",
+      "cdn.weread.qq.com",
+      "wfqqreader.3g.qq.com"
+    ],
+    "imageReferer": "https://weread.qq.com/"
+  },
+  "capabilities": [
+    "home",
+    "detail",
+    "search",
+    "suggest",
+    "reader",
+    "comments",
+    "cookie_auth",
+    "qr_login"
+  ],
+  "channels": [
+    { "id": "shelf", "title": "首页", "kind": "shelves" }
+  ],
+  "open": {
+    "urlHosts": ["weread.qq.com"],
+    "idPattern": "book-detail\\?type=1&v=([0-9a-f]+)|web/reader/([0-9a-f]+)|bookId=(\\d+)",
+    "idQueryParams": ["bookId", "v"],
+    "searchQueryParams": ["q", "query", "keyword"]
+  }
+}

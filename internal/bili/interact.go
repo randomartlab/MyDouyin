@@ -397,16 +397,20 @@ func (c *Client) SetAuthorBlocked(ctx context.Context, mid int64, blocked bool) 
 
 // PostComment publishes a top-level video comment (rootRPID==0) or reply.
 func (c *Client) PostComment(ctx context.Context, aid, rootRPID, parentRPID int64, message string) (Comment, error) {
+	return c.PostCommentByType(ctx, 1, aid, rootRPID, parentRPID, message)
+}
+
+func (c *Client) PostCommentByType(ctx context.Context, commentType int, oid, rootRPID, parentRPID int64, message string) (Comment, error) {
 	if err := c.requireLogin(); err != nil {
 		return Comment{}, err
 	}
 	message = strings.TrimSpace(message)
-	if aid <= 0 || message == "" {
+	if commentType <= 0 || oid <= 0 || message == "" {
 		return Comment{}, errors.New("bili: 评论内容不能为空")
 	}
 	form := url.Values{
-		"type":    {"1"},
-		"oid":     {strconv.FormatInt(aid, 10)},
+		"type":    {itoa(commentType)},
+		"oid":     {strconv.FormatInt(oid, 10)},
 		"message": {message},
 		"plat":    {"1"},
 	}
@@ -449,10 +453,14 @@ func (c *Client) PostComment(ctx context.Context, aid, rootRPID, parentRPID int6
 
 // LikeComment likes or unlikes comment rpid on video aid.
 func (c *Client) LikeComment(ctx context.Context, aid, rpid int64, like bool) error {
+	return c.LikeCommentByType(ctx, 1, aid, rpid, like)
+}
+
+func (c *Client) LikeCommentByType(ctx context.Context, commentType int, oid, rpid int64, like bool) error {
 	if err := c.requireLogin(); err != nil {
 		return err
 	}
-	if aid <= 0 || rpid <= 0 {
+	if commentType <= 0 || oid <= 0 || rpid <= 0 {
 		return errors.New("bili: invalid comment id")
 	}
 	act := "0"
@@ -460,8 +468,8 @@ func (c *Client) LikeComment(ctx context.Context, aid, rpid int64, like bool) er
 		act = "1"
 	}
 	form := url.Values{
-		"type":   {"1"},
-		"oid":    {strconv.FormatInt(aid, 10)},
+		"type":   {itoa(commentType)},
+		"oid":    {strconv.FormatInt(oid, 10)},
 		"rpid":   {strconv.FormatInt(rpid, 10)},
 		"action": {act},
 	}

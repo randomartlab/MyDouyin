@@ -6,18 +6,16 @@ import (
 )
 
 // PreferCloudProgressRecord reports whether cand should replace cur when two
-// cloud history rows refer to the same series across pages or book types.
+// cloud history rows refer to the same series across pages or book types:
+// the further row, the newer of two at the same point (#1026).
 func PreferCloudProgressRecord(cand, cur CloudProgress) bool {
-	if (cand.EpisodeIndex > 0) != (cur.EpisodeIndex > 0) {
-		return cand.EpisodeIndex > 0
+	if Ahead(cand.EpisodeIndex, cand.Position, cur.EpisodeIndex, cur.Position) {
+		return true
 	}
-	if !cand.UpdatedAt.Equal(cur.UpdatedAt) {
-		return cand.UpdatedAt.After(cur.UpdatedAt)
+	if Ahead(cur.EpisodeIndex, cur.Position, cand.EpisodeIndex, cand.Position) {
+		return false
 	}
-	if cand.EpisodeIndex != cur.EpisodeIndex {
-		return cand.EpisodeIndex > cur.EpisodeIndex
-	}
-	return cand.Position > cur.Position
+	return cand.UpdatedAt.After(cur.UpdatedAt)
 }
 
 // MergeCloudProgressRecords picks the better of two cloud rows for the same

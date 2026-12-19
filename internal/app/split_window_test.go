@@ -65,9 +65,11 @@ func (s *splitWinTestLiveService) ConnectDanmaku(ctx context.Context, _ livepkg.
 
 func (s *splitWinTestLiveService) CanSendDanmaku(livepkg.Platform) bool { return false }
 
-func (s *splitWinTestLiveService) SendDanmaku(context.Context, livepkg.Platform, string, string) error {
-	return nil
+func (s *splitWinTestLiveService) SendDanmaku(context.Context, livepkg.Platform, string, string) (livepkg.DanmakuMsg, error) {
+	return livepkg.DanmakuMsg{}, nil
 }
+
+func (s *splitWinTestLiveService) AccountFollows(context.Context) []livepkg.AccountFollows { return nil }
 
 func measureMainRoomSize(a *app, mainT *ui.Tester) (gotW, gotH float32) {
 	probe := ui.NewTester(func(c *ui.Context) {
@@ -313,6 +315,12 @@ func TestSplitWindowControlsShortcutsIndependentAudioSwapDockModalIsolationAndCl
 	secT.Frame()
 	if math.Abs(a.sideVolume()-0.6) > 1e-6 || math.Abs(a.volume-0.8) > 1e-6 {
 		t.Fatalf("after wheel: sideVolume=%v mainVolume=%v, want (0.6, 0.8)", a.sideVolume(), a.volume)
+	}
+
+	a.volumeStepPct = 3
+	secT.Key(ui.Shift, ui.KeyEqual)
+	if a.sideVolume() != .63 || a.volume != .8 {
+		t.Fatalf("3%% step: side=%g main=%g", a.sideVolume(), a.volume)
 	}
 
 	// Pin (置顶) and Fullscreen (F / H / double-click / Escape) in secondary window.

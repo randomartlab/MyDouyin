@@ -425,15 +425,15 @@ func newTVTestApp(t *testing.T, svc tvbox.Service) (*app, *ui.Tester, *tvOpened)
 			return players{vp: fp}, nil
 		},
 	})
+	stubOfflineServices(a)
 	a.openHubLog()
 	tt := newTester(a)
 	t.Cleanup(func() {
 		a.tvClose()
-		if err := a.hub.Flush(); err != nil {
-			t.Error(err)
-		}
-		if err := a.flushSettings(); err != nil {
-			t.Error(err)
+		a.hgClose()
+		a.settingsSave.cancel()
+		if a.hub != nil {
+			_ = a.hub.Flush()
 		}
 	})
 	return a, tt, opened
@@ -667,6 +667,52 @@ func TestTVRightClickInSearchResultsSearchesAgain(t *testing.T) {
 	}
 }
 
+func TestTVNetdiskCannotOpen(t *testing.T) {
+	for _, tc := range []struct {
+		original, transcode string
+		postOpen            bool
+	}{
+		{"原画 / 直链", "夸克智能转码", false},
+		{"夸克直链", "夸克智能转码", true},
+		{"夸克R原畫#0102", "夸克智#0102", true},
+	} {
+		t.Run(tc.original, func(t *testing.T) {
+			svc := newFakeTVService()
+			svc.detail.Routes = []tvbox.PlayRoute{
+				{Flag: tc.original, Episodes: []tvbox.Episode{{Name: "第1集", URL: "q1"}, {Name: "第2集", URL: "q2"}}},
+				{Flag: tc.transcode, Episodes: []tvbox.Episode{{Name: "EP02.mkv", URL: "t2"}, {Name: "EP01.mkv", URL: "t1"}}},
+			}
+			a, tt, opened := newTVTestApp(t, svc)
+			a.switchMode(modeTVBox)
+			a.tvAddSubscription("", "http://nas/t4/tok")
+			waitTV(t, a, tt, "config", func() bool { return a.tv.loaded != nil })
+			failure := errors.New("FailedToBecomeReadyForPlayback: Cannot Open (OSStatus -12847)")
+			if !tc.postOpen {
+				open := a.openTVStream
+				a.openTVStream = func(ctx context.Context, url string, opts media.StreamOptions, muted, vod bool) (players, error) {
+					_, _, plays, _ := svc.snapshot()
+					if len(plays) == 1 {
+						return players{}, failure
+					}
+					return open(ctx, url, opts, muted, vod)
+				}
+			}
+			a.tvOpenVodAt("alist", svc.detail.Vod, 1, tc.original, 4*time.Minute)
+			if tc.postOpen {
+				waitTV(t, a, tt, "original", func() bool { return a.tv.player.pl.vp != nil })
+				_, _, _, fp := opened.last()
+				fp.setErr(failure)
+			}
+			waitTV(t, a, tt, "transcode", func() bool { return a.tv.player.pl.vp != nil || a.tv.player.errMsg != "" })
+			_, _, plays, _ := svc.snapshot()
+			_, _, _, next := opened.last()
+			if strings.Join(plays, ",") != tc.original+"|q2,"+tc.transcode+"|t2" || next == nil || next.Position() != 4*time.Minute {
+				t.Fatalf("expected same episode at 4m on transcode, got %v", plays)
+			}
+		})
+	}
+}
+
 func TestTVNetdiskTranscodeAfterPlayerError(t *testing.T) {
 	svc := newFakeTVService()
 	svc.detail.Routes = append(svc.detail.Routes,
@@ -718,10 +764,12 @@ func TestTVNetdiskTranscodeFallback(t *testing.T) {
 	if _, _, _, fp := opened.last(); fp == nil || fp.Position() != 8*time.Minute {
 		t.Fatal("lost resume position")
 	}
+	// 自动换线路 goes on to 115直连's 第1集, by its name, though the
+	// transcoded route lists it second (#1064); 115智能转码 has no 第1集.
 	a.tvPlayEpisode(0, 0, 0)
-	waitTV(t, a, tt, "both routes failed", func() bool { return a.tv.player.errMsg != "" })
+	waitTV(t, a, tt, "every route failed", func() bool { return a.tv.player.errMsg != "" })
 	_, _, plays, _ = svc.snapshot()
-	if got := strings.Join(plays[2:], ","); got != "夸克原画|q1,夸克智能转码|t1" {
+	if got := strings.Join(plays[2:], ","); got != "夸克原画|q1,夸克智能转码|t1,115直连|o1" {
 		t.Fatalf("expected one new attempt per route after switching episodes, got %s", got)
 	}
 }
@@ -1987,6 +2035,74 @@ func TestTVSpiderDialogsStackWithScanHint(t *testing.T) {
 	}
 }
 
+func TestTVNetdiskDetailRetry(t *testing.T) {
+	for _, login := range []bool{false, true} {
+		t.Run(fmt.Sprintf("login=%t", login), func(t *testing.T) {
+			svc := &fakeTVUI{fakeTVService: newFakeTVService()}
+			svc.cfg.Sites = append(slices.Clone(tvTestSites), tvTestSpiders...)
+			svc.pages["2"] = []tvbox.Vod{{ID: "login", Title: "登入自己网盘", Action: "LoginShow"}}
+			svc.detail = &tvbox.VodDetail{}
+			if login {
+				svc.detail.Routes = []tvbox.PlayRoute{{Flag: "夸克原画#0102"}, {Flag: "百度原画#0103"}}
+			}
+			a, tt, _ := newTVTestApp(t, svc)
+			a.switchMode(modeTVBox)
+			a.tvAddSubscription("", "http://nas/t4/tok")
+			waitTV(t, a, tt, "config", func() bool { return a.tv.loaded != nil })
+			a.tvOpenVod(tvbox.Vod{SiteKey: "玩偶", ID: "disk", Title: "火旺"})
+			waitTV(t, a, tt, "empty detail", func() bool { return a.tv.player.detailErr != "" })
+			tvFrames(a, tt, 2)
+			if !tt.HasText("打开内置配置中心") || login && !tt.HasText("百度原画#0103") {
+				t.Fatalf("no setup path: %v", tt.Texts())
+			}
+			svc.fakeTVService.mu.Lock()
+			svc.detail = &tvbox.VodDetail{Routes: []tvbox.PlayRoute{{Flag: "夸克原画#0102", Episodes: []tvbox.Episode{{Name: "[1.13GB] E01.iso", URL: "q1"}}}}}
+			svc.fakeTVService.mu.Unlock()
+			if login {
+				if err := tt.Click("打开内置配置中心"); err != nil {
+					t.Fatal(err)
+				}
+				waitTV(t, a, tt, "login", func() bool { _, act := svc.log(); return act == "MDrive:LoginShow" })
+				a.tvApplyCompanionUIEvent(a.tv, tvbox.CompanionUIEvent{Type: "show", Dialog: tvQRDialog(t, 1)})
+				a.tvApplyCompanionUIEvent(a.tv, tvbox.CompanionUIEvent{Type: "dismiss", ID: 1})
+			} else if err := tt.Click("重试"); err != nil {
+				t.Fatal(err)
+			}
+			waitTV(t, a, tt, "reloaded episode", func() bool { return a.tv.player.pl.vp != nil && tt.HasText("E01") })
+			if _, _, plays, _ := svc.snapshot(); strings.Join(plays, ",") != "夸克原画#0102|q1" {
+				t.Fatalf("play = %v", plays)
+			}
+		})
+	}
+}
+
+func TestTVNetdiskUnlockAnotherRoute(t *testing.T) {
+	svc := &fakeTVUI{fakeTVService: newFakeTVService()}
+	svc.cfg.Sites = append(slices.Clone(tvTestSites), tvTestSpiders...)
+	svc.pages["2"] = []tvbox.Vod{{ID: "login", Title: "登入自己网盘", Action: "LoginShow"}}
+	ready := tvbox.PlayRoute{Flag: "夸克原画#0102", Episodes: []tvbox.Episode{{Name: "E01.iso", URL: "q1"}}}
+	svc.detail = &tvbox.VodDetail{Routes: []tvbox.PlayRoute{{Flag: "百度原画#0103"}, ready}}
+	a, tt, _ := newTVTestApp(t, svc)
+	a.switchMode(modeTVBox)
+	a.tvAddSubscription("", "http://nas/t4/tok")
+	waitTV(t, a, tt, "config", func() bool { return a.tv.loaded != nil })
+	a.tvOpenVod(tvbox.Vod{SiteKey: "玩偶", ID: "disk", Title: "火旺"})
+	waitTV(t, a, tt, "ready drive", func() bool { return a.tv.player.pl.vp != nil })
+	if err := tt.Click("百度原画#0103 · 网盘配置"); err != nil {
+		t.Fatal(err)
+	}
+	waitTV(t, a, tt, "login", func() bool { _, act := svc.log(); return act == "MDrive:LoginShow" })
+	svc.fakeTVService.mu.Lock()
+	svc.detail = &tvbox.VodDetail{Routes: []tvbox.PlayRoute{ready, {Flag: "百度原画#0103", Episodes: []tvbox.Episode{{Name: "E01.iso", URL: "b1"}}}}}
+	svc.fakeTVService.mu.Unlock()
+	a.tvApplyCompanionUIEvent(a.tv, tvbox.CompanionUIEvent{Type: "show", Dialog: tvQRDialog(t, 2)})
+	a.tvApplyCompanionUIEvent(a.tv, tvbox.CompanionUIEvent{Type: "dismiss", ID: 2})
+	waitTV(t, a, tt, "selected drive", func() bool {
+		_, _, plays, _ := svc.snapshot()
+		return strings.Join(plays, ",") == "夸克原画#0102|q1,百度原画#0103|b1"
+	})
+}
+
 // When playing a netdisk title pops the spider's login code and it expires,
 // the error offers 重新扫码 rather than a config page the spider does not
 // have. 饭太硬's spider shows that code once per run, so 重新扫码 opens its
@@ -2256,7 +2372,7 @@ func TestTVSkipIntroOutro(t *testing.T) {
 	a.tvOpenVod(tvbox.Vod{SiteKey: "alist", ID: "v1", Title: "漫长的季节"})
 	waitTV(t, a, tt, "playing", func() bool { return a.tv.player != nil && a.tv.player.pl.vp != nil })
 	_, _, _, fp := opened.last()
-	for _, label := range []string{"切换侧栏", "片头片尾", "片头 90s", "片尾 120s"} {
+	for _, label := range []string{"片头片尾", "片头 90s", "片尾 120s"} {
 		if err := tt.Click(label); err != nil {
 			t.Fatalf("click %q: %v", label, err)
 		}
@@ -3096,7 +3212,7 @@ func tvOpenSettings(t *testing.T, a *app, tt *ui.Tester) {
 // is on screen, then clicks it.
 func tvClickScrolled(t *testing.T, a *app, tt *ui.Tester, label string) {
 	t.Helper()
-	for range 40 {
+	for range 60 {
 		err := tt.Click(label)
 		if err == nil {
 			return

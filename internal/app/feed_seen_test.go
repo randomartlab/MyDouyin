@@ -44,6 +44,7 @@ func TestRecommendLeavesOutWhatItShowed(t *testing.T) {
 		feed, _ := feedOf(batches...)
 		a := withRoots(&app{pages: []*page{feed}, settingsFile: file, posted: make(chan func(), 64)})
 		a.accounts.Current = session
+		t.Cleanup(a.flushDiskWriters)
 		return a, feed
 	}
 
@@ -65,6 +66,7 @@ func TestRecommendLeavesOutWhatItShowed(t *testing.T) {
 		t.Fatalf("after refresh: %v", got)
 	}
 
+	a.flushDiskWriters() // as quitting does
 	b, feed := run("acc-a", []string{"v3", "v5"}) // the next run
 	b.more(feed)
 	settled(b, feed)
@@ -116,6 +118,7 @@ func TestRecommendForgetsTheOldestShown(t *testing.T) {
 	a := withRoots(&app{pages: []*page{feed}, settingsFile: file, posted: make(chan func(), 64)})
 	a.more(feed)
 	waitPosted(t, a, func() bool { return len(feed.list) == len(first) })
+	a.flushDiskWriters() // as quitting does
 
 	feed, _ = feedOf([]string{"v0", "v1"})
 	b := withRoots(&app{pages: []*page{feed}, settingsFile: file, posted: make(chan func(), 64)})

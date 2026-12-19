@@ -92,8 +92,7 @@ func TestDanmakuSpriteCacheReuseAndOpacity(t *testing.T) {
 	}
 
 	// Turning danmaku off drops cached GPU canvases.
-	a.dmOff = true
-	tt.Frame()
+	a.toggleDanmaku(modeDouyin)
 	if len(a.dmSprites.m) != 0 {
 		t.Fatalf("dmOff left %d sprites retained", len(a.dmSprites.m))
 	}

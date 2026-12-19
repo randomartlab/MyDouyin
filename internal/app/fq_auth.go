@@ -12,6 +12,7 @@ import (
 	"maps"
 	"net/url"
 	"os"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -138,92 +139,154 @@ type fqKeychainBackend interface {
 	Delete(key string) error
 }
 
+type fqSecretFlight struct {
+	done  chan struct{}
+	owner uint64
+	val   string
+	err   error
+}
+
+// fqCurrentGoroutineID extracts the numeric goroutine ID from runtime.Stack.
+// It is only invoked on keychain cache misses so same-goroutine reentrancy
+// caused by mygo.Secrets pumping the native event loop cannot self-deadlock.
+func fqCurrentGoroutineID() uint64 {
+	var buf [64]byte
+	n := runtime.Stack(buf[:], false)
+	// First line format: "goroutine 123 [running]:\n"
+	rest, ok := strings.CutPrefix(string(buf[:n]), "goroutine ")
+	if !ok {
+		return 0
+	}
+	var id uint64
+	for i := 0; i < len(rest); i++ {
+		c := rest[i]
+		if c < '0' || c > '9' {
+			break
+		}
+		id = id*10 + uint64(c-'0')
+	}
+	return id
+}
+
 // fqKeychainSecretStore adapts mygo.Secrets to fq.SecretStore.
 // On platforms without a credential store (e.g. headless Linux without
 // libsecret), Get degrades gracefully to fq.ErrSecretNotFound while recording
 // the backend error so anonymous browsing/reading stays usable and the UI can
 // surface a clear warning. Set and Delete return descriptive errors instead of
 // silently dropping credentials.
+//
+// Because mygo.Secrets runs off-main and pumps Backend.Step() on the main
+// thread while waiting, mu is never held across backend calls.
 type fqKeychainSecretStore struct {
 	backend fqKeychainBackend
-	opMu    sync.Mutex
-	values  map[string]string
 
-	mu      sync.RWMutex
-	lastErr error
+	mu       sync.Mutex
+	values   map[string]string
+	gen      map[string]uint64
+	inflight map[string]*fqSecretFlight
+	lastErr  error
 }
 
 func newFQKeychainSecretStore(backend fqKeychainBackend) *fqKeychainSecretStore {
-	return &fqKeychainSecretStore{backend: backend, values: make(map[string]string)}
-}
-
-func (s *fqKeychainSecretStore) recordErr(err error) {
-	s.mu.Lock()
-	s.lastErr = err
-	s.mu.Unlock()
-}
-
-func (s *fqKeychainSecretStore) clearErr() {
-	s.mu.Lock()
-	s.lastErr = nil
-	s.mu.Unlock()
+	return &fqKeychainSecretStore{
+		backend:  backend,
+		values:   make(map[string]string),
+		gen:      make(map[string]uint64),
+		inflight: make(map[string]*fqSecretFlight),
+	}
 }
 
 func (s *fqKeychainSecretStore) unavailableErr() error {
 	if s == nil {
 		return nil
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return s.lastErr
 }
 
 func (s *fqKeychainSecretStore) Get(key string) (string, error) {
-	s.opMu.Lock()
-	defer s.opMu.Unlock()
+	s.mu.Lock()
 	if value, ok := s.values[key]; ok {
+		s.mu.Unlock()
 		return value, nil
 	}
-	b, err := s.backend.Get(key)
-	if err != nil {
-		if errors.Is(err, mygo.ErrSecretNotFound) {
+	gid := fqCurrentGoroutineID()
+	if call, ok := s.inflight[key]; ok {
+		if gid != 0 && call.owner == gid {
+			// Re-entered on the same goroutine while mygo.Secrets is pumping
+			// the event loop; waiting on call.done would self-deadlock.
+			s.mu.Unlock()
 			return "", fq.ErrSecretNotFound
 		}
-		s.recordErr(err)
-		return "", fq.ErrSecretNotFound
+		s.mu.Unlock()
+		<-call.done
+		return call.val, call.err
 	}
-	s.clearErr()
-	s.values[key] = string(b)
-	return s.values[key], nil
+	call := &fqSecretFlight{done: make(chan struct{}), owner: gid}
+	s.inflight[key] = call
+	startGen := s.gen[key]
+	s.mu.Unlock()
+
+	b, err := s.backend.Get(key)
+
+	s.mu.Lock()
+	delete(s.inflight, key)
+	if err != nil {
+		if !errors.Is(err, mygo.ErrSecretNotFound) {
+			s.lastErr = err
+		}
+		call.val = ""
+		call.err = fq.ErrSecretNotFound
+	} else {
+		val := string(b)
+		s.lastErr = nil
+		if s.gen[key] == startGen {
+			s.values[key] = val
+		}
+		call.val = val
+		call.err = nil
+	}
+	close(call.done)
+	s.mu.Unlock()
+	return call.val, call.err
 }
 
 func (s *fqKeychainSecretStore) Set(key, val string) error {
-	s.opMu.Lock()
-	defer s.opMu.Unlock()
 	if err := s.backend.Set(key, []byte(val)); err != nil {
-		s.recordErr(err)
+		s.mu.Lock()
+		s.lastErr = err
+		s.mu.Unlock()
 		if errors.Is(err, errors.ErrUnsupported) {
 			return fmt.Errorf("系统钥匙串不可用（Linux 需启用 libsecret 密钥环），无法保存凭证：%w", err)
 		}
 		return fmt.Errorf("写入系统钥匙串失败：%w", err)
 	}
+	s.mu.Lock()
+	s.gen[key]++
 	s.values[key] = val
-	s.clearErr()
+	s.lastErr = nil
+	s.mu.Unlock()
 	return nil
 }
 
 func (s *fqKeychainSecretStore) Delete(key string) error {
-	s.opMu.Lock()
-	defer s.opMu.Unlock()
+	s.mu.Lock()
+	s.gen[key]++
 	delete(s.values, key)
+	s.mu.Unlock()
 	if err := s.backend.Delete(key); err != nil && !errors.Is(err, mygo.ErrSecretNotFound) {
-		s.recordErr(err)
+		s.mu.Lock()
+		s.lastErr = err
+		s.mu.Unlock()
 		if errors.Is(err, errors.ErrUnsupported) {
 			return fmt.Errorf("系统钥匙串不可用，无法清除凭证：%w", err)
 		}
 		return fmt.Errorf("清除系统钥匙串失败：%w", err)
 	}
-	s.clearErr()
+	s.mu.Lock()
+	s.lastErr = nil
+	s.mu.Unlock()
 	return nil
 }
 

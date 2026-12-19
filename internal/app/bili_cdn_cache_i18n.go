@@ -1,0 +1,26 @@
+package app
+
+var enTextBiliCDN = map[string]string{
+	"CDN 节点测速与优选": "CDN speed test and preference",
+	"逐条测试，每个节点最多 32 KiB。加速时优先使用可用节点，记录有效期为 48 小时。": "Test one node at a time, up to 32 KiB each. Acceleration uses results for 48 hours.",
+	"正在获取测速地址…":      "Getting test URLs…",
+	"正在测速 %d/%d…":    "Testing %d/%d…",
+	"已取消测速":          "Speed test cancelled",
+	"无法获取测速地址，请稍后重试": "Could not get test URLs. Try again later.",
+	"没有可用节点":         "No reachable nodes",
+	"测速完成":           "Speed test complete",
+	"未测速":            "Untested",
+	"测速记录已过期":        "Result expired",
+	"测速超时":           "Test timed out",
+	"节点不可用":          "Unreachable",
+	"自动优选":           "Auto select",
+	"手动优选":           "Manual selection",
+	"取消测速":           "Cancel test",
+	"逐条测速并优选":        "Test in sequence and select best",
+	"测速记录":           "Speed test results",
+	"镜像扩展关闭时，仅使用视频自带的节点。": "With extra mirrors off, only nodes supplied with the video are used.",
+	"清除测速记录":      "Clear results",
+	"首选节点":        "Preferred",
+	"设为首选":        "Set as preferred",
+	"无法保存 CDN 设置": "Could not save CDN settings",
+}

@@ -23,6 +23,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -114,6 +115,8 @@ func spiderReplyFor(req map[string]string) string {
 	switch req["siteKey"] {
 	case "broken":
 		return `{"code":1,"error":"站点暂不可用","detail":"java.net.ConnectException: refused"}`
+	case "shelled":
+		return `{"code":-1,"stage":"call","error":"站点暂不可用","detail":"com.github.catvod.spider.Init: java.lang.NoClassDefFoundError: dalvik/system/DexClassLoader"}`
 	case "login":
 		return `{"code":2,"stage":"interaction","error":"站源需要先在弹出的窗口里完成操作（如扫码登录网盘）后才能继续"}`
 	}
@@ -128,6 +131,14 @@ func spiderReplyFor(req map[string]string) string {
 	case "categoryContent":
 		return okData(`{"page":1,"pagecount":3,"list":[{"vod_id":"c1","vod_name":"分类片"}]}`)
 	case "detailContent":
+		if req["id"] == "disk" {
+			return okData(`{"list":[{"vod_id":"disk","vod_name":"火旺",` +
+				`"vod_play_from":"夸克原画#0102$$$夸克原画#0103$$$夸克智#0102$$$夸克智#0103$$$百度原画#0102",` +
+				`"vod_play_url":"[1.13GB] E01.iso$q1#[1.71GB] E02.iso$q2#[1.71GB] E03.iso$q3$$$E01.iso$q4$$$E01.iso$t1$$$E01.iso$t4$$$E01.iso$b1"}]}`)
+		}
+		if req["id"] == "pending" {
+			return okData(`{"list":[{"vod_id":"pending","vod_play_from":"夸克原画#0102$$$百度原画#0103","vod_play_url":""}]}`)
+		}
 		return okData(`{"list":[{"vod_id":"` + req["id"] + `","vod_name":"详情片","vod_play_from":"夸克$$$线路2",` +
 			`"vod_play_url":"第1集$ep1#第2集$ep2$$$正片$ep3"}]}`)
 	case "searchContent":
@@ -250,6 +261,36 @@ func TestCompanionLoadConfigType3(t *testing.T) {
 	}
 	if cfg.Sites[1].Ext != srv.URL+"/cfg/js/site.js" || !cfg.Sites[0].CanSearch() {
 		t.Fatalf("js ext %q / wogg searchable %+v", cfg.Sites[1].Ext, cfg.Sites[0])
+	}
+}
+
+func TestCompanionNetdiskDetail(t *testing.T) {
+	fake := newFakeCompanion(t)
+	c := newCompanionClient(t, Config{})
+	c.ConfigureCompanion("", "", fake.srv.URL)
+	ctx := context.Background()
+	d, err := c.Detail(ctx, spiderSite, "disk")
+	if err != nil || len(d.Routes) != 5 || len(d.Routes[0].Episodes) != 3 || d.Routes[0].Episodes[1].Name != "[1.71GB] E02.iso" {
+		t.Fatalf("detail = %+v, %v", d, err)
+	}
+	if req := fake.lastCall("detailContent"); req["timeoutMs"] != "45000" {
+		t.Fatalf("detail timeout too short for QR login: %v", req["timeoutMs"])
+	}
+	for i, flag := range []string{"夸克原画#0102", "夸克原画#0103", "夸克智#0102", "夸克智#0103", "百度原画#0102"} {
+		r := d.Routes[i]
+		if r.Flag != flag || len(r.Episodes) == 0 {
+			t.Fatalf("route %d = %+v", i, r)
+		}
+	}
+	if _, err := c.Play(ctx, spiderSite, d.Routes[0].Flag, d.Routes[0].Episodes[1].URL); err != nil {
+		t.Fatal(err)
+	}
+	if req := fake.lastCall("playerContent"); req["flag"] != "夸克原画#0102" || req["id"] != "q2" {
+		t.Fatalf("wrong player request: %v", req)
+	}
+	d, err = c.Detail(ctx, spiderSite, "pending")
+	if err != nil || len(d.Routes) != 2 || d.Routes[1].Flag != "百度原画#0103" || len(d.Routes[0].Episodes) != 0 {
+		t.Fatalf("missing pending routes: %+v, %v", d, err)
 	}
 }
 
@@ -759,6 +800,54 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 	}
 }
 
+// #938: a slow NAS gets a minute to start the engine, or what
+// MYDOUYIN_TVBOX_READY_TIMEOUT says.
+func TestCompanionReadyWait(t *testing.T) {
+	for _, tc := range []struct {
+		env  string
+		want time.Duration
+	}{
+		{"", 60 * time.Second},
+		{"90", 90 * time.Second},
+		{" 2m ", 2 * time.Minute},
+		{"0", 60 * time.Second},
+		{"-5s", 60 * time.Second},
+		{"soon", 60 * time.Second},
+	} {
+		t.Setenv(companionEnvReady, tc.env)
+		if got := companionReadyWait(); got != tc.want {
+			t.Errorf("%s=%q: %v, want %v", companionEnvReady, tc.env, got, tc.want)
+		}
+	}
+}
+
+// #938: the engine's SecureRandom reads /dev/urandom, never the /dev/random
+// that blocks on an idle NAS's 4.4 kernel; the file is written whole.
+func TestJavaSecurityOverrides(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	path, err := writeJavaSecurity(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writeJavaSecurity(dir); err != nil { // another launch rewrites it
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil || string(b) != javaSecuritySources {
+		t.Fatalf("%s: %q, %v", path, b, err)
+	}
+	if strings.Contains(string(b), "/dev/random") || strings.Contains(string(b), "NativePRNGBlocking") {
+		t.Fatalf("still names a blocking source: %q", b)
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 1 {
+		t.Fatalf("left %d files", len(entries))
+	}
+	if got := javaSecurityOverrides(); (got != "") != (runtime.GOOS == "linux") {
+		t.Fatalf("on %s: %q", runtime.GOOS, got)
+	}
+}
+
 func TestCompanionLocalProcessLifecycle(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("fake java is a shell script")
@@ -767,6 +856,7 @@ func TestCompanionLocalProcessLifecycle(t *testing.T) {
 	engine := t.TempDir()
 	writeFile(t, filepath.Join(engine, companionJar), "jar")
 	java, logPath := fakeJava(t, fake.port, "")
+	t.Setenv("HOME", t.TempDir()) // a usable HOME adds no -Duser.home
 	c := newCompanionClient(t, Config{ProxyURL: "http://127.0.0.1:1"})
 	c.ConfigureCompanion(engine, java, "")
 	ctx := context.Background()
@@ -792,8 +882,12 @@ func TestCompanionLocalProcessLifecycle(t *testing.T) {
 		t.Fatalf("concurrent starts launched %d processes", len(got))
 	}
 	args := got[0]
-	wantArgs := fmt.Sprintf("-Djava.awt.headless=true -Djava.net.useSystemProxies=false -Xverify:all -Xms24m -Xmx768m -XX:MaxMetaspaceSize=128m -XX:+UseSerialGC -XX:MaxHeapFreeRatio=30 -XX:MinHeapFreeRatio=10 -Djava.security.manager=allow -jar %s --port=0 --stdin-watch=on --parent-pid=%d --fallback-proxy=http://127.0.0.1:1",
-		filepath.Join(engine, companionJar), os.Getpid())
+	security := ""
+	if runtime.GOOS == "linux" {
+		security = " -Djava.security.properties=" + javaSecurityOverrides()
+	}
+	wantArgs := fmt.Sprintf("-Djava.awt.headless=true -Djava.net.useSystemProxies=false -Xverify:all -Xms24m -Xmx768m -XX:MaxMetaspaceSize=128m -XX:+UseSerialGC -XX:MaxHeapFreeRatio=30 -XX:MinHeapFreeRatio=10 -Djava.security.manager=allow%s -jar %s --port=0 --stdin-watch=on --parent-pid=%d --fallback-proxy=http://127.0.0.1:1",
+		security, filepath.Join(engine, companionJar), os.Getpid())
 	if args != wantArgs {
 		t.Fatalf("args = %q\nwant %q", args, wantArgs)
 	}
@@ -831,6 +925,63 @@ func TestCompanionLocalProcessLifecycle(t *testing.T) {
 	}
 	if c.CompanionStatus().Running || fake.count(func(f *fakeCompanion) int { return f.shutdowns }) != 1 {
 		t.Fatal("Close should POST /shutdown and clear running state")
+	}
+}
+
+// #954: the Docker image run as a UID without a passwd entry inherits HOME=/,
+// and the engine then fails writing /.xiugou_tv_companion/jars. A launch with
+// an unusable HOME points the JVM's HOME and user.home at the engine dir.
+func TestCompanionEngineHome(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake java is a shell script")
+	}
+	readOnly := t.TempDir()
+	if err := os.Chmod(readOnly, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(readOnly, 0o755) })
+	writable := t.TempDir()
+	for _, tc := range []struct {
+		name, home string
+		keep       bool
+	}{
+		{"root", "/", false},
+		{"empty", "", false},
+		{"read-only", readOnly, dirWritable(readOnly)}, // root can write anywhere
+		{"writable", writable, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newFakeCompanion(t)
+			engine := t.TempDir()
+			writeFile(t, filepath.Join(engine, companionJar), "jar")
+			homeLog := filepath.Join(t.TempDir(), "home")
+			java, logPath := fakeJava(t, fake.port, fmt.Sprintf("echo \"$HOME\" > '%s'\necho '[COMPANION_READY] PORT=%d'\ncat >/dev/null\n", homeLog, fake.port))
+			t.Setenv("HOME", tc.home)
+			c := newCompanionClient(t, Config{})
+			c.ConfigureCompanion(engine, java, "")
+			if _, err := c.StartCompanion(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { c.Close() })
+
+			wantHome, wantFlag := engine, " -Duser.home="+engine+" -jar "
+			if tc.keep {
+				wantHome, wantFlag = tc.home, ""
+			}
+			if b, _ := os.ReadFile(homeLog); strings.TrimSpace(string(b)) != wantHome {
+				t.Errorf("engine HOME = %q, want %q", strings.TrimSpace(string(b)), wantHome)
+			}
+			args := launches(t, logPath)
+			if len(args) != 1 {
+				t.Fatalf("launches = %q", args)
+			}
+			if wantFlag == "" && strings.Contains(args[0], "-Duser.home=") || wantFlag != "" && !strings.Contains(args[0], wantFlag) {
+				t.Errorf("args = %q, want user.home flag %q", args[0], wantFlag)
+			}
+			if entries, _ := os.ReadDir(tc.home); tc.keep && len(entries) != 0 {
+				t.Errorf("writability probe left %d files in HOME", len(entries))
+			}
+		})
 	}
 }
 
@@ -940,93 +1091,79 @@ func TestCompanionLaunchFailures(t *testing.T) {
 }
 
 func TestCompanionPendingInitRetry(t *testing.T) {
-	oldDelay := spiderPendingRetryDelay
-	spiderPendingRetryDelay = time.Millisecond
-	t.Cleanup(func() { spiderPendingRetryDelay = oldDelay })
+	synctest.Test(t, func(t *testing.T) {
+		c := newCompanionClient(t, Config{})
+		c.ConfigureCompanion("", "", "http://companion.test")
+		site := Site{Key: "Douban", Name: "🍪┃片单┃精选", Type: SiteSpider, API: "csp_PianDan"}
+		var calls []map[string]string
+		ready := time.Now().Add(9 * time.Second)
+		failure := `{"code":-1,"stage":"init","error":"站点暂不可用","detail":"站点组件尚未就绪，请稍后重试"}`
+		c.companionHTTP().Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			status, data := http.StatusOK, `{"status":"ok"}`
+			if r.URL.Path == "/spider/call" {
+				var body map[string]string
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					return nil, err
+				}
+				calls = append(calls, body)
+				if time.Now().Before(ready) {
+					status, data = http.StatusInternalServerError, failure
+				} else {
+					data = okData(`{"class":[{"type_id":"db_trend","type_name":"综合热榜"}],"list":[{"vod_id":"1","vod_name":"测试片"}]}`)
+				}
+			}
+			return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(data))}, nil
+		})
 
-	var mu sync.Mutex
-	var calls []map[string]string
-	failUntil := 1
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/health":
-			io.WriteString(w, `{"status":"ok","version":"1.0.0","javaVersion":"21.0.13","port":1}`)
-		case "/spider/call":
-			var body map[string]string
-			_ = json.NewDecoder(r.Body).Decode(&body)
-			mu.Lock()
-			calls = append(calls, body)
-			n := len(calls)
-			limit := failUntil
-			mu.Unlock()
-			if body["siteKey"] == "callerr" {
-				w.WriteHeader(http.StatusInternalServerError)
-				io.WriteString(w, `{"code":-1,"stage":"call","error":"站点暂不可用","detail":"V2 error 4612"}`)
-				return
-			}
-			if n <= limit {
-				w.WriteHeader(http.StatusInternalServerError)
-				io.WriteString(w, `{"code":-1,"stage":"init","error":"站点暂不可用","detail":"站点组件尚未就绪，请稍后重试"}`)
-				return
-			}
-			io.WriteString(w, okData(`{"class":[{"type_id":"db_trend","type_name":"综合热榜"}],"list":[{"vod_id":"1","vod_name":"测试片"}]}`))
+		// The JVM is healthy but the catalog still returns __host_pending__ after 4s.
+		ctx := context.Background()
+		home, err := c.Home(ctx, site)
+		if err != nil || len(home.Categories) != 1 || home.Categories[0].ID != "db_trend" {
+			t.Fatalf("cold catalog: %+v, %v", home, err)
 		}
-	}))
-	defer srv.Close()
+		if len(calls) < 2 || calls[0]["rpcId"] == calls[1]["rpcId"] || calls[0]["timeoutMs"] == calls[1]["timeoutMs"] {
+			t.Fatalf("expected fresh RPCs sharing one timeout: %v", calls)
+		}
 
-	c := newCompanionClient(t, Config{})
-	c.ConfigureCompanion("", "", srv.URL)
-	ctx := context.Background()
+		// Even without a caller deadline, a permanently unavailable catalog is bounded.
+		ready = time.Now().Add(time.Hour)
+		for _, limit := range []time.Duration{companionCallTimeout, 500 * time.Millisecond} {
+			calls = nil
+			start := time.Now()
+			callCtx := ctx
+			if limit < companionCallTimeout {
+				var cancel context.CancelFunc
+				callCtx, cancel = context.WithTimeout(ctx, limit)
+				defer cancel()
+			}
+			_, err := c.Home(callCtx, site)
+			if err == nil || !strings.Contains(err.Error(), "尚未就绪") || time.Since(start) >= limit {
+				t.Fatalf("pending after %s (limit %s): %v", time.Since(start), limit, err)
+			}
+		}
 
-	// Succeeds on the second attempt with a fresh rpcId after transient pending init.
-	moyu := Site{Key: "Douban", Name: "片单", Type: SiteSpider, API: "csp_PianDan"}
-	home, err := c.Home(ctx, moyu)
-	if err != nil {
-		t.Fatalf("Home after pending init failed: %v", err)
-	}
-	if len(home.Categories) != 1 || home.Categories[0].ID != "db_trend" {
-		t.Fatalf("home = %+v", home)
-	}
-	mu.Lock()
-	if len(calls) != 2 || calls[0]["rpcId"] == calls[1]["rpcId"] {
-		t.Fatalf("expected 2 attempts with distinct rpcIds, got %v", calls)
-	}
-	calls = nil
-	failUntil = 10
-	mu.Unlock()
+		calls = nil
+		cancelCtx, cancel := context.WithCancel(ctx)
+		time.AfterFunc(time.Second, cancel)
+		if _, err := c.Home(cancelCtx, site); !errors.Is(err, context.Canceled) || len(calls) != 1 {
+			t.Fatalf("cancelled pending: %v (%d calls)", err, len(calls))
+		}
 
-	// Exhausting retries surfaces the pending-init error instead of looping forever.
-	if _, err := c.Home(ctx, moyu); err == nil || !strings.Contains(err.Error(), "尚未就绪") {
-		t.Fatalf("exhausted retry err = %v", err)
-	}
-	mu.Lock()
-	if len(calls) != 1+spiderPendingMaxRetries {
-		t.Fatalf("exhausted attempts = %d, want %d", len(calls), 1+spiderPendingMaxRetries)
-	}
-	calls = nil
-	mu.Unlock()
-
-	// Non-init errors and playerContent must not retry.
-	if _, err := c.Home(ctx, Site{Key: "callerr", Name: "摆烂", Type: SiteSpider, API: "csp_App88"}); err == nil || !strings.Contains(err.Error(), "V2 error 4612") {
-		t.Fatalf("non-init err = %v", err)
-	}
-	if _, err := c.Play(ctx, moyu, "f", "1"); err == nil || !strings.Contains(err.Error(), "尚未就绪") {
-		t.Fatalf("play pending err = %v", err)
-	}
-	mu.Lock()
-	if len(calls) != 2 {
-		t.Fatalf("expected 1 call each for callerr + play, got %d", len(calls))
-	}
-	calls = nil
-	mu.Unlock()
-
-	// A caller deadline too tight to sleep returns the spider error instead of DeadlineExceeded.
-	spiderPendingRetryDelay = 2 * time.Second
-	tightCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
-	defer cancel()
-	if _, err := c.Home(tightCtx, moyu); err == nil || errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "尚未就绪") {
-		t.Fatalf("tight deadline err = %v", err)
-	}
+		// Don't repeat playback or permanent spider errors.
+		calls = nil
+		if _, err := c.Play(ctx, site, "f", "1"); err == nil || !strings.Contains(err.Error(), "尚未就绪") {
+			t.Fatalf("play pending: %v", err)
+		}
+		failure = `{"code":-1,"stage":"call","error":"站点暂不可用","detail":"V2 error 4612"}`
+		if _, err := c.Home(ctx, site); err == nil || !strings.Contains(err.Error(), "V2 error 4612") || len(calls) != 2 {
+			t.Fatalf("permanent error: %v (%d calls)", err, len(calls))
+		}
+		calls = nil
+		failure = `{"code":-1,"stage":"runtime_unsupported","error":"站点暂不可用","detail":"Fish 原生库版本尚未验证，无法解密配置"}`
+		if _, err := c.Home(ctx, site); err == nil || !strings.Contains(err.Error(), "原生库版本尚未验证") || len(calls) != 1 {
+			t.Fatalf("unsupported engine: %v (%d calls)", err, len(calls))
+		}
+	})
 }
 
 func TestCompanionPackageVersionAndOutdatedHint(t *testing.T) {
@@ -1074,11 +1211,11 @@ func TestCompanionPackageVersionAndOutdatedHint(t *testing.T) {
 		Error:  "站点暂不可用",
 		Detail: "com.github.catvod.spider.AppDrama: java.lang.ClassFormatError: Method getDefaultInstanceForType in class com/google/protobuf/MessageOrBuilder has illegal modifiers: 0x1041",
 	}
-	err = spiderError(site, "homeContent", cfe, true, "1.3.1")
+	err = spiderError(site, "homeContent", cfe, t3Desktop, "1.3.1")
 	if !strings.Contains(err.Error(), "v1.3.1") || !strings.Contains(err.Error(), "更新引擎") {
 		t.Fatalf("ClassFormatError local hint = %v", err)
 	}
-	if extErr := spiderError(site, "homeContent", cfe, false, ""); strings.Contains(extErr.Error(), "更新引擎") {
+	if extErr := spiderError(site, "homeContent", cfe, t3Paired, ""); strings.Contains(extErr.Error(), "更新引擎") {
 		t.Fatalf("external engine should not suggest local 更新引擎: %v", extErr)
 	}
 	missingAndroid := spiderReply{
@@ -1087,7 +1224,7 @@ func TestCompanionPackageVersionAndOutdatedHint(t *testing.T) {
 		Error:  "站点暂不可用",
 		Detail: "java.lang.NoClassDefFoundError: android/view/ViewTreeObserver$OnDrawListener",
 	}
-	if err := spiderError(site, "playerContent", missingAndroid, true, ""); !strings.Contains(err.Error(), "更新引擎") {
+	if err := spiderError(site, "playerContent", missingAndroid, t3Desktop, ""); !strings.Contains(err.Error(), "更新引擎") {
 		t.Fatalf("missing android class hint = %v", err)
 	}
 	netErr := spiderReply{
@@ -1096,8 +1233,110 @@ func TestCompanionPackageVersionAndOutdatedHint(t *testing.T) {
 		Error:  "站点暂不可用",
 		Detail: "java.net.ConnectException: Connection refused",
 	}
-	if err := spiderError(site, "homeContent", netErr, true, "1.3.1"); strings.Contains(err.Error(), "更新引擎") {
+	if err := spiderError(site, "homeContent", netErr, t3Desktop, "1.3.1"); strings.Contains(err.Error(), "更新引擎") {
 		t.Fatalf("network error should not suggest 更新引擎: %v", err)
+	}
+}
+
+// A shelled spider whose Init loads a second dex through Android's class
+// loaders says so, keeps the original exception, and points to what can run
+// it, instead of a bare 站点暂不可用 (#1058).
+func TestSpiderErrorExplainsAndroidDexLoaders(t *testing.T) {
+	site := Site{Key: "db", Name: "🔥|豆瓣|推荐", Type: SiteSpider, API: "csp_Douban"}
+	for _, detail := range []string{
+		"com.github.catvod.spider.Init: java.lang.NoClassDefFoundError: dalvik/system/DexClassLoader",
+		"java.lang.NoClassDefFoundError: dalvik/system/PathClassLoader",
+		"java.lang.NoClassDefFoundError: dalvik/system/BaseDexClassLoader",
+		"java.lang.ClassNotFoundException: dalvik.system.InMemoryDexClassLoader",
+	} {
+		rep := spiderReply{Code: flexInt{v: -1, set: true}, Stage: "call", Error: "站点暂不可用", Detail: flexString(detail)}
+		paired := spiderError(site, "homeContent", rep, t3Paired, "")
+		if !errors.Is(paired, ErrNeedsAndroidDexLoader) {
+			t.Fatalf("%s: not ErrNeedsAndroidDexLoader: %v", detail, paired)
+		}
+		for _, want := range []string{"🔥|豆瓣|推荐", "homeContent", "dalvik.system.DexClassLoader", "伴侣", "允许电视本机解析 T3 源（实验）", "常规 TVBox 源", detail} {
+			if !strings.Contains(paired.Error(), want) {
+				t.Fatalf("paired engine, %s: missing %q in %v", detail, want, paired)
+			}
+		}
+		if strings.Contains(paired.Error(), "更新引擎") {
+			t.Fatalf("paired engine sends users to 更新引擎: %v", paired)
+		}
+
+		desktop := spiderError(site, "homeContent", rep, t3Desktop, "1.3.3")
+		for _, want := range []string{"电脑端的 JVM 安卓源引擎暂不支持", "不必反复「更新引擎」", detail} {
+			if !strings.Contains(desktop.Error(), want) {
+				t.Fatalf("desktop engine, %s: missing %q in %v", detail, want, desktop)
+			}
+		}
+		if strings.Contains(desktop.Error(), "点击「更新引擎」") || strings.Contains(desktop.Error(), "v1.3.3") {
+			t.Fatalf("desktop engine still asks for an update: %v", desktop)
+		}
+	}
+
+	// Other missing Android classes are the bridge's to add: a newer engine.
+	for _, detail := range []string{
+		"java.lang.NoClassDefFoundError: android/view/ViewTreeObserver$OnDrawListener",
+		"java.lang.NoClassDefFoundError: dalvik/system/DexFile",
+	} {
+		rep := spiderReply{Code: flexInt{v: -1, set: true}, Stage: "call", Error: "站点暂不可用", Detail: flexString(detail)}
+		if err := spiderError(site, "homeContent", rep, t3Desktop, "1.3.1"); errors.Is(err, ErrNeedsAndroidDexLoader) ||
+			!strings.Contains(err.Error(), "点击「更新引擎」") || !strings.Contains(err.Error(), "v1.3.1") {
+			t.Fatalf("desktop engine, %s: %v", detail, err)
+		}
+		if err := spiderError(site, "homeContent", rep, t3Paired, ""); !strings.Contains(err.Error(), "伴侣端") ||
+			!strings.Contains(err.Error(), "安卓源引擎升级到最新") || !strings.Contains(err.Error(), detail) {
+			t.Fatalf("paired engine, %s: %v", detail, err)
+		}
+	}
+}
+
+// The paired JVM engine cannot run a spider that needs Android's class
+// loaders; with 本机解析 T3 on, the TV runs it itself (#1058).
+func TestPairedDexLoaderFailureFallsBackToTheTV(t *testing.T) {
+	ctx := context.Background()
+	c := newCompanionClient(t, Config{})
+	paired := newFakeCompanion(t)
+	c.ConfigureCompanion("", "", paired.srv.URL)
+	shelled := spiderSite
+	shelled.Key, shelled.Name = "shelled", "🔥|豆瓣|推荐"
+
+	_, err := c.Home(ctx, shelled)
+	if !errors.Is(err, ErrNeedsAndroidDexLoader) || !strings.Contains(err.Error(), "允许电视本机解析 T3 源") {
+		t.Fatalf("local T3 off: %v", err)
+	}
+
+	tvRuns := true
+	calls := 0
+	c.SetAndroidSpider(func(ctx context.Context, path string, params any) (json.RawMessage, error) {
+		if path != "/spider/call" {
+			return json.RawMessage(`{"code":0}`), nil
+		}
+		calls++
+		if !tvRuns {
+			return json.RawMessage(`{"code":-1,"error":"站点暂不可用","detail":"java.io.IOException: bad payload"}`), nil
+		}
+		return json.RawMessage(`{"code":0,"data":"{\"class\":[{\"type_id\":\"1\",\"type_name\":\"电影\"}]}"}`), nil
+	}, func() bool { return true })
+	home, err := c.Home(ctx, shelled)
+	if err != nil || len(home.Categories) != 1 || calls == 0 {
+		t.Fatalf("local T3 on: %+v %v, TV calls %d", home, err, calls)
+	}
+
+	tvRuns = false
+	other := shelled
+	other.Ext = "other"
+	_, err = c.Home(ctx, other)
+	if !errors.Is(err, ErrNeedsAndroidDexLoader) || !strings.Contains(err.Error(), "电视本机解析也没能运行它") ||
+		strings.Contains(err.Error(), "允许电视本机解析") || !strings.Contains(err.Error(), "dalvik/system/DexClassLoader") {
+		t.Fatalf("TV failed too: %v", err)
+	}
+
+	// A paired engine's ordinary failures stay on the paired engine.
+	broken := Site{Key: "broken", Name: "坏站", Type: SiteSpider, API: "csp_X", Jar: spiderSite.Jar}
+	before := calls
+	if _, err := c.Home(ctx, broken); err == nil || calls != before {
+		t.Fatalf("ordinary failure: %v, TV calls %d", err, calls-before)
 	}
 }
 

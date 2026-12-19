@@ -438,7 +438,8 @@ func TestBiliSinglePartAndMultiPartBatchDASHDownload(t *testing.T) {
 	// 2. Multi-P video: clicking "分 P 下载" opens picker; test 反选 -> 下载所选 (2) -> 下载全部.
 	a.biliOpenVideo(bili.Video{AID: 200, BVID: "BV1multi0001", CID: 2001, Title: "Go语言实战/教程:全集?"})
 	waitUntil(t, a, tt, "multi-P detail loaded", func() bool {
-		return a.bili.player != nil && len(a.bili.player.detail.Pages) == 3
+		bp := a.bili.player
+		return bp != nil && bp.detailLoaded && len(bp.detail.Pages) == 3 && bp.comments != nil && bp.comments.loaded
 	})
 	tt.Frame()
 

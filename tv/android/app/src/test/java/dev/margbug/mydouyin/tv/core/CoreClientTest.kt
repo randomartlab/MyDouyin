@@ -208,6 +208,97 @@ class CoreClientTest {
     }
 
     @Test
+    fun commentRepliesPostLikeAndEmotes() = runBlocking {
+        server.enqueue(json("""{"items":[{"id":"r9","author":"a","text":"t"}],"nextCursor":"","hasMore":false}"""))
+        client.comments(Mode.BILI, "BV1", replyId = "c1")
+        val replies = server.takeRequest().requestUrl!!
+        assertEquals("c1", replies.queryParameter("replyId"))
+        server.enqueue(json("""{"items":[],"nextCursor":"","hasMore":false,"canPost":true}"""))
+        assertTrue(client.comments(Mode.BILI, "BV1").canPost)
+        assertEquals("replyId is left out for top-level comments", null, server.takeRequest().requestUrl!!.queryParameter("replyId"))
+
+        server.enqueue(json("""{"id":"c2","author":"我","text":"好看"}"""))
+        assertEquals("c2", client.postComment(Mode.BILI, "BV1", "好看", replyId = "c1").id)
+        val post = server.takeRequest()
+        assertEquals("POST" to "/api/v1/modes/bili/comments", post.method to post.path)
+        assertEquals(CommentPostRequest("BV1", "好看", "c1"), CoreJson.decodeFromString(CommentPostRequest.serializer(), post.body.readUtf8()))
+
+        server.enqueue(json("""{"liked":true}"""))
+        assertTrue(client.likeComment(Mode.BILI, "BV1", "c1", true).liked)
+        val like = server.takeRequest()
+        assertEquals("/api/v1/modes/bili/comments/like", like.path)
+        assertEquals(CommentLikeRequest("BV1", "c1", true), CoreJson.decodeFromString(CommentLikeRequest.serializer(), like.body.readUtf8()))
+
+        server.enqueue(json("""{"packages":[{"id":"1","title":"小黄脸","emotes":[{"text":"[doge]","url":"u"}]}]}"""))
+        assertEquals("[doge]", client.emotes(Mode.BILI).packages.single().emotes.single().text)
+        assertEquals("/api/v1/modes/bili/emotes", server.takeRequest().path)
+    }
+
+    @Test
+    fun aiSearchPluginMarketAndDownloads() = runBlocking {
+        server.enqueue(json("""{"answer":"推荐","items":[{"source":"dongpian","id":"av1"}]}"""))
+        assertEquals("推荐", client.aiSearch(Mode.DONGPIAN, "硬科幻").answer)
+        val ai = server.takeRequest()
+        assertEquals("POST" to "/api/v1/modes/dongpian/ai_search", ai.method to ai.path)
+        assertEquals("硬科幻", CoreJson.decodeFromString(AISearchRequest.serializer(), ai.body.readUtf8()).prompt)
+
+        server.enqueue(json("""{"plugins":[{"id":"radio","label":"网络电台","version":"0.1.0","state":"not_installed","capabilities":[],"tags":[]}]}"""))
+        assertEquals("radio", client.pluginMarket().single().id)
+        assertEquals("/api/v1/plugins/market", server.takeRequest().path)
+        server.enqueue(json("""{"ok":true,"plugin":{"id":"radio"}}"""))
+        client.installPlugin("radio")
+        val install = server.takeRequest()
+        assertEquals("POST" to "/api/v1/plugins/market/radio/install", install.method to install.path)
+        server.enqueue(json("""{"ok":true}"""))
+        client.uninstallPlugin("radio")
+        val uninstall = server.takeRequest()
+        assertEquals("DELETE" to "/api/v1/plugins/radio", uninstall.method to uninstall.path)
+
+        val item = """{"jobId":"dl-1","source":"bili","id":"BV1","status":"queued"}"""
+        server.enqueue(json("""{"items":[$item]}"""))
+        assertEquals("dl-1", client.downloads().single().jobId)
+        assertEquals("/api/v1/downloads", server.takeRequest().path)
+        server.enqueue(json(item))
+        client.enqueueDownload(DownloadRequest(Mode.BILI, "BV1", quality = "80"))
+        val enqueue = server.takeRequest()
+        assertEquals("POST" to "/api/v1/downloads", enqueue.method to enqueue.path)
+        assertEquals("80", CoreJson.decodeFromString(DownloadRequest.serializer(), enqueue.body.readUtf8()).quality)
+        server.enqueue(json(item))
+        client.cancelDownload("dl-1")
+        val cancel = server.takeRequest()
+        assertEquals("POST" to "/api/v1/downloads/dl-1/cancel", cancel.method to cancel.path)
+        server.enqueue(json(item))
+        assertEquals("dl-1", client.retryDownload("dl-1").jobId)
+        val retry = server.takeRequest()
+        assertEquals("POST" to "/api/v1/downloads/dl-1/retry", retry.method to retry.path)
+        server.enqueue(json("""{"ok":true}"""))
+        client.deleteDownload("dl-1")
+        val del = server.takeRequest()
+        assertEquals("DELETE" to "/api/v1/downloads/dl-1", del.method to del.path)
+        assertEquals(server.url("/api/v1/downloads/dl-1/file?token=t0k3n").toString(), client.downloadFileUrl("dl-1"))
+    }
+
+    @Test
+    fun companionSyncReportsCountsAndCookieTextImports() = runBlocking {
+        server.enqueue(json("""{"files":3,"history":42}"""))
+        assertEquals(CompanionSyncResult(3, 42), client.companionSync())
+        assertEquals("/api/v1/companion/sync", server.takeRequest().path)
+
+        server.enqueue(json("""{"signedIn":true,"account":"u","canQr":true,"canImport":true}"""))
+        assertTrue(client.importAuthText(Mode.DOUYIN, "sessionid=abc; ttwid=1").canImport)
+        val imp = server.takeRequest()
+        assertEquals("/api/v1/auth/douyin/import", imp.path)
+        assertEquals("sessionid=abc; ttwid=1", imp.body.readUtf8())
+
+        server.enqueue(json("""{"signedIn":true}"""))
+        client.importAuth(Mode.BILI, listOf(WebAuthCookie("SESSDATA", "x", domain = ".bilibili.com", path = "/", expires = 1797177600, secure = true, httpOnly = true)))
+        assertEquals(
+            CoreJson.parseToJsonElement("""[{"name":"SESSDATA","value":"x","domain":".bilibili.com","path":"/","expires":1797177600,"secure":true,"httpOnly":true}]"""),
+            CoreJson.parseToJsonElement(server.takeRequest().body.readUtf8()),
+        )
+    }
+
+    @Test
     fun companionHistoryActivateAndRemoveEndpoints() = runBlocking {
         server.enqueue(
             json(
@@ -238,5 +329,45 @@ class CoreClientTest {
         val delReq = server.takeRequest()
         assertEquals("DELETE", delReq.method)
         assertEquals("/api/v1/companion/saved/peer-pc", delReq.path)
+    }
+
+    @Test
+    fun fanqieOfficialAudioEndpointsSendExpectedQueryAndBody() = runBlocking {
+        server.enqueue(json("""{"bookId":"b1","defaultToneId":80,"tones":[{"id":80,"title":"多角色升级版","displayName":"多角色升级版","multiTone":true}]}"""))
+        val tones = client.fanqieAudioTones("b1")
+        assertEquals(80L, tones.defaultToneId)
+        assertEquals("多角色升级版", tones.tones.single().label)
+        val tonesReq = server.takeRequest()
+        assertEquals("GET", tonesReq.method)
+        assertEquals("/api/v1/fanqie/audio/tones", tonesReq.requestUrl!!.encodedPath)
+        assertEquals("b1", tonesReq.requestUrl!!.queryParameter("book"))
+
+        server.enqueue(json("""{"sessionId":"aud-1","bookId":"b1","itemId":"i1","toneId":51,"toneTitle":"经典多角色","streamUrl":"http://127.0.0.1:43210/s/1","durationMs":15000}"""))
+        val play = client.fanqieAudioPlay("b1", "i1", tone = 51L)
+        assertEquals("aud-1", play.sessionId)
+        val playReq = server.takeRequest()
+        assertEquals("GET", playReq.method)
+        assertEquals("/api/v1/fanqie/audio/play", playReq.requestUrl!!.encodedPath)
+        assertEquals("b1", playReq.requestUrl!!.queryParameter("book"))
+        assertEquals("i1", playReq.requestUrl!!.queryParameter("item"))
+        assertEquals("51", playReq.requestUrl!!.queryParameter("tone"))
+
+        server.enqueue(json("""{"sessionId":"aud-2","streamUrl":"http://127.0.0.1:43210/s/2"}"""))
+        client.fanqieAudioPlay("b1", "i1")
+        val defaultToneReq = server.takeRequest()
+        assertEquals(null, defaultToneReq.requestUrl!!.queryParameter("tone"))
+
+        server.enqueue(json("""{"sessionId":"st-1","bookId":"b1","itemId":"i1","toneId":80,"taskId":"t-1","segments":[{"partNo":1,"sentenceIndex":1,"durationMs":2000,"streamUrl":"http://127.0.0.1:43210/s/p1","paraIndex":0,"hasParaIndex":true}],"isEnd":false,"reqGapMs":600}"""))
+        val stream = client.fanqieAudioStream(FanqieAudioStreamRequest(bookId = "b1", itemId = "i1", toneId = 80L))
+        assertEquals("st-1", stream.sessionId)
+        assertEquals("t-1", stream.taskId)
+        val streamReq = server.takeRequest()
+        assertEquals("POST", streamReq.method)
+        assertEquals("/api/v1/fanqie/audio/stream", streamReq.path)
+        val body = streamReq.body.readUtf8()
+        assertTrue(body.contains("\"bookId\":\"b1\""))
+        assertTrue(body.contains("\"itemId\":\"i1\""))
+        assertTrue(!body.contains("\"sessionId\""))
+        assertTrue(!body.contains("\"taskId\""))
     }
 }

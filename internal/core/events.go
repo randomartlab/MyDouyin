@@ -94,4 +94,7 @@ const (
 	EvCompanionStatus   = "companion.status"
 	EvAuthUpdated       = "auth.updated"
 	EvToast             = "toast"
+	// EvDownloadUpdated is sent on every download state change and
+	// throttled progress step, with the DownloadItem as its payload.
+	EvDownloadUpdated = "download.updated"
 )

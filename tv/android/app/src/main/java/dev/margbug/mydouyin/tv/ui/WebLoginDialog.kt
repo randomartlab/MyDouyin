@@ -1,11 +1,14 @@
 package dev.margbug.mydouyin.tv.ui
 
 import android.annotation.SuppressLint
+import android.content.Context
+import android.content.Intent
+import android.content.MutableContextWrapper
 import android.graphics.Bitmap
+import android.net.Uri
 import android.os.Build
 import android.view.View
 import android.view.ViewGroup
-import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -35,9 +38,10 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
-import dev.margbug.mydouyin.tv.core.DESKTOP_CHROME_USER_AGENT
+import dev.margbug.mydouyin.tv.core.WebLoginSite
 import dev.margbug.mydouyin.tv.core.collectCookiesForUrl
 import dev.margbug.mydouyin.tv.core.configureReverseWebView
+import dev.margbug.mydouyin.tv.ui.phone.PhoneWebLoginSheet
 import dev.margbug.mydouyin.tv.ui.theme.TvColors
 
 /**
@@ -47,13 +51,30 @@ import dev.margbug.mydouyin.tv.ui.theme.TvColors
  */
 private const val OFF_SITE_LOGIN = "这里打不开 Google、Facebook、Apple 等第三方账号登录，请改用手机号、邮箱、用户名或扫码登录。"
 
+internal const val DOUYIN_APP_UNAVAILABLE = "未检测到抖音 App，请使用网页登录或另一台设备扫码"
+
+internal fun openDouyinApp(context: Context, uri: Uri, onUnavailable: () -> Unit): Boolean {
+    val app = when (uri.scheme?.lowercase()) {
+        "snssdk1128", "aweme" -> "com.ss.android.ugc.aweme"
+        "snssdk2329" -> "com.ss.android.ugc.aweme.lite"
+        else -> return false
+    }
+    // Keep the authorization URL away from unrelated apps claiming the same scheme.
+    val intent = Intent(Intent.ACTION_VIEW, uri).setPackage(app).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    runCatching { context.startActivity(intent) }.onFailure { onUnavailable() }
+    return true
+}
+
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun WebLoginDialog(vm: AppViewModel) {
+    if (!LocalIsTv.current) return PhoneWebLoginSheet(vm)
     val login = vm.webLogin ?: return
     val site = login.site
     key(site, login.startUrl) {
         var pageError by remember { mutableStateOf("") }
+        var imported by remember { mutableStateOf(false) }
+        var retainLogin by remember { mutableStateOf<(() -> Boolean)?>(null) }
         var currentUrl by remember { mutableStateOf(login.startUrl) }
         Dialog(onDismissRequest = vm::closeWebLogin, properties = DialogProperties(usePlatformDefaultWidth = false)) {
             Column(
@@ -61,7 +82,12 @@ fun WebLoginDialog(vm: AppViewModel) {
                     .background(TvColors.surface, RoundedCornerShape(20.dp)).padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text("登录 ${vm.modeInfo(site.mode).label}", style = MaterialTheme.typography.titleLarge, color = TvColors.text)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("登录 ${vm.modeInfo(site.mode).label}", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge, color = TvColors.text)
+                    if (!LocalIsTv.current && site == WebLoginSite.DOUYIN && login.searchQuery == null && !login.importing) {
+                        PillButton("扫码 / App 登录", { vm.startLogin(site.mode) })
+                    }
+                }
                 Text(
                     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
                         // Android 5.1's system WebView is too old for some login pages (#144).
@@ -75,7 +101,9 @@ fun WebLoginDialog(vm: AppViewModel) {
                 AndroidView<View>(
                     factory = { context ->
                         val view = try {
-                            WebView(context)
+                            if (site == WebLoginSite.DOUYIN) {
+                                WebView(MutableContextWrapper(context)).also { retainLogin = vm.prepareDouyinLogin(it) }
+                            } else WebView(context)
                         } catch (_: RuntimeException) {
                             pageError = "此设备没有可用的 WebView。"
                             null
@@ -85,21 +113,25 @@ fun WebLoginDialog(vm: AppViewModel) {
                             // viewport height (100vh = 0), which pushed Douyin's centered login panel off the top.
                             layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
                             configureReverseWebView(this)
-                            settings.userAgentString = DESKTOP_CHROME_USER_AGENT
+                            settings.userAgentString = site.desktopUserAgent(settings.userAgentString)
+                            settings.setSupportZoom(true)
+                            settings.builtInZoomControls = true
+                            settings.displayZoomControls = false
                             settings.allowFileAccess = false
                             settings.allowContentAccess = false
                             settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                             webChromeClient = WebChromeClient()
                             webViewClient = object : WebViewClient() {
                                 override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-                                    if (!request.isForMainFrame || site.allowsNavigation(request.url.toString())) return false
-                                    pageError = OFF_SITE_LOGIN
-                                    return true
+                                    return request.isForMainFrame && handleNavigation(request.url)
                                 }
 
                                 @Suppress("OVERRIDE_DEPRECATION")
-                                override fun shouldOverrideUrlLoading(view: WebView, url: String): Boolean {
-                                    if (site.allowsNavigation(url)) return false
+                                override fun shouldOverrideUrlLoading(view: WebView, url: String): Boolean = handleNavigation(Uri.parse(url))
+
+                                private fun handleNavigation(uri: Uri): Boolean {
+                                    if (site.allowsNavigation(uri.toString())) return false
+                                    if (site == WebLoginSite.DOUYIN && openDouyinApp(context, uri) { pageError = DOUYIN_APP_UNAVAILABLE }) return true
                                     pageError = OFF_SITE_LOGIN
                                     return true
                                 }
@@ -130,7 +162,7 @@ fun WebLoginDialog(vm: AppViewModel) {
                     },
                     modifier = Modifier.fillMaxWidth().weight(1f),
                     onRelease = { view ->
-                        if (view is WebView) {
+                        if (view is WebView && !(imported && retainLogin?.invoke() == true)) {
                             view.stopLoading()
                             view.webViewClient = WebViewClient()
                             view.destroy()
@@ -154,7 +186,7 @@ fun WebLoginDialog(vm: AppViewModel) {
                                 addAll(collectCookiesForUrl(site.cookieUrl))
                                 if (site.allowsNavigation(currentUrl)) addAll(collectCookiesForUrl(currentUrl))
                             }
-                            vm.finishWebLogin(merged.joinToString("; "))
+                            vm.finishWebLogin(merged.joinToString("; ")) { imported = true }
                         }, selected = true)
                     }
                 }

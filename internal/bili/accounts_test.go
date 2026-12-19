@@ -65,6 +65,48 @@ func TestAccountsMigrationFromLegacySession(t *testing.T) {
 	}
 }
 
+// A companion sync or an import writes only bilibili-session.json. The login
+// in it must replace the one saved for that account, not be overwritten by it
+// on the next start (#741).
+func TestSessionWrittenOutsideReplacesTheSavedLogin(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name string, v any) {
+		t.Helper()
+		raw, _ := json.Marshal(v)
+		if err := os.WriteFile(filepath.Join(dir, name), raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	saved := savedAccountsFile{ActiveMID: "10001", Accounts: []SavedAccount{
+		{MID: "10001", Name: "电视", Session: Session{SESSDATA: "STALE", BiliJCT: "OLD_CSRF", DedeUserID: "10001"}},
+		{MID: "20002", Name: "大会员", VIPType: 2, VIPStatus: 1, Session: Session{SESSDATA: "VIP", DedeUserID: "20002"}},
+	}}
+	write("bilibili-accounts.json", saved)
+	write("bilibili-session.json", Session{SESSDATA: "SYNCED", BiliJCT: "NEW_CSRF", DedeUserID: "10001", RefreshToken: "PC_REF"})
+
+	check := func(c *Client, mid, sessdata string, total int) {
+		t.Helper()
+		if cookie := c.cookieHeader(context.Background()); !strings.Contains(cookie, "SESSDATA="+sessdata) {
+			t.Fatalf("cookie = %q, want SESSDATA=%s", cookie, sessdata)
+		}
+		accs := c.Accounts()
+		if len(accs) != total {
+			t.Fatalf("accounts = %+v, want %d", accs, total)
+		}
+		for _, acc := range accs {
+			if acc.Active != (acc.MID == mid) || (acc.Active && acc.Session.SESSDATA != sessdata) {
+				t.Fatalf("account %+v, want %s active with %s", acc, mid, sessdata)
+			}
+		}
+	}
+	check(New(Config{ProfileDir: dir}), "10001", "SYNCED", 2)
+	// The adopted login is saved: the next start keeps it.
+	check(New(Config{ProfileDir: dir}), "10001", "SYNCED", 2)
+
+	write("bilibili-session.json", Session{SESSDATA: "OTHER", DedeUserID: "30003"})
+	check(New(Config{ProfileDir: dir}), "30003", "OTHER", 3)
+}
+
 func TestAccountsQRAddSwitchRemoveAndRefreshSync(t *testing.T) {
 	var (
 		mu             sync.Mutex

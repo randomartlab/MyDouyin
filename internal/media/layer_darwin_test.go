@@ -1,3 +1,5 @@
+//go:build darwin && !ios
+
 package media
 
 import (
@@ -74,6 +76,9 @@ func TestLayerReleasesPixelsAndNativeObjects(t *testing.T) {
 	}
 	if live.Seeking() || live.Position() < 200*time.Millisecond {
 		t.Fatal("seek without pixel output did not resume")
+	}
+	if sample := live.SampleFrame(); sample == nil || sample.Rect.Dx() != 160 || sample.Rect.Dy() != 90 {
+		t.Fatal("auto crop could not sample the playing native layer")
 	}
 	for _, paused := range []bool{false, true} {
 		if paused {
@@ -219,6 +224,38 @@ func TestLayerMasksOnlyWhenCropped(t *testing.T) {
 		}
 		if bounds != step.bounds || maskFrame != step.mask {
 			t.Fatalf("%d°, clip %v: bounds %v, mask %v, want %v and %v", step.turns*90, step.clip, bounds, maskFrame, step.bounds, step.mask)
+		}
+	}
+	// Mirrored (#923): the layer's x flips before it turns, and its mask, in
+	// the layer's own space, flips with it.
+	for _, step := range []struct {
+		clip   ui.Rect
+		turns  int
+		bounds layerRect
+		mask   layerRect
+	}{
+		{ui.Rect{X: 100, W: 300, H: 225}, 0, layerRect{W: 400, H: 225}, layerRect{W: 300, H: 225}},
+		{ui.Rect{Y: 100, W: 400, H: 125}, 1, layerRect{W: 225, H: 400}, layerRect{W: 125, H: 400}},
+	} {
+		var bounds, maskFrame layerRect
+		var m layerAffine
+		onMain(func() {
+			if err = layer.PlaceInFit(window, whole, step.clip, ui.Contain, 0, step.turns, true); err == nil {
+				bounds = objc.Send[layerRect](layer.layer, sel("bounds"))
+				m = objc.Send[layerAffine](layer.layer, sel("affineTransform"))
+				if mask := layer.layer.Send(sel("mask")); mask != 0 {
+					maskFrame = objc.Send[layerRect](mask, sel("frame"))
+				}
+			}
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bounds != step.bounds || maskFrame != step.mask {
+			t.Fatalf("mirrored %d°, clip %v: bounds %v, mask %v, want %v and %v", step.turns*90, step.clip, bounds, maskFrame, step.bounds, step.mask)
+		}
+		if det := m.A*m.D - m.B*m.C; det >= 0 {
+			t.Fatalf("mirrored %d°: transform %+v keeps the picture's handedness", step.turns*90, m)
 		}
 	}
 	onMain(func() {

@@ -1,6 +1,7 @@
 package app
 
 import (
+	"fmt"
 	"math"
 	"path/filepath"
 	"testing"
@@ -68,41 +69,104 @@ func TestPipLoadingVideo(t *testing.T) {
 }
 
 func TestPipSpeed(t *testing.T) {
-	p := stub("推荐", 2)
-	ready(t, p.list[0])
-	a := withRoots(&app{pages: []*page{p}})
-	a.setPip(true)
-	pt := newPipTester(a, 270, 480)
-	pt.Move(100, 100)
-	pt.Frame()
-	if r, ok := pt.Find("关闭小窗"); !ok || r.X+r.W > 270 {
-		t.Fatalf("close button outside portrait window: %+v", r)
-	}
-	if err := pt.Click("倍速：1.0x"); err != nil || a.playSpeed() != 1.25 {
-		t.Fatalf("short video speed %g, click: %v", a.playSpeed(), err)
-	}
-	a.setSpeed(a.mode, 2)
-	pt.Frame()
-	if err := pt.Click("倍速：2.0x"); err != nil || a.playSpeed() != 1 {
-		t.Fatalf("speed after wrapping %g, click: %v", a.playSpeed(), err)
-	}
-	p.list[0].v.Live = &dy.Live{}
-	pt.Frame()
-	if _, ok := pt.Find("倍速：1.0x"); ok {
-		t.Fatal("speed control on live video")
+	for _, size := range [][2]int{{360, 200}, {270, 480}, {240, 135}, {135, 240}} {
+		w, h := size[0], size[1]
+		t.Run(fmt.Sprintf("%dx%d", w, h), func(t *testing.T) {
+			p := stub("推荐", 2)
+			ready(t, p.list[0])
+			a := withRoots(&app{pages: []*page{p}})
+			a.setPip(true)
+			pt := newPipTester(a, w, h)
+			pt.Move(50, 50)
+			pt.Frame()
+			if r, ok := pt.Find("关闭小窗"); !ok || r.X+r.W > float32(w) {
+				t.Fatalf("close button outside window: %+v", r)
+			}
+			click(t, pt, "倍速：1.0x")
+			pt.Move(-1, -1)
+			pt.Frame()
+			if _, ok := pt.Find("关闭小窗"); !ok || a.playSpeed() != 1 {
+				t.Fatal("opening the menu hid the controls or changed speed")
+			}
+			pt.ClickAt(3, 3)
+			pt.Frame()
+			if pt.HasText("3x") || a.paused {
+				t.Fatal("clicking outside should only dismiss the menu")
+			}
+			for _, rate := range []float64{3, 2.5, 2, 1.75, 1.5, 1.25, 0.75, 1} {
+				a.setSpeed(a.mode, 1)
+				pt.Frame()
+				click(t, pt, "倍速：1.0x")
+				pt.Advance(time.Second)
+				pt.Frame()
+				label := fmt.Sprintf("%gx", rate)
+				item, ok := pt.AccessByRole(ui.RoleMenuItemRadio, label)
+				r := item.Bounds
+				if !ok || r.X < 0 || r.Y < 0 || r.W <= 0 || r.H <= 0 ||
+					r.X+r.W > float32(w) || r.Y+r.H > float32(h) || item.Checked != (rate == 1) {
+					t.Fatalf("%s not visible or incorrectly checked: %+v", label, item)
+				}
+				pt.ClickAt(r.X+r.W/2, r.Y+r.H/2)
+				pt.Frame()
+				if a.paused || a.playSpeed() != rate || math.Float64frombits(a.speedBits.Load()) != rate || pt.HasText("3x") {
+					t.Fatalf("select %s: paused=%v speed=%g texts=%q", label, a.paused, a.playSpeed(), pt.Texts())
+				}
+			}
+			p.list[0].v.Live = &dy.Live{}
+			pt.Frame()
+			if _, ok := pt.Find("倍速：1.0x"); ok {
+				t.Fatal("speed control on live video")
+			}
+		})
 	}
 }
 
-func TestBiliPipSpeed(t *testing.T) {
-	a, _ := biliPipApp(t)
-	bp := a.bili.player
-	a.setPip(true)
-	a.biliSetSpeedFor(bp, 1.25)
-	pt := newPipTester(a, 480, 270)
-	pt.Move(240, 100)
-	pt.Frame()
-	if err := pt.Click("倍速：1.25x"); err != nil || a.biliSpeedFor(bp) != 1.5 {
-		t.Fatalf("B 站 speed %g, click: %v", a.biliSpeedFor(bp), err)
+func TestPipSpeedPlayers(t *testing.T) {
+	for _, mode := range []appMode{modeTikTok, modeHongguo, modeBili} {
+		t.Run(mode.String(), func(t *testing.T) {
+			a := withRoots(&app{mode: mode, pages: []*page{stub("推荐", 1)}})
+			var vp *fakeHGVideoPlayer
+			switch mode {
+			case modeTikTok:
+				ready(t, a.feed.list[0])
+			case modeHongguo:
+				vp = &fakeHGVideoPlayer{dur: time.Minute, playing: true}
+				a.ensureHG()
+				a.hg.stack = []*hgPage{{kind: hgPagePlayer}}
+				a.hg.player = &hgPlayer{pl: players{vp: vp}}
+			case modeBili:
+				a, _ = biliPipApp(t)
+				vp = a.bili.player.pl.vp.(*fakeHGVideoPlayer)
+			}
+			a.setPip(true)
+			a.setSpeed(mode, 1.25)
+			pt := newPipTester(a, 360, 220)
+			pt.Move(100, 100)
+			pt.Frame()
+			click(t, pt, "倍速：1.25x")
+			click(t, pt, "1.75x")
+			checkRate := func(want float64) {
+				t.Helper()
+				rate, playing := math.Float64frombits(a.speedBits.Load()), !a.paused
+				if vp != nil {
+					vp.mu.Lock()
+					rate, playing = vp.speed, vp.playing
+					vp.mu.Unlock()
+				}
+				if !playing || rate != want || a.playSpeed() != 1.75 {
+					t.Fatalf("want %gx: playing=%v rate=%g base=%g", want, playing, rate, a.playSpeed())
+				}
+			}
+			checkRate(1.75)
+			pt.KeyDown(ui.KeyRight)
+			pt.Frame()
+			pt.Advance(350 * time.Millisecond)
+			pt.Frame()
+			checkRate(2)
+			pt.KeyUp(ui.KeyRight)
+			pt.Frame()
+			checkRate(1.75)
+		})
 	}
 }
 
@@ -112,13 +176,22 @@ func TestMyLivePipVolume(t *testing.T) {
 	a.switchMode(modeLive)
 	a.liveOpenRoomInSlot(0, livepkg.PlatformHuya, "1001", "", "", "", "")
 	env.settle()
-	a.liveTogglePip(0)
+	a.volumeStepPct = 1
 	a.liveSetCellVolume(a.ml, 0, 0.5)
+	env.tt.Key(ui.Shift, ui.KeyMinus)
+	if v := a.ml.cells[0].volume; v != .49 {
+		t.Fatalf("volume down in grid = %g", v)
+	}
+	a.liveTogglePip(0)
 	pt := newPipTester(a, 480, 270)
 	pt.Move(240, 100)
 	pt.Frame()
 	if _, ok := pt.Find("倍速：1.0x"); ok {
 		t.Fatal("speed control on MyLive")
+	}
+	pt.Key(ui.Shift, ui.KeyEqual)
+	if v := a.ml.cells[0].volume; v != .5 || a.volume != 1 {
+		t.Fatalf("volume up in PiP: cell %g, main %g", v, a.volume)
 	}
 	pt.HoldModifiers(ui.Alt)
 	pt.Wheel(240, 100, 0, 40)
@@ -202,9 +275,10 @@ func TestPipWheelAndKeys(t *testing.T) {
 		t.Fatalf("Alt+wheel: index %d, volume %g", p.idx, a.volume)
 	}
 	a.setVolume(0.5, false)
+	a.volumeStepPct = 3
 	pt.Key(ui.Shift, ui.KeyEqual)
 	pt.Frame()
-	if a.volume < 0.55 {
+	if a.volume != .53 {
 		t.Fatalf("⇧= in 小窗 left the volume at %v", a.volume)
 	}
 }

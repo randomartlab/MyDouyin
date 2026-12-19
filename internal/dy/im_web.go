@@ -22,21 +22,36 @@ const find = (marker, match) => {
 };
 `
 
-func imSendScript(req pb, deadline time.Time) string {
-	return fmt.Sprintf("const payload = %q;\nconst deadline = %d;\n", base64.StdEncoding.EncodeToString(req), deadline.UnixMilli()) + imSendJS
+func imSendScript(req pb, deadline time.Time, refresh bool) string {
+	return fmt.Sprintf("const payload = %q;\nconst deadline = %d, refresh = %t;\n", base64.StdEncoding.EncodeToString(req), deadline.UnixMilli(), refresh) + imSendJS
 }
 
 // Keep the device identity inside the signed-in page. Ask the SDK to return
 // challenges to us so the hidden page never starts an interactive login.
-const imSendJS = imModulesJS + `
+const imSendJS = waitForSigningJS + `
+if (!signingReady || Date.now() >= deadline) return {problem: "page"};
+` + imModulesJS + `
 const identity = find("getIdentitySecurityTokenRequest", v => v && typeof v.instance === "function");
 const proto = find("SendMessageRequestBody=", v => v && v.Request && v.Request.decode);
 if (!identity || !proto) return {problem: "page"};
 const message = proto.Request.decode(Uint8Array.from(atob(payload), c => c.charCodeAt(0)));
 try {
   const sdk = identity.instance({aid: 6383});
-  const info = await sdk.getIdentitySecurityToken({scene: "web_im", skip_verify: true});
+  const info = await sdk.getIdentitySecurityToken({scene: "web_im", skip_verify: true}, refresh);
+  // Match the browser metadata the web IM plugins add to the protobuf.
   Object.assign(message.headers, {
+    deviceId: message.device_id,
+    user_agent: navigator.userAgent,
+    cookie_enabled: String(navigator.cookieEnabled),
+    browser_language: navigator.language,
+    browser_platform: navigator.platform,
+    browser_name: navigator.appCodeName,
+    browser_version: navigator.appVersion,
+    browser_online: String(navigator.onLine),
+    screen_width: String(screen.width),
+    screen_height: String(screen.height),
+    referer: document.referrer,
+    timezone_name: Intl.DateTimeFormat().resolvedOptions().timeZone,
     identity_security_token: info.identity_security_param || "",
     identity_security_device_id: String(info.real_device_id || ""),
     identity_security_aid: "6383"

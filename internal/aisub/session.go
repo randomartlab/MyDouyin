@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"slices"
 	"strings"
@@ -130,6 +131,10 @@ func (s *subtitleSession) fail(err error) {
 }
 
 func (s *subtitleSession) run(cfg Config, src StreamSource, open func(context.Context, StreamSource) (subtitleAudio, error), freeHTTP *http.Client) {
+	if cfg.LocalASR || cfg.TranslateMode == TranslateLocal {
+		cfg.workers = &localWorkers{}
+		defer cfg.workers.speech.close()
+	}
 	s.notify()
 	select {
 	case <-s.ctx.Done():
@@ -202,6 +207,7 @@ func (s *subtitleSession) run(cfg Config, src StreamSource, open func(context.Co
 			continue
 		}
 		if res.err != nil {
+			log.Printf("aisub: chunk %.2f..%.2f failed: %v", start.Seconds(), (start + length).Seconds(), res.err)
 			consecutiveFailures++
 			limit := maxMidPlaybackFailures
 			if !everSucceeded {
@@ -243,7 +249,7 @@ func (s *subtitleSession) run(cfg Config, src StreamSource, open func(context.Co
 		s.store.SetAhead(processed)
 		changed := s.status.Kind != StatusRunning
 		s.status.Kind = StatusRunning
-		s.chunkWarn = ""
+		s.chunkWarn = cfg.localASRWarning()
 		changed = s.syncDetailLocked() || changed
 		if res.reply.Language != "" && s.status.DetectedLang != res.reply.Language {
 			s.status.DetectedLang = res.reply.Language
@@ -277,6 +283,7 @@ type chunkResult struct {
 }
 
 func (s *subtitleSession) readAndTranscribeChunk(ctx context.Context, audio subtitleAudio, client *http.Client, cfg Config, live bool, start, length time.Duration, everSucceeded bool) chunkResult {
+	started := time.Now()
 	var chunk media.SubtitlePCM
 	var readErr error
 	for attempt := 0; ; attempt++ {
@@ -305,9 +312,11 @@ func (s *subtitleSession) readAndTranscribeChunk(ctx context.Context, audio subt
 		}
 	}
 
+	readTime := time.Since(started)
 	isEOF := errors.Is(readErr, io.EOF)
 	var reply transcription
-	if hasSpeechEnergy(chunk.Samples) {
+	speech := hasSpeechEnergy(chunk.Samples)
+	if speech {
 		if !live && !isEOF {
 			cutAtPause(&chunk)
 		}
@@ -320,13 +329,22 @@ func (s *subtitleSession) readAndTranscribeChunk(ctx context.Context, audio subt
 			if ctx.Err() != nil {
 				return chunkResult{chunk: chunk, err: ctx.Err(), audioOK: true, eof: isEOF}
 			}
-			if isPermanentASRError(asrErr, everSucceeded) {
+			if cfg.LocalASR || isPermanentASRError(asrErr, everSucceeded) {
 				return chunkResult{chunk: chunk, err: asrErr, permanent: true, audioOK: true, eof: isEOF}
 			}
 			if attempt >= maxChunkRetries || !sleepContext(ctx, s.retryDelay*time.Duration(attempt+1)) {
 				return chunkResult{chunk: chunk, err: asrErr, audioOK: true, eof: isEOF}
 			}
 		}
+	}
+	if cfg.LocalASR {
+		device := ""
+		if cfg.workers != nil {
+			device = cfg.workers.speech.device
+		}
+		log.Printf("aisub: %s chunk=%.2f..%.2f read=%s asr=%s speech=%t rms=%.5f cues=%d lang=%q device=%q",
+			cfg.LocalModel(false).Name, chunk.Start.Seconds(), chunk.End.Seconds(), readTime.Round(time.Millisecond),
+			(time.Since(started) - readTime).Round(time.Millisecond), speech, rms(chunk.Samples), len(reply.cues(chunk)), reply.Language, device)
 	}
 	return chunkResult{chunk: chunk, reply: reply, audioOK: true, eof: isEOF}
 }
@@ -358,6 +376,9 @@ func sleepContext(ctx context.Context, d time.Duration) bool {
 }
 
 func (s *subtitleSession) translate(t translator, jobs <-chan translationJob) {
+	if t.cfg.workers != nil {
+		defer t.cfg.workers.translation.close()
+	}
 	for job := range jobs {
 		if s.ctx.Err() != nil {
 			return
@@ -376,6 +397,9 @@ func (s *subtitleSession) translate(t translator, jobs <-chan translationJob) {
 			s.transWarn = ""
 			if err != nil {
 				s.transWarn = "字幕翻译暂不可用，请检查翻译服务设置"
+				if t.cfg.TranslateMode == TranslateLocal {
+					s.transWarn = err.Error()
+				}
 			}
 			changed = s.syncDetailLocked() || changed
 		}

@@ -362,6 +362,14 @@ func rrEpisodes(d rr.DramaDetail) []Episode {
 
 const rrRoute = "route-0"
 
+func (r *renrenMode) imageURL(raw string) string {
+	norm := rr.NormalizeImageURL(raw, false)
+	if norm == "" || r.e == nil {
+		return norm
+	}
+	return r.e.ImageURL(ModeRenren, norm)
+}
+
 func (r *renrenMode) Detail(ctx context.Context, q DetailQuery) (Detail, error) {
 	d, err := r.drama(ctx, q.ID, "")
 	if err != nil {
@@ -370,8 +378,33 @@ func (r *renrenMode) Detail(ctx context.Context, q DetailQuery) (Detail, error) 
 	if d.Drama.ID == "" {
 		d.Drama.ID = q.ID
 	}
+	card := r.card(d.Drama)
+	if card.Extra == nil {
+		card.Extra = map[string]any{}
+	}
+	if d.DiscussionCount > 0 {
+		card.Extra["commentCount"] = d.DiscussionCount
+	}
+	if d.LikeCount > 0 {
+		card.Extra["likeCount"] = d.LikeCount
+	}
+	if len(d.Seasons) >= 2 {
+		seasonItems := make([]map[string]any, 0, len(d.Seasons))
+		for i, sn := range d.Seasons {
+			label := adaptFirst(sn.Label, fmt.Sprintf("第%d季", i+1))
+			seasonItems = append(seasonItems, map[string]any{
+				"id":           strings.TrimSpace(sn.DramaID),
+				"title":        strings.TrimSpace(sn.Title),
+				"label":        label,
+				"seasonNumber": i + 1,
+				"cover":        r.imageURL(sn.CoverURL),
+				"current":      strings.TrimSpace(sn.DramaID) == d.Drama.ID,
+			})
+		}
+		card.Extra["seasons"] = seasonItems
+	}
 	out := Detail{
-		Card: r.card(d.Drama), Description: adaptFirst(d.Intro, d.Drama.Brief), Tags: d.Drama.Tags,
+		Card: card, Description: adaptFirst(d.Intro, d.Drama.Brief), Tags: d.Drama.Tags,
 		Year: d.Drama.Year, Area: d.Drama.Area, Actors: rrSplitNames(d.Drama.Actors),
 		Routes:        []Route{{ID: rrRoute, Name: "选集", Episodes: rrEpisodes(d)}},
 		ResumeRouteID: rrRoute, CanCollect: true, Collected: d.Favorite,
@@ -382,6 +415,8 @@ func (r *renrenMode) Detail(ctx context.Context, q DetailQuery) (Detail, error) 
 		}
 		c := r.card(rr.Drama{ID: s.DramaID, Title: s.Title, CoverURL: s.CoverURL, DramaType: s.DramaType})
 		c.Badge = s.Label
+		c.Extra["adaptationKind"] = "season"
+		c.Extra["seasonLabel"] = s.Label
 		out.Related = append(out.Related, c)
 	}
 	rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -402,18 +437,52 @@ func rrSplitNames(s string) []string {
 	return out
 }
 
+func (r *renrenMode) adaptComment(c rr.Comment) Comment {
+	out := Comment{
+		ID: c.ID, Author: c.Author, Avatar: r.imageURL(c.Avatar), Text: c.Content,
+		TimeText: adaptTimeText(c.CreatedAt), LikeCount: int64(c.Likes), ReplyCount: int64(c.ReplyCount),
+	}
+	if len(c.Replies) > 0 {
+		out.Replies = make([]CommentReply, 0, len(c.Replies))
+		for _, rep := range c.Replies {
+			out.Replies = append(out.Replies, CommentReply{
+				ID: rep.ID, Author: rep.Author, Avatar: r.imageURL(rep.Avatar),
+				Text: rep.Content, TimeText: adaptTimeText(rep.CreatedAt), LikeCount: int64(rep.Likes),
+			})
+		}
+	}
+	return out
+}
+
 func (r *renrenMode) Comments(ctx context.Context, id, cursor string) (CommentPage, error) {
 	page := max(1, adaptAtoi(cursor))
 	p, err := r.svc.Comments(ctx, id, page, 20, "")
 	if err != nil {
 		return CommentPage{}, rrError(err)
 	}
-	out := CommentPage{Items: []Comment{}}
+	out := CommentPage{Items: make([]Comment, 0, len(p.Items)), Total: int64(p.Total)}
 	for _, c := range p.Items {
-		out.Items = append(out.Items, Comment{
-			ID: c.ID, Author: c.Author, Avatar: c.Avatar, Text: c.Content, TimeText: adaptTimeText(c.CreatedAt),
-			LikeCount: int64(c.Likes), ReplyCount: int64(c.ReplyCount),
-		})
+		out.Items = append(out.Items, r.adaptComment(c))
+	}
+	if p.HasMore {
+		out.NextCursor, out.HasMore = strconv.Itoa(page+1), true
+	}
+	return out, nil
+}
+
+func (r *renrenMode) CommentReplies(ctx context.Context, _, replyID, cursor string) (CommentPage, error) {
+	replyID = strings.TrimSpace(replyID)
+	if replyID == "" {
+		return CommentPage{}, errBadRequest("缺少 replyId")
+	}
+	page := max(1, adaptAtoi(cursor))
+	p, err := r.svc.CommentReplies(ctx, replyID, page, 20)
+	if err != nil {
+		return CommentPage{}, rrError(err)
+	}
+	out := CommentPage{Items: make([]Comment, 0, len(p.Items)), Total: int64(p.Total)}
+	for _, c := range p.Items {
+		out.Items = append(out.Items, r.adaptComment(c))
 	}
 	if p.HasMore {
 		out.NextCursor, out.HasMore = strconv.Itoa(page+1), true
@@ -496,6 +565,14 @@ func (r *renrenMode) Play(ctx context.Context, scope *PlayScope, req PlayRequest
 	if pb.PlayRestricted > 1 {
 		return PlaySession{}, ErrUnsupported("该集在网页端受限，暂不支持播放")
 	}
+	signedIn, vip := r.svc.LoggedIn(), r.svc.CurrentAccount().IsVIP
+	// The site answers a quality the account may not play with another one;
+	// say why instead of playing that as the pick.
+	if req.Quality != "" {
+		if i := slices.IndexFunc(pb.Qualities, func(q rr.QualityOption) bool { return strings.EqualFold(q.Code, req.Quality) }); i >= 0 && !pb.Qualities[i].CanPlay {
+			return PlaySession{}, rrQualityError(pb.Qualities[i], signedIn, vip)
+		}
+	}
 	// The desktop retries a CDN that fails to open through Alibaba Cloud's;
 	// the proxy opens nothing until the player asks, so ask the CDN here.
 	if !r.reachable(ctx, pb) {
@@ -518,11 +595,7 @@ func (r *renrenMode) Play(ctx context.Context, scope *PlayScope, req PlayRequest
 		s.IsVertical = pb.AspectRatio < 1
 	}
 	for _, q := range pb.Qualities {
-		label := adaptFirst(q.Label, q.Code)
-		if !q.CanPlay && q.CanShowVip {
-			label += " VIP"
-		}
-		s.Qualities = append(s.Qualities, Quality{ID: q.Code, Label: label, Active: q.Code == pb.Quality})
+		s.Qualities = append(s.Qualities, Quality{ID: q.Code, Label: rrQualityLabel(q, signedIn, vip), Active: q.Code == pb.Quality})
 	}
 	if r.e.settings.Get().SkipIntroOutro {
 		s.SkipIntroSec = int(pb.OpeningLength.Seconds())
@@ -540,6 +613,33 @@ func (r *renrenMode) Play(ctx context.Context, scope *PlayScope, req PlayRequest
 		s.NextCard = &next
 	}
 	return s, nil
+}
+
+// rrQualityLabel is q as the menu lists it, marked where the account needs a
+// login or VIP for it, as on the desktop.
+func rrQualityLabel(q rr.QualityOption, signedIn, vip bool) string {
+	label := adaptFirst(q.Label, q.Code)
+	switch {
+	case q.CanPlay:
+	case q.CanShowLogin && !signedIn && !strings.Contains(label, "登录"):
+		label += " · 登录"
+	case q.CanShowVip && !vip && !strings.Contains(label, "VIP"):
+		label += " · VIP"
+	}
+	return label
+}
+
+// rrQualityError is why the account may not switch to q, which it may not
+// play.
+func rrQualityError(q rr.QualityOption, signedIn, vip bool) error {
+	name := adaptFirst(q.Label, q.Code)
+	switch {
+	case q.CanShowLogin && !signedIn:
+		return ErrNeedLogin("登录后可切换「" + name + "」画质，请先在平台账号中登录人人视频")
+	case q.CanShowVip && !vip:
+		return ErrUnsupported("「" + name + "」画质需要人人视频 VIP 会员")
+	}
+	return ErrUnsupported("当前账号暂不可切换「" + name + "」画质")
 }
 
 // reachable asks pb's CDN for its first bytes.

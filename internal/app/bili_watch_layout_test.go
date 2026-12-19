@@ -414,6 +414,7 @@ func TestBiliPipFollowsWhileMinimized(t *testing.T) {
 	t.Parallel()
 	a, tt := biliPipApp(t)
 	a.autoNext = true
+	a.biliAutoNext = true // B 站 has its own 连播 (#949)
 	a.setPip(true)
 	bp := a.bili.player
 	biliAt(bp, bp.duration())
@@ -1081,4 +1082,117 @@ func TestBiliImmersiveCollapsedDrawerReopenAndNarrowFit(t *testing.T) {
 	if !bp.drawerOpen {
 		t.Fatal("narrow 展开侧栏 did not reopen sidebar")
 	}
+}
+
+// fullScreenDetail is a video whose title, plays, synopsis and tags only the
+// info under the video and 详情 show.
+func fullScreenDetail(_ context.Context, bvid string) (bili.VideoDetail, error) {
+	v := bili.Video{
+		AID: 300, BVID: bvid, CID: 3001, Title: "评论区测试片", Duration: time.Minute,
+		Desc:  "全屏也要看得到的简介",
+		Owner: bili.Author{MID: 9, Name: "讲师甲"},
+		Stat:  bili.Stat{View: 202000},
+	}
+	return bili.VideoDetail{Video: v, Pages: []bili.Page{{CID: 3001, Index: 1, Duration: time.Minute}}, Tags: []string{"全屏标签"}}, nil
+}
+
+// assertFullScreenDetail opens the panel in full screen and reads 详情 there:
+// its tabs sit inside the panel, and 详情 shows what the hidden info would.
+func assertFullScreenDetail(t *testing.T, tt *ui.Tester, bp *biliPlayer) {
+	t.Helper()
+	if !bp.drawerOpen {
+		tt.Key(0, ui.KeyX)
+		tt.Frame()
+	}
+	if tt.HasText("全屏也要看得到的简介") {
+		t.Fatal("full screen shows the synopsis before 详情 is chosen")
+	}
+	close, ok := tt.Access("收起侧栏")
+	if !ok {
+		t.Fatalf("full screen panel did not open: %q", tt.Texts())
+	}
+	right := close.Bounds.X + close.Bounds.W
+	left := right - bp.drawerW
+	for _, name := range []string{"详情", "评论", "推荐", "弹幕"} {
+		if name == "评论" && bp.comments.total > 0 {
+			name = "评论 " + biliCount(bp.comments.total)
+		}
+		ai, ok := tt.Access(name)
+		if !ok {
+			t.Fatalf("full screen panel has no %s tab: %q", name, tt.Texts())
+		}
+		if b := ai.Bounds; b.X < left || b.X+b.W > right+0.5 {
+			t.Fatalf("%s at %+v, off the panel (x %v..%v)", name, b, left, right)
+		}
+	}
+	if err := tt.Click("详情"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	tt.Frame()
+	if bp.drawerTab != biliDrawerTabDetail {
+		t.Fatalf("full screen panel on tab %d after 详情, want 详情", bp.drawerTab)
+	}
+	for _, want := range []string{"全屏也要看得到的简介", "全屏标签", "20.2万"} {
+		if !tt.HasText(want) {
+			t.Fatalf("full screen 详情 lacks %q: %q", want, tt.Texts())
+		}
+	}
+}
+
+// #775: full screen hides the title, plays and synopsis under the video, so
+// the classic panel offers 详情 there, and leaving full screen takes it away
+// again, the info being back under the video.
+func TestBiliFullScreenPanelHasDetail(t *testing.T) {
+	t.Parallel()
+	svc := &stubBiliService{}
+	a, tt := newBiliPlayingApp(t, svc)
+	svc.detailFn = fullScreenDetail
+	a.biliLoadDetail(a.bili.player)
+	a.bili.player.comments.total = 12345
+	tt.SetSize(1100, 760) // the narrowest panel
+	waitUntil(t, a, tt, "detail loaded", func() bool { return tt.HasText("全屏也要看得到的简介") })
+	if _, ok := tt.Access("详情"); ok {
+		t.Fatal("classic panel beside the info shows 详情")
+	}
+
+	a.biliToggleFullScreen(nil)
+	tt.Frame()
+	tt.Frame()
+	assertFullScreenDetail(t, tt, a.bili.player)
+
+	a.biliSetFullScreen(nil, false)
+	tt.Frame()
+	tt.Frame()
+	if _, ok := tt.Access("详情"); ok {
+		t.Fatal("classic panel kept 详情 after full screen")
+	}
+	if a.bili.player.drawerTab != biliDrawerTabComments {
+		t.Fatalf("classic panel on tab %d after full screen, want 评论", a.bili.player.drawerTab)
+	}
+	if !tt.HasText("全屏也要看得到的简介") {
+		t.Fatal("synopsis did not come back under the video")
+	}
+}
+
+// #775: a B 站 window in full screen has 详情 in its panel too.
+func TestBiliWindowFullScreenPanelHasDetail(t *testing.T) {
+	t.Parallel()
+	svc := &stubBiliService{detailFn: fullScreenDetail}
+	a, main, _ := newBiliTestApp(t, svc)
+	a.switchMode(modeBili)
+	a.setBiliWindowMode(biliWindowModeMulti)
+	a.biliOpenVideo(bili.Video{AID: 300, BVID: "BV1fs0000001", CID: 3001, Title: "评论区测试片"})
+	bw := a.bili.windows[0]
+	child := newBiliWinTester(bw, 1400, 860)
+	waitMultiWin(t, a, []*ui.Tester{main, child}, "detail in the window", func() bool {
+		return bw.player != nil && bw.player.detailLoaded && child.HasText("全屏也要看得到的简介")
+	})
+	bw.toggleFullScreen()
+	child.Frame()
+	child.Frame()
+	if !bw.theater {
+		t.Fatal("window full screen is not theater")
+	}
+	assertFullScreenDetail(t, child, bw.player)
 }

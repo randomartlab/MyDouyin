@@ -1,0 +1,25 @@
+package app
+
+func init() {
+	enText["放大突出"] = "Featured"
+	enText["统一等大"] = "Uniform"
+	enText["精选首卡布局"] = "Featured first card"
+	enText["精选首卡布局选择"] = "Featured first card layout"
+	enText["放大突出：首个视频占两行并静音预览；自动：窄窗口统一等大；统一等大：首个视频与其他视频一样大，悬停才预览"] = "Featured: the first video spans two rows and previews muted. Auto: uniform in narrow windows. Uniform: the first video is the same size as the rest and previews only on hover"
+	enText["推荐页视图"] = "For You view"
+	enText["推荐页视图选择"] = "For You view mode"
+	enText["单视频沉浸流"] = "Immersive stream"
+	enText["多视频网格"] = "Video grid"
+	enText["单视频沉浸流逐条播放；多视频网格一屏浏览多条推荐，点开后上下切换，返回回到网格"] = "Immersive stream plays one video at a time. Video grid shows many recommendations at once; open one to step up and down, and go back to return to the grid"
+	enText["切换为单视频沉浸流"] = "Switch to immersive stream"
+	enText["切换为多视频网格"] = "Switch to video grid"
+	enText["不感兴趣没成功：%s"] = "Not interested failed: %s"
+	enText["已从精选隐藏，抖音未记录这次不感兴趣"] = "Hidden from Featured. Douyin didn't record this Not interested"
+	enText["推荐网格卡片比例"] = "For You card shape"
+	enText["推荐网格卡片比例选择"] = "For You card shape"
+	enText["竖屏 3:4"] = "Portrait 3:4"
+	enText["横屏 16:9"] = "Landscape 16:9"
+	enText["横屏 4:3"] = "Landscape 4:3"
+	enText["与精选一致"] = "Same as Featured"
+	enText["多视频网格里封面卡片的形状；横屏时封面居中裁切、不拉伸，每行卡片更少；与精选一致：卡片比例、列宽、间距和首卡布局都与精选页相同"] = "The shape of the video grid's cover cards. Landscape crops covers from the middle without stretching and fits fewer cards per row. Same as Featured matches the Featured page's card shape, column width, spacing and first card layout"
+}

@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -35,7 +36,8 @@ import (
 const (
 	companionJar            = "companion-service.jar"
 	companionEnvDir         = "MYDOUYIN_TVBOX_ENGINE"
-	companionReadyTimeout   = 25 * time.Second
+	companionEnvReady       = "MYDOUYIN_TVBOX_READY_TIMEOUT"
+	companionReadyTimeout   = 60 * time.Second // a NAS CPU verifying every class (-Xverify:all) is slow (#938)
 	companionIdleTimeout    = 15 * time.Minute
 	companionCallTimeout    = 25 * time.Second
 	companionInitTimeout    = 90 * time.Second // cold JAR download + dex2jar + unidbg init on homeContent
@@ -43,16 +45,16 @@ const (
 	companionExitWait       = 2500 * time.Millisecond
 	companionCancelWait     = 2 * time.Second
 	companionHealthWait     = 5 * time.Second
-	spiderPendingMaxRetries = 2
+	spiderPendingMaxRetries = 2 // non-home catalog calls
+	spiderPendingRetryDelay = 2 * time.Second
 	maxCompanionZipBytes    = 1 << 30
 	maxCompanionUnpacked    = 2 << 30
 	companionLogLines       = 20
 )
 
 var (
-	companionReadyRe        = regexp.MustCompile(`\[COMPANION_READY\]\s*PORT=(\d+)`)
-	engineSourceVersionRe   = regexp.MustCompile(`(?i)\bxiugou-tv\s+v([0-9]+(?:\.[0-9]+)*)\b`)
-	spiderPendingRetryDelay = 2 * time.Second
+	companionReadyRe      = regexp.MustCompile(`\[COMPANION_READY\]\s*PORT=(\d+)`)
+	engineSourceVersionRe = regexp.MustCompile(`(?i)\bxiugou-tv\s+v([0-9]+(?:\.[0-9]+)*)\b`)
 )
 
 // engineManifestURL lists the official engine package of each platform, so
@@ -84,9 +86,10 @@ type companion struct {
 	status      CompanionStatus
 	detected    bool
 	proc        *companionProc
-	starting    chan struct{} // closed when the in-flight launch finishes
-	installing  chan struct{} // closed when the engine directory is replaced
-	extHealthy  bool          // external server answered /health
+	starting    chan struct{}  // closed when the in-flight launch finishes
+	installing  chan struct{}  // closed when the engine directory is replaced
+	extHealthy  bool           // external server answered /health
+	android     *androidSpider // optional fallback over the TV's authenticated native bridge
 
 	idleTimeout  time.Duration
 	readyTimeout time.Duration
@@ -120,6 +123,10 @@ type companionHealth struct {
 func (c *Client) companion() *companion {
 	c.compOnce.Do(func() {
 		tr := &http.Transport{
+			// A switched-off desktop drops the SYN. Without a bound a call
+			// waits out the OS connect timeout before the TV's own engine
+			// can take it (#812).
+			DialContext:         (&net.Dialer{Timeout: companionHealthWait, KeepAlive: 30 * time.Second}).DialContext,
 			MaxIdleConns:        16,
 			MaxIdleConnsPerHost: 16,
 			IdleConnTimeout:     60 * time.Second,
@@ -127,7 +134,7 @@ func (c *Client) companion() *companion {
 		c.comp = &companion{
 			c:            c,
 			idleTimeout:  companionIdleTimeout,
-			readyTimeout: companionReadyTimeout,
+			readyTimeout: companionReadyWait(),
 			httpClient:   &http.Client{Transport: tr},
 		}
 	})
@@ -196,7 +203,7 @@ func (c *Client) companionReady() bool {
 	if !m.detected {
 		m.detectLocked()
 	}
-	return m.status.Installed && (m.externalURL != "" || m.status.JavaPath != "")
+	return m.android != nil || m.status.Installed && (m.externalURL != "" || m.status.JavaPath != "")
 }
 
 // CompanionStatus returns the current status of the standalone T3 engine.
@@ -681,16 +688,28 @@ func (c *Client) launch(ctx context.Context, dir, jar, javaPath string, readyTim
 		"-XX:MaxHeapFreeRatio=30",
 		"-XX:MinHeapFreeRatio=10",
 		"-Djava.security.manager=allow",
+	}
+	if f := javaSecurityOverrides(); f != "" {
+		args = append(args, "-Djava.security.properties="+f)
+	}
+	home := engineHome(os.Getenv("HOME"), dir)
+	if home != "" {
+		args = append(args, "-Duser.home="+home)
+	}
+	args = append(args,
 		"-jar", jar,
 		"--port=0",
 		"--stdin-watch=on",
-		"--parent-pid=" + strconv.Itoa(os.Getpid()),
-	}
+		"--parent-pid="+strconv.Itoa(os.Getpid()),
+	)
 	if u := c.fallbackProxyURL(); u != nil {
 		args = append(args, "--fallback-proxy="+u.String())
 	}
 	cmd := exec.Command(javaPath, args...)
 	cmd.Dir = dir
+	if home != "" {
+		cmd.Env = append(os.Environ(), "HOME="+home)
+	}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -755,6 +774,87 @@ func (c *Client) launch(ctx context.Context, dir, jar, javaPath string, readyTim
 	}
 	p.health = h
 	return p, nil
+}
+
+// companionReadyWait is how long a starting engine has to print its port:
+// MYDOUYIN_TVBOX_READY_TIMEOUT, as "90s" or seconds, or 60 seconds.
+func companionReadyWait() time.Duration {
+	v := strings.TrimSpace(os.Getenv(companionEnvReady))
+	if n, err := strconv.Atoi(v); err == nil && n > 0 {
+		return time.Duration(n) * time.Second
+	}
+	if d, err := time.ParseDuration(v); err == nil && d > 0 {
+		return d
+	}
+	return companionReadyTimeout
+}
+
+// javaSecuritySources keep the engine's random numbers off /dev/random
+// (#938). The engine puts BouncyCastle first among providers, whose
+// SecureRandom seeds from SecureRandom.getInstanceStrong(): on Linux that is
+// NativePRNGBlocking, reading /dev/random. Before kernel 5.6 (Synology DSM
+// 7 runs 4.4) /dev/random blocks while the entropy pool is low, as on an
+// idle NAS, and the engine stalls short of ready with its CPU idle.
+// /dev/urandom is the kernel's own advice for keys.
+const javaSecuritySources = "securerandom.source=file:/dev/urandom\n" +
+	"securerandom.strongAlgorithms=NativePRNGNonBlocking:SUN,DRBG:SUN\n"
+
+// javaSecurityOverrides is the file of javaSecuritySources for
+// -Djava.security.properties on Linux, "" elsewhere or when it cannot be
+// written. Each launch writes it, as a temp cleaner may have removed it.
+func javaSecurityOverrides() string {
+	if runtime.GOOS != "linux" {
+		return ""
+	}
+	path, _ := writeJavaSecurity(os.TempDir()) // unwritten, the engine starts as before
+	return path
+}
+
+// engineHome returns the home to give the engine JVM when the inherited one
+// is unusable, or "" to keep it. The engine caches spider jars under
+// ~/.xiugou_tv_companion, and a container run as a UID without a passwd entry
+// (compose `user: "1000:1000"`) gets HOME=/, which JDK 21 takes as user.home
+// (#954). Windows JVMs ignore HOME.
+func engineHome(home, fallback string) string {
+	if runtime.GOOS == "windows" || fallback == "" {
+		return ""
+	}
+	if home = strings.TrimSpace(home); home != "" && filepath.Clean(home) != "/" && dirWritable(home) {
+		return ""
+	}
+	return fallback
+}
+
+func dirWritable(dir string) bool {
+	f, err := os.CreateTemp(dir, ".mydouyin-probe-*")
+	if err != nil {
+		return false
+	}
+	f.Close()
+	os.Remove(f.Name())
+	return true
+}
+
+// writeJavaSecurity puts javaSecuritySources in dir whole, as a launch may
+// read it while another process writes it.
+func writeJavaSecurity(dir string) (string, error) {
+	path := filepath.Join(dir, "mydouyin-tvbox-java.security")
+	f, err := os.CreateTemp(dir, "mydouyin-tvbox-java-*.security")
+	if err != nil {
+		return "", err
+	}
+	_, err = f.WriteString(javaSecuritySources)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(f.Name(), path)
+	}
+	if err != nil {
+		os.Remove(f.Name())
+		return "", err
+	}
+	return path, nil
 }
 
 // fallbackProxyURL returns an HTTP(S) proxy for the companion's direct-first
@@ -880,8 +980,18 @@ func (c *Client) spiderCall(ctx context.Context, site Site, method string, field
 	if !c.companionReady() {
 		return nil, ErrUnsupportedType3
 	}
-	base, release, err := c.companion().acquire(ctx)
+	m := c.companion()
+	m.mu.Lock()
+	android, external := m.android, m.externalURL
+	m.mu.Unlock()
+	if android != nil && (external == "" || !android.online()) {
+		return android.call(ctx, site, method, fields)
+	}
+	base, release, err := m.acquire(ctx)
 	if err != nil {
+		if android != nil && ctx.Err() == nil {
+			return android.call(ctx, site, method, fields)
+		}
 		return nil, err
 	}
 	defer release()
@@ -895,33 +1005,32 @@ func (c *Client) spiderCall(ctx context.Context, site Site, method string, field
 		// dex2jar + verification repair, and boot unidbg native helpers.
 		timeout = companionInitTimeout
 	}
-	if method == "playerContent" && timeout < 45*time.Second {
+	if (method == "detailContent" || method == "playerContent") && timeout < 45*time.Second {
 		// Netdisk spiders (e.g. Quark/UC/Baidu) may pop a 30s QR login dialog
 		// via /ui/events while waiting for the user to scan.
 		timeout = 45 * time.Second
 	}
 	st := c.CompanionStatus()
-	localEngine := st.EngineDir != ""
+	engine := t3Paired
+	if st.EngineDir != "" {
+		engine = t3Desktop
+	}
 
-	for attempt := 0; attempt <= spiderPendingMaxRetries; attempt++ {
+	deadline := time.Now().Add(timeout)
+	delay := spiderPendingRetryDelay
+	for attempt := 0; ; attempt++ {
 		attemptTimeout := timeout
 		if dl, ok := ctx.Deadline(); ok {
 			rem := time.Until(dl)
 			if rem <= 0 {
-				return nil, ctx.Err()
+				return nil, context.DeadlineExceeded
 			}
 			if rem < attemptTimeout {
 				attemptTimeout = max(rem, time.Second)
 			}
 		}
 		rpcID := newRPCID()
-		body := map[string]string{
-			"siteKey": site.Key, "api": site.API, "ext": site.Ext, "jar": site.Jar,
-			"method": method, "rpcId": rpcID, "timeoutMs": strconv.FormatInt(attemptTimeout.Milliseconds(), 10),
-		}
-		for k, v := range fields {
-			body[k] = v
-		}
+		body := spiderParams(site, method, fields, rpcID, attemptTimeout)
 		payload, _ := json.Marshal(body)
 		cctx, cancel := context.WithTimeout(ctx, attemptTimeout+5*time.Second)
 		data, err := c.companionPost(cctx, base+"/spider/call", payload)
@@ -931,32 +1040,79 @@ func (c *Client) spiderCall(ctx context.Context, site Site, method string, field
 				go c.cancelSpider(base, rpcID)
 				return nil, ctx.Err()
 			}
+			if android != nil && base == external {
+				// A desktop can disappear after its cached health check. Only
+				// retry transport failures, never a spider's own error reply.
+				m.mu.Lock()
+				if m.externalURL == base {
+					m.extHealthy = false
+					m.detectLocked()
+				}
+				m.mu.Unlock()
+				return android.call(ctx, site, method, fields)
+			}
 			return nil, fmt.Errorf("tvbox: %s 的 T3 调用失败：%w", site.Name, err)
 		}
 		var rep spiderReply
 		if err := json.Unmarshal(data, &rep); err != nil {
 			return nil, fmt.Errorf("tvbox: %s 的 T3 引擎返回了无效 JSON：%w", site.Name, err)
 		}
-		if rep.Code.v != 0 {
-			if attempt < spiderPendingMaxRetries && isPendingSpiderInit(method, rep) && waitForSpiderRetry(ctx, spiderPendingRetryDelay) {
-				continue
+		if rep.Code.v == 0 {
+			return rep.payload(site)
+		}
+		if engine == t3Paired && android != nil && needsDexLoader(rep) {
+			// The TV's own runtime has the class loader the paired JVM lacks (#1058).
+			if data, err := android.call(ctx, site, method, fields); err == nil || ctx.Err() != nil {
+				return data, err
 			}
-			return nil, spiderError(site, method, rep, localEngine, st.PackageVersion)
+			return nil, spiderError(site, method, rep, t3PairedThenTV, st.PackageVersion)
 		}
-		out := bytes.TrimSpace(rep.Data)
-		if len(out) > 0 && out[0] == '"' {
-			var s string
-			if err := json.Unmarshal(out, &s); err != nil {
-				return nil, fmt.Errorf("tvbox: %s 的 T3 数据无法解码：%w", site.Name, err)
+		if !isPendingSpiderInit(method, rep) || (method != "homeContent" && attempt >= spiderPendingMaxRetries) {
+			return nil, spiderError(site, method, rep, engine, st.PackageVersion)
+		}
+		if method == "homeContent" && attempt == 0 {
+			// The JVM can serve RPCs before the catalog is ready (__host_pending__).
+			// Allow one normal call budget for readiness, within the cold-start deadline.
+			var stop context.CancelFunc
+			ctx, stop = context.WithTimeout(ctx, min(time.Until(deadline), companionCallTimeout))
+			defer stop()
+		}
+		if !waitForSpiderRetry(ctx, delay) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
 			}
-			out = bytes.TrimSpace([]byte(s))
+			return nil, spiderError(site, method, rep, engine, st.PackageVersion)
 		}
-		if len(out) == 0 || string(out) == "null" {
-			out = []byte("{}")
+		if method == "homeContent" {
+			delay = min(delay*2, 8*time.Second)
 		}
-		return out, nil
 	}
-	return nil, fmt.Errorf("tvbox: %s 的 T3 爬虫 %s 失败：站点组件尚未就绪，请稍后重试", site.Name, method)
+}
+
+func spiderParams(site Site, method string, fields map[string]string, rpcID string, timeout time.Duration) map[string]string {
+	body := map[string]string{
+		"siteKey": site.Key, "api": site.API, "ext": site.Ext, "jar": site.Jar,
+		"method": method, "rpcId": rpcID, "timeoutMs": strconv.FormatInt(timeout.Milliseconds(), 10),
+	}
+	for k, v := range fields {
+		body[k] = v
+	}
+	return body
+}
+
+func (rep spiderReply) payload(site Site) ([]byte, error) {
+	out := bytes.TrimSpace(rep.Data)
+	if len(out) > 0 && out[0] == '"' {
+		var s string
+		if err := json.Unmarshal(out, &s); err != nil {
+			return nil, fmt.Errorf("tvbox: %s 的 T3 数据无法解码：%w", site.Name, err)
+		}
+		out = bytes.TrimSpace([]byte(s))
+	}
+	if len(out) == 0 || string(out) == "null" {
+		out = []byte("{}")
+	}
+	return out, nil
 }
 
 func isPendingSpiderInit(method string, rep spiderReply) bool {
@@ -973,9 +1129,6 @@ func isPendingSpiderInit(method string, rep spiderReply) bool {
 // returning false without sleeping when the caller's deadline cannot fit both
 // the pause and another call.
 func waitForSpiderRetry(ctx context.Context, delay time.Duration) bool {
-	if delay <= 0 {
-		return ctx.Err() == nil
-	}
 	if dl, ok := ctx.Deadline(); ok && time.Until(dl) <= delay+time.Second {
 		return false
 	}
@@ -989,18 +1142,58 @@ func waitForSpiderRetry(ctx context.Context, delay time.Duration) bool {
 	}
 }
 
+// dexLoaders are Android's dex class loaders. A spider that reaches for one
+// unpacks a second, often encrypted, dex at run time, and the JVM engines
+// have none of them (#1058).
+var dexLoaders = []string{"DexClassLoader", "PathClassLoader", "BaseDexClassLoader", "InMemoryDexClassLoader"}
+
+func missingClass(text string) bool {
+	return strings.Contains(text, "NoClassDefFoundError") || strings.Contains(text, "ClassNotFoundException")
+}
+
+// needsDexLoader reports a spider that failed for want of one of [dexLoaders].
+func needsDexLoader(rep spiderReply) bool {
+	text := string(rep.Detail) + " " + string(rep.Error)
+	return missingClass(text) && slices.ContainsFunc(dexLoaders, func(name string) bool {
+		return strings.Contains(text, "dalvik/system/"+name) || strings.Contains(text, "dalvik.system."+name)
+	})
+}
+
+// needsEngineUpdateHint reports bytecode or an Android API the engine's
+// bridge lacks, which a newer engine can bring.
 func needsEngineUpdateHint(rep spiderReply) bool {
 	text := string(rep.Detail) + " " + string(rep.Error)
 	if strings.Contains(text, "ClassFormatError") || strings.Contains(text, "VerifyError") {
 		return true
 	}
-	missing := strings.Contains(text, "NoClassDefFoundError") ||
+	missing := missingClass(text) ||
 		strings.Contains(text, "NoSuchMethodError") ||
 		strings.Contains(text, "NoSuchFieldError")
-	return missing && (strings.Contains(text, "android/") || strings.Contains(text, "android."))
+	return missing && !needsDexLoader(rep) && (strings.Contains(text, "android/") || strings.Contains(text, "android.") ||
+		strings.Contains(text, "dalvik/") || strings.Contains(text, "dalvik."))
 }
 
-func spiderError(site Site, method string, rep spiderReply, localEngine bool, pkgVer string) error {
+// t3Engine is the engine a type-3 spider failed on.
+type t3Engine int
+
+const (
+	// t3Paired is a paired NAS or computer's engine.
+	t3Paired t3Engine = iota
+	// t3Desktop is this computer's own engine.
+	t3Desktop
+	// t3PairedThenTV is a paired engine, and then the TV's own (local T3).
+	t3PairedThenTV
+)
+
+// ErrNeedsAndroidDexLoader is a spider that loads a second dex through
+// Android's dalvik.system class loaders, which no JVM engine has (#1058).
+var ErrNeedsAndroidDexLoader = errors.New("tvbox: spider needs Android's dex class loader")
+
+type dexLoaderError struct{ error }
+
+func (dexLoaderError) Is(target error) bool { return target == ErrNeedsAndroidDexLoader }
+
+func spiderError(site Site, method string, rep spiderReply, engine t3Engine, pkgVer string) error {
 	msg := firstNonEmpty(string(rep.Error), "未知错误")
 	if d := strings.TrimSpace(string(rep.Detail)); d != "" && d != msg {
 		msg += "（" + d + "）"
@@ -1008,11 +1201,30 @@ func spiderError(site Site, method string, rep spiderReply, localEngine bool, pk
 	if rep.Stage == "interaction" {
 		return interactionError{fmt.Errorf("tvbox: %s 需要先完成交互操作（如扫码登录或网页验证）：%s", site.Name, msg)}
 	}
-	if localEngine && needsEngineUpdateHint(rep) {
-		if pkgVer != "" {
+	if needsDexLoader(rep) {
+		var why string
+		switch engine {
+		case t3Desktop:
+			why = "这个源是带壳的安卓源：爬虫要用 Android 的 dalvik.system.DexClassLoader 动态加载第二段（常为加密的）dex，" +
+				"电脑端的 JVM 安卓源引擎暂不支持这种加载。这通常不是引擎版本过旧，不必反复「更新引擎」：请在电视或手机上开启本机解析 T3 后观看，或换用常规 TVBox 源"
+		case t3PairedThenTV:
+			why = "这个源是带壳的安卓源：爬虫要用 Android 的 dalvik.system.DexClassLoader 动态加载第二段（常为加密的）dex，" +
+				"伴侣端的 JVM 安卓源引擎运行不了，电视本机解析也没能运行它。请换用常规 TVBox 源"
+		default:
+			why = "这个源是带壳的安卓源：爬虫要用 Android 的 dalvik.system.DexClassLoader 动态加载第二段（常为加密的）dex，" +
+				"已配对伴侣（NAS / 电脑）的 JVM 安卓源引擎暂时运行不了这类源。可以在电视「设置 → 平台与账号」或 MyTV「片源管理」里" +
+				"开启「允许电视本机解析 T3 源（实验）」，由电视自己的安卓运行时解析；或换用常规 TVBox 源"
+		}
+		return dexLoaderError{fmt.Errorf("tvbox: %s 的 T3 爬虫 %s 失败：%s。原始错误：%s", site.Name, method, why, msg)}
+	}
+	if needsEngineUpdateHint(rep) {
+		switch {
+		case engine == t3Desktop && pkgVer != "":
 			msg += fmt.Sprintf("。当前安卓源引擎为 v%s，请到「设置 → MyTV」点击「更新引擎」升级后重试", pkgVer)
-		} else {
+		case engine == t3Desktop:
 			msg += "。请到「设置 → MyTV」点击「更新引擎」升级安卓源引擎后重试"
+		default:
+			msg += "。已配对伴侣（NAS / 电脑）的安卓源引擎缺少这个源要用的安卓接口：请在伴侣端把 MyDouyin 和安卓源引擎升级到最新后重试"
 		}
 	}
 	return fmt.Errorf("tvbox: %s 的 T3 爬虫 %s 失败：%s", site.Name, method, msg)

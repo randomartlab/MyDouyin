@@ -14,6 +14,14 @@ Starting in `v0.3.1`, MyDouyin ships a pure-Go TypeScript plugin runtime powered
 
 ---
 
+## Preload the next page on desktop
+
+Set `"homePreload": true` at the top level of the plugin's `manifest.json`. When the user scrolls down to within one viewport of the end of the home feed, the desktop app calls `homeFeed(cursor)` early. Preloading is off by default. The usual automatic loading near the footer still works. Catalog, search and short drama lists are unchanged.
+
+Return `has_more` and `next_cursor` for pagination. To extend a section, reuse its `id`. The app skips repeated cards on subsequent pages using `work_id`, falling back to `id`. If the cursor stays the same or no new cards arrive, automatic loading pauses. Users can still select **Load more** if another page is available. A failed request keeps the list and scroll position. **Retry** requests the same cursor again.
+
+---
+
 ## First release: Dongpian plugin
 
 **Dongpian** (`懂片帝`, plugin ID `dongpian`, CLI aliases `dp` / `mydongpian`) is the first site plugin published in the Plugin Market:

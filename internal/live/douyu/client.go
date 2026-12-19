@@ -97,12 +97,15 @@ type StreamOptions struct {
 }
 
 type DanmakuMsg struct {
-	ID        string
-	User      string
-	Text      string
-	Color     uint32
-	SuperChat bool
-	At        time.Time
+	ID          string
+	User        string
+	Text        string
+	Color       uint32
+	SuperChat   bool
+	PriceCNY    float64
+	DurationSec int
+	ExpiresAt   time.Time
+	At          time.Time
 }
 
 type Client struct {
@@ -112,6 +115,7 @@ type Client struct {
 	WebBaseURL    string
 	MobileBaseURL string
 	WSURL         string
+	ChatWSURL     string // the signed-in chat edge SendChat speaks through
 
 	signCache *signerCache
 

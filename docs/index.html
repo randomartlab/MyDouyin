@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-mode="douyin">
+<html lang="zh-CN" data-mode="douyin" data-mobile-version="0.4.0">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -44,8 +44,8 @@
         "name": "MyDouyin",
         "alternateName": ["MyDouyin", "MyHongguo", "MyTikTok", "MyBili", "MyYouTube", "MyRenren", "MyTV", "TVBox 电脑版", "红果短剧电脑版", "抖音桌面客户端", "B站桌面客户端", "YouTube 桌面客户端", "人人视频电脑版"],
         "applicationCategory": "MultimediaApplication",
-        "operatingSystem": "macOS 13+ (Apple Silicon, Intel), Windows 10, Windows 11 (x64, ARM64)",
-        "softwareVersion": "0.2.57",
+        "operatingSystem": "macOS 13+ (Apple Silicon, Intel), Windows 10, Windows 11 (x64, ARM64), Android 5.1+, Android TV, iOS 17+",
+        "softwareVersion": "0.3.20",
         "isAccessibleForFree": true,
         "offers": {
           "@type": "Offer",
@@ -499,6 +499,24 @@
       border-radius: 999px;
       background: var(--accent-soft);
       color: var(--accent);
+    }
+
+    .release-pills {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      margin-bottom: 18px;
+    }
+    .release-pills .release-pill { margin-bottom: 0; }
+    .release-pill-mobile .pulse-dot {
+      background: #16a34a;
+      box-shadow: 0 0 0 4px rgba(22, 163, 74, 0.16);
+    }
+    .release-pill-mobile .release-tag {
+      background: rgba(22, 163, 74, 0.14);
+      color: light-dark(#15803d, #4ade80);
     }
 
     /* Seven-Icon Family Dock in Hero */
@@ -1216,11 +1234,18 @@
     .os-tabs {
       display: flex;
       gap: 24px;
+      overflow-x: auto;
+      scrollbar-width: none;
+      scroll-snap-type: inline proximity;
       border-bottom: 1px solid var(--border);
       margin-bottom: 24px;
     }
+    .os-tabs::-webkit-scrollbar { display: none; }
     .os-tab {
       position: relative;
+      flex: none;
+      white-space: nowrap;
+      scroll-snap-align: start;
       padding: 0 2px 12px;
       font-size: 14px;
       font-weight: 650;
@@ -1237,7 +1262,9 @@
       bottom: -1px;
       border-block-end: 2px solid var(--accent);
     }
-    .os-pane[hidden] { display: none; }
+    /* Keep padding/margins off hidden=until-found panels directly; place them on .os-pane-inner */
+    .os-panels { display: grid; }
+    .os-pane { grid-area: 1 / 1; }
     .os-pane-inner {
       display: grid;
       grid-template-columns: 1.12fr 1fr;
@@ -1541,12 +1568,20 @@
     <section class="hero">
       <div class="hero-diagonal" aria-hidden="true"></div>
       <div class="container">
-        <a class="release-pill" id="releasePill" href="https://github.com/margbug01/MyDouyin/releases/latest" target="_blank" rel="noopener">
-          <span class="pulse-dot"></span>
-          <span class="release-tag" id="releaseTag">v0.2.57</span>
-          <span data-i18n="releaseDesc">开源免费 · 七合一原生桌面端 · macOS 13+（Apple Silicon / Intel）&amp; Windows 10/11</span>
-          <span aria-hidden="true">↗</span>
-        </a>
+        <div class="release-pills">
+          <a class="release-pill" id="releasePill" href="https://github.com/margbug01/MyDouyin/releases/latest" target="_blank" rel="noopener">
+            <span class="pulse-dot"></span>
+            <span class="release-tag" id="releaseTag">v0.3.20</span>
+            <span data-i18n="releaseDesc">桌面端 · macOS / Windows / Linux</span>
+            <span aria-hidden="true">↗</span>
+          </a>
+          <a class="release-pill release-pill-mobile" id="mobileReleasePill" href="https://github.com/margbug01/MyDouyin/releases/tag/mobile-latest" target="_blank" rel="noopener">
+            <span class="pulse-dot"></span>
+            <span class="release-tag" id="mobileReleaseTag">mobile-v0.4.0</span>
+            <span data-i18n="mobileReleaseDesc">移动端 · Android APK / TV &amp; iOS IPA</span>
+            <span aria-hidden="true">↗</span>
+          </a>
+        </div>
 
         <!-- Seven Porcelain Family Icons -->
         <div>
@@ -1591,13 +1626,16 @@
         </p>
 
         <div class="hero-ctas">
-          <a class="btn btn-primary" id="primaryDl" href="https://dl.imclawd.tech/mydouyin/mydouyin-0.2.57-arm64.dmg">
+          <a class="btn btn-primary" id="primaryDl" href="https://dl.imclawd.tech/mydouyin/mydouyin-0.3.20-arm64.dmg">
             <span id="primaryDlText" data-i18n="dlMac">免费下载 macOS 版（Apple Silicon）</span>
           </a>
-          <a class="btn btn-secondary" id="secondaryDl" href="https://dl.imclawd.tech/mydouyin/mydouyin-setup-0.2.57-amd64.exe">
+          <a class="btn btn-secondary" id="secondaryDl" href="https://dl.imclawd.tech/mydouyin/mydouyin-setup-0.3.20-amd64.exe">
             <span id="secondaryDlText" data-i18n="dlWin">免费下载 Windows 版（x64）</span>
           </a>
-          <a class="btn btn-ghost" href="#install" data-i18n="allInstall">安装步骤 ↓</a>
+          <a class="btn btn-secondary" id="mobileDl" href="https://dl.imclawd.tech/mydouyin/mydouyin-tv-0.4.0-universal.apk">
+            <span id="mobileDlText" data-i18n="dlAndroid">下载 Android / TV 版（APK）</span>
+          </a>
+          <a class="btn btn-ghost" href="#install" data-i18n="allInstall">iOS 与全平台 ↓</a>
         </div>
 
         <div class="hero-badges">
@@ -2235,37 +2273,40 @@
       <div class="container">
         <div class="section-head reveal">
           <span class="eyebrow">DOWNLOAD &amp; INSTALL</span>
-          <h2 data-i18n="instTitle">如何在 macOS 和 Windows 上下载安装 MyDouyin</h2>
-          <p data-i18n="instSub">安装包优先通过 Cloudflare R2 全球节点高速直连分发，同时同步至 GitHub Releases 并附带 SHA256SUMS 校验和，支持安装后在应用内一键签名增量升级。</p>
+          <h2 data-i18n="instTitle">下载与安装：macOS / Windows / Android / iOS</h2>
+          <p data-i18n="instSub">桌面端与移动端各自独立发版，安装包均通过 Cloudflare R2 全球节点高速直连分发，同步镜像至 GitHub Releases 并附带 SHA256SUMS 校验和，支持应用内一键自更新。</p>
         </div>
 
         <div class="install-box reveal">
           <div class="os-tabs" role="tablist" aria-label="选择操作系统">
-            <button type="button" class="os-tab" id="ostab-mac" data-os="mac" role="tab" aria-selected="true">macOS 13+（Apple Silicon / Intel）</button>
-            <button type="button" class="os-tab" id="ostab-win" data-os="win" role="tab" aria-selected="false">Windows 10 / 11（x64 / ARM64）</button>
+            <button type="button" class="os-tab" id="ostab-mac" data-os="mac" role="tab" aria-selected="true" tabindex="0">macOS 13+</button>
+            <button type="button" class="os-tab" id="ostab-win" data-os="win" role="tab" aria-selected="false" tabindex="-1">Windows 10 / 11</button>
+            <button type="button" class="os-tab" id="ostab-android" data-os="android" role="tab" aria-selected="false" tabindex="-1" data-i18n="osTabAndroid">Android 手机 / 平板 / TV（APK）</button>
+            <button type="button" class="os-tab" id="ostab-ios" data-os="ios" role="tab" aria-selected="false" tabindex="-1" data-i18n="osTabIos">iOS 侧载（IPA）</button>
           </div>
 
-          <div class="os-pane" data-os-pane="mac" role="tabpanel" aria-labelledby="ostab-mac">
+          <div class="os-panels">
+          <div class="os-pane" data-os-pane="mac" role="tabpanel" aria-labelledby="ostab-mac" tabindex="0">
             <div class="os-pane-inner">
               <div class="dl-list">
-                <a class="dl-card" id="dlMacDmg" href="https://dl.imclawd.tech/mydouyin/mydouyin-0.2.57-arm64.dmg">
+                <a class="dl-card" id="dlMacDmg" href="https://dl.imclawd.tech/mydouyin/mydouyin-0.3.20-arm64.dmg">
                   <div>
                     <strong data-i18n="macDmgName">macOS 安装镜像（Apple Silicon，推荐）</strong>
-                    <span id="macDmgFile">mydouyin-0.2.57-arm64.dmg</span>
+                    <span id="macDmgFile">mydouyin-0.3.20-arm64.dmg</span>
                   </div>
                   <span class="dl-arrow" aria-hidden="true">↓</span>
                 </a>
-                <a class="dl-card" id="dlMacIntel" href="https://dl.imclawd.tech/mydouyin/mydouyin-0.2.57-amd64.dmg">
+                <a class="dl-card" id="dlMacIntel" href="https://dl.imclawd.tech/mydouyin/mydouyin-0.3.20-amd64.dmg">
                   <div>
                     <strong data-i18n="macIntelName">macOS 安装镜像（Intel）</strong>
-                    <span id="macIntelFile">mydouyin-0.2.57-amd64.dmg</span>
+                    <span id="macIntelFile">mydouyin-0.3.20-amd64.dmg</span>
                   </div>
                   <span class="dl-arrow" aria-hidden="true">↓</span>
                 </a>
-                <a class="dl-card" id="dlMacTar" href="https://dl.imclawd.tech/mydouyin/mydouyin-0.2.57-darwin-arm64.tar.gz">
+                <a class="dl-card" id="dlMacTar" href="https://dl.imclawd.tech/mydouyin/mydouyin-0.3.20-darwin-arm64.tar.gz">
                   <div>
                     <strong data-i18n="macTarName">macOS 便携压缩包</strong>
-                    <span id="macTarFile">mydouyin-0.2.57-darwin-arm64.tar.gz</span>
+                    <span id="macTarFile">mydouyin-0.3.20-darwin-arm64.tar.gz</span>
                   </div>
                   <span class="dl-arrow" aria-hidden="true">↓</span>
                 </a>
@@ -2292,34 +2333,34 @@
             </div>
           </div>
 
-          <div class="os-pane" data-os-pane="win" role="tabpanel" aria-labelledby="ostab-win" hidden>
+          <div class="os-pane" data-os-pane="win" role="tabpanel" aria-labelledby="ostab-win" hidden="until-found">
             <div class="os-pane-inner">
               <div class="dl-list">
-                <a class="dl-card" id="dlWinExe" href="https://dl.imclawd.tech/mydouyin/mydouyin-setup-0.2.57-amd64.exe">
+                <a class="dl-card" id="dlWinExe" href="https://dl.imclawd.tech/mydouyin/mydouyin-setup-0.3.20-amd64.exe">
                   <div>
                     <strong data-i18n="winExeName">Windows 安装程序（x64，推荐）</strong>
-                    <span id="winExeFile">mydouyin-setup-0.2.57-amd64.exe</span>
+                    <span id="winExeFile">mydouyin-setup-0.3.20-amd64.exe</span>
                   </div>
                   <span class="dl-arrow" aria-hidden="true">↓</span>
                 </a>
-                <a class="dl-card" id="dlWinArmExe" href="https://dl.imclawd.tech/mydouyin/mydouyin-setup-0.2.57-arm64.exe">
+                <a class="dl-card" id="dlWinArmExe" href="https://dl.imclawd.tech/mydouyin/mydouyin-setup-0.3.20-arm64.exe">
                   <div>
                     <strong data-i18n="winArmExeName">Windows 安装程序（ARM64 / 骁龙）</strong>
-                    <span id="winArmExeFile">mydouyin-setup-0.2.57-arm64.exe</span>
+                    <span id="winArmExeFile">mydouyin-setup-0.3.20-arm64.exe</span>
                   </div>
                   <span class="dl-arrow" aria-hidden="true">↓</span>
                 </a>
-                <a class="dl-card" id="dlWinTar" href="https://dl.imclawd.tech/mydouyin/mydouyin-0.2.57-windows-amd64.tar.gz">
+                <a class="dl-card" id="dlWinTar" href="https://dl.imclawd.tech/mydouyin/mydouyin-0.3.20-windows-amd64.tar.gz">
                   <div>
                     <strong data-i18n="winTarName">Windows 免安装绿色版（x64）</strong>
-                    <span id="winTarFile">mydouyin-0.2.57-windows-amd64.tar.gz</span>
+                    <span id="winTarFile">mydouyin-0.3.20-windows-amd64.tar.gz</span>
                   </div>
                   <span class="dl-arrow" aria-hidden="true">↓</span>
                 </a>
-                <a class="dl-card" id="dlWinArmTar" href="https://dl.imclawd.tech/mydouyin/mydouyin-0.2.57-windows-arm64.tar.gz">
+                <a class="dl-card" id="dlWinArmTar" href="https://dl.imclawd.tech/mydouyin/mydouyin-0.3.20-windows-arm64.tar.gz">
                   <div>
                     <strong data-i18n="winArmTarName">Windows 免安装绿色版（ARM64）</strong>
-                    <span id="winArmTarFile">mydouyin-0.2.57-windows-arm64.tar.gz</span>
+                    <span id="winArmTarFile">mydouyin-0.3.20-windows-arm64.tar.gz</span>
                   </div>
                   <span class="dl-arrow" aria-hidden="true">↓</span>
                 </a>
@@ -2344,6 +2385,99 @@
                 </ol>
               </div>
             </div>
+          </div>
+
+          <div class="os-pane" data-os-pane="android" role="tabpanel" aria-labelledby="ostab-android" hidden="until-found">
+            <div class="os-pane-inner">
+              <div class="dl-list">
+                <a class="dl-card" id="dlAndroidUniversal" href="https://dl.imclawd.tech/mydouyin/mydouyin-tv-0.4.0-universal.apk">
+                  <div>
+                    <strong data-i18n="andUniName">Android 通用标准版（推荐 · 手机 / 平板 / TV）</strong>
+                    <span id="andUniFile">mydouyin-tv-0.4.0-universal.apk</span>
+                  </div>
+                  <span class="dl-arrow" aria-hidden="true">↓</span>
+                </a>
+                <a class="dl-card" id="dlAndroidArm64" href="https://dl.imclawd.tech/mydouyin/mydouyin-tv-0.4.0-arm64-v8a.apk">
+                  <div>
+                    <strong data-i18n="andArm64Name">Android 64 位精简版（arm64-v8a）</strong>
+                    <span id="andArm64File">mydouyin-tv-0.4.0-arm64-v8a.apk</span>
+                  </div>
+                  <span class="dl-arrow" aria-hidden="true">↓</span>
+                </a>
+                <a class="dl-card" id="dlAndroidArmv7" href="https://dl.imclawd.tech/mydouyin/mydouyin-tv-0.4.0-armeabi-v7a.apk">
+                  <div>
+                    <strong data-i18n="andArmv7Name">Android 32 位精简版（armeabi-v7a）</strong>
+                    <span id="andArmv7File">mydouyin-tv-0.4.0-armeabi-v7a.apk</span>
+                  </div>
+                  <span class="dl-arrow" aria-hidden="true">↓</span>
+                </a>
+                <a class="dl-card" id="dlAndroidApi22" href="https://dl.imclawd.tech/mydouyin/mydouyin-tv-api22-0.4.0-universal.apk">
+                  <div>
+                    <strong data-i18n="andApi22Name">Android 5.1 老电视专用版（API 22）</strong>
+                    <span id="andApi22File">mydouyin-tv-api22-0.4.0-universal.apk</span>
+                  </div>
+                  <span class="dl-arrow" aria-hidden="true">↓</span>
+                </a>
+                <a class="dl-card" id="dlMobileGh1" href="https://github.com/margbug01/MyDouyin/releases/tag/mobile-latest" target="_blank" rel="noopener">
+                  <div>
+                    <strong data-i18n="mobileGhName">GitHub 移动端镜像（mobile-latest）</strong>
+                    <span>github.com/margbug01/MyDouyin/releases/tag/mobile-latest</span>
+                  </div>
+                  <span class="dl-arrow" aria-hidden="true">↗</span>
+                </a>
+              </div>
+              <div class="cmd-box">
+                <div class="cmd-head">
+                  <span data-i18n="andAdbLabel">ADB 安装命令（电脑传手机或电视）</span>
+                  <button type="button" class="copy-btn" id="copyAdbBtn" data-copy="adb install mydouyin-tv-0.4.0-universal.apk" data-i18n="copyBtn">复制命令</button>
+                </div>
+                <pre class="code" id="adbCode">adb install mydouyin-tv-0.4.0-universal.apk</pre>
+                <ol class="install-steps">
+                  <li data-i18n="andS1">Android 6.0+ 手机、平板与电视直接下载 universal.apk 即可通用安装（确认 64/32 位可选更小的 arm64-v8a / armeabi-v7a）；仅 Android 5.1 老电视需要装 API 22 独立版。</li>
+                  <li data-i18n="andS2">单个 APK 同时包含手机/平板触屏界面与 Android TV 遥控器界面，安装后按设备形态自动适配，并支持应用内直连 R2 一键升级。</li>
+                  <li data-i18n="andS3">TCL / 雷鸟国行电视若拦截 adb 安装，请将 APK 拷贝至 U 盘通过电视「电视卫士 › 应用安装」完成安装。</li>
+                </ol>
+              </div>
+            </div>
+          </div>
+
+          <div class="os-pane" data-os-pane="ios" role="tabpanel" aria-labelledby="ostab-ios" hidden="until-found">
+            <div class="os-pane-inner">
+              <div class="dl-list">
+                <a class="dl-card" id="dlIosIpa" href="https://dl.imclawd.tech/mydouyin/mydouyin-ios-0.4.0-unsigned.ipa">
+                  <div>
+                    <strong data-i18n="iosIpaName">iOS 未签名安装包（侧载 · iOS 17+）</strong>
+                    <span id="iosIpaFile">mydouyin-ios-0.4.0-unsigned.ipa</span>
+                  </div>
+                  <span class="dl-arrow" aria-hidden="true">↓</span>
+                </a>
+                <a class="dl-card" id="dlMobileGh2" href="https://github.com/margbug01/MyDouyin/releases/tag/mobile-latest" target="_blank" rel="noopener">
+                  <div>
+                    <strong data-i18n="mobileGhName">GitHub 移动端镜像（mobile-latest）</strong>
+                    <span>github.com/margbug01/MyDouyin/releases/tag/mobile-latest</span>
+                  </div>
+                  <span class="dl-arrow" aria-hidden="true">↗</span>
+                </a>
+                <a class="dl-card" id="dlSha3" href="https://dl.imclawd.tech/mydouyin/SHA256SUMS">
+                  <div>
+                    <strong data-i18n="shaName">文件完整性校验 SHA256SUMS</strong>
+                    <span>SHA256SUMS</span>
+                  </div>
+                  <span class="dl-arrow" aria-hidden="true">↗</span>
+                </a>
+              </div>
+              <div class="cmd-box">
+                <div class="cmd-head">
+                  <span data-i18n="iosSideLabel">iOS 侧载安装说明（TrollStore / SideStore / AltStore / Sideloadly）</span>
+                </div>
+                <ol class="install-steps">
+                  <li data-i18n="iosS1">下载上方未签名 .ipa 文件（要求 iOS 17.0 及以上，原生 UIKit + AVFoundation 硬件解码与共享 Go 内核）。</li>
+                  <li data-i18n="iosS2">使用 TrollStore 直接永久安装，或通过 SideStore / AltStore / Sideloadly / 自签证书签名安装到 iPhone 与 iPad。</li>
+                  <li data-i18n="iosS3">所有账号会话与观看记录仅保存在本机沙盒内，零遥测，可与桌面端或 NAS 客厅伴侣局域网配对同步。</li>
+                </ol>
+              </div>
+            </div>
+          </div>
           </div>
         </div>
       </div>
@@ -2452,7 +2586,8 @@
         </div>
         <div class="footer-links">
           <a href="https://github.com/margbug01/MyDouyin" target="_blank" rel="noopener">GitHub</a>
-          <a href="https://github.com/margbug01/MyDouyin/releases/latest" target="_blank" rel="noopener">Releases</a>
+          <a href="https://github.com/margbug01/MyDouyin/releases/latest" target="_blank" rel="noopener">Desktop Releases</a>
+          <a href="https://github.com/margbug01/MyDouyin/releases/tag/mobile-latest" target="_blank" rel="noopener">Android / iOS Releases</a>
           <a href="https://linux.do" target="_blank" rel="noopener">LINUX DO</a>
           <a href="https://github.com/margbug01/MyDouyin/blob/main/CHANGELOG.md" target="_blank" rel="noopener">CHANGELOG</a>
           <a href="https://github.com/margbug01/MyDouyin/blob/main/README.en.md" target="_blank" rel="noopener">English README</a>
@@ -2479,10 +2614,11 @@
       const i18n = {
         zh: {
           navWhat: "产品简介", navModes: "七大模式", navCompare: "对比方案", navInstall: "免费下载",
-          releaseDesc: "开源免费 · 七合一原生桌面端 · macOS 13+（Apple Silicon / Intel）& Windows 10/11",
+          releaseDesc: "桌面端 · macOS / Windows / Linux",
+          mobileReleaseDesc: "移动端 · Android APK / TV & iOS IPA",
           heroTitle: '<span class="accent-word">抖音 · 红果 · TikTok · B站 · YouTube · 人人视频 · TVBox</span><br>一个原生桌面客户端搞定。',
           heroSub: "MyDouyin 是基于 Go 与 MyGo 构建的开源原生七合一视频桌面端，支持 macOS 13 Ventura 及以上（Apple Silicon / Intel）与 Windows 10/11。无需 Electron、安卓模拟器、FFmpeg、Node 或 yt-dlp，单窗硬解畅看六大平台，以及你自己添加的 TVBox 订阅、网盘与直播源；国内平台直连，海外平台走代理。",
-          dlMac: "免费下载 macOS 版（Apple Silicon）", dlWin: "免费下载 Windows 版（x64）", dlWinArm: "免费下载 Windows 版（ARM64）", allInstall: "安装步骤 ↓",
+          dlMac: "免费下载 macOS 版（Apple Silicon）", dlWin: "免费下载 Windows 版（x64）", dlWinArm: "免费下载 Windows 版（ARM64）", dlAndroid: "下载 Android / TV 版（APK）", dlAndroidArm64: "下载 Android 64 位（arm64-v8a）", dlIos: "下载 iOS 侧载版（IPA）", allInstall: "iOS 与全平台 ↓", allInstallMobile: "全部版本与电脑版 ↓",
           badge1: "⌘1–⌘7 七模式秒切 · 未进入零后台请求", badge2: "无需安卓模拟器、FFmpeg、yt-dlp 或商店扩展", badge3: "国内四端直连 · TikTok / YouTube / MyTV 共用海外代理",
           tabSplit: "抖音 / 红果切幕对比", tabPlayer: "抖音原生播放与弹幕", tabHgDetail: "红果短剧选集与剧评", tabHgPlayer: "红果短剧连播与弹幕",
           splitHint: "↔ 左右拖动切幕，体验同一窗口里的原生双主题与模式切换", orbitLabel: "抖音引力场", dualOrbitLabel: "红果双星引力场",
@@ -2573,9 +2709,19 @@
           r3k: "免登录与隐私", r3a: "红果与 MyTV 无需账号；抖音/B站/YouTube/人人视频公开免登录，各模式会话独立存本机零遥测", r3b: "频繁弹出登录拦截，扩展与追踪脚本常驻", r3c: "通常需先在虚拟机内登录手机账号环境",
           r4k: "解码、内存与依赖", r4a: "macOS ~65 MB 原生硬解零写盘，Windows 原生硬解；免 FFmpeg / yt-dlp / Node", r4b: "多开视频标签后内存持续暴涨、硬盘持续写缓存", r4c: "常驻 500 MB–2 GB+ 内存，风扇噪音与发烫明显",
           r5k: "字幕、弹幕与伴随", r5a: "TikTok / YouTube 双语字幕、B站分段弹幕、人人精选弹幕、全局历史与置顶 ⌘⇧T", r5b: "各平台交互割裂，需要安装多个油猴脚本拼凑", r5c: "体积庞大，每次升级需重新下载完整安装包",
-          instTitle: "如何在 macOS 和 Windows 上下载安装 MyDouyin", instSub: "安装包优先通过 Cloudflare R2 全球节点高速直连分发，同时同步至 GitHub Releases 并附带 SHA256SUMS 校验和，支持安装后在应用内一键签名增量升级。",
+          instTitle: "下载与安装：macOS / Windows / Android / iOS", instSub: "桌面端与移动端各自独立发版，安装包均通过 Cloudflare R2 全球节点高速直连分发，同步镜像至 GitHub Releases 并附带 SHA256SUMS 校验和，支持应用内一键自更新。",
+          osTabAndroid: "Android 手机 / 平板 / TV（APK）", osTabIos: "iOS 侧载（IPA）",
           macDmgName: "macOS 安装镜像（Apple Silicon，推荐）", macIntelName: "macOS 安装镜像（Intel）", macTarName: "macOS 便携压缩包", winExeName: "Windows 安装程序（x64，推荐）", winArmExeName: "Windows 安装程序（ARM64 / 骁龙）", winTarName: "Windows 免安装绿色版（x64）", winArmTarName: "Windows 免安装绿色版（ARM64）",
+          andUniName: "Android 通用标准版（推荐 · 手机 / 平板 / TV）", andArm64Name: "Android 64 位精简版（arm64-v8a）", andArmv7Name: "Android 32 位精简版（armeabi-v7a）", andApi22Name: "Android 5.1 老电视专用版（API 22）", iosIpaName: "iOS 未签名安装包（侧载 · iOS 17+）", mobileGhName: "GitHub 移动端镜像（mobile-latest）",
           shaName: "文件完整性校验 SHA256SUMS", copyBtn: "复制命令", copied: "已复制",
+          andAdbLabel: "ADB 安装命令（电脑传手机或电视）",
+          andS1: "Android 6.0+ 手机、平板与电视直接下载 universal.apk 即可通用安装（确认 64/32 位可选更小的 arm64-v8a / armeabi-v7a）；仅 Android 5.1 老电视需要装 API 22 独立版。",
+          andS2: "单个 APK 同时包含手机/平板触屏界面与 Android TV 遥控器界面，安装后按设备形态自动适配，并支持应用内直连 R2 一键升级。",
+          andS3: "TCL / 雷鸟国行电视若拦截 adb 安装，请将 APK 拷贝至 U 盘通过电视「电视卫士 › 应用安装」完成安装。",
+          iosSideLabel: "iOS 侧载安装说明（TrollStore / SideStore / AltStore / Sideloadly）",
+          iosS1: "下载上方未签名 .ipa 文件（要求 iOS 17.0 及以上，原生 UIKit + AVFoundation 硬件解码与共享 Go 内核）。",
+          iosS2: "使用 TrollStore 直接永久安装，或通过 SideStore / AltStore / Sideloadly / 自签证书签名安装到 iPhone 与 iPad。",
+          iosS3: "所有账号会话与观看记录仅保存在本机沙盒内，零遥测，可与桌面端或 NAS 客厅伴侣局域网配对同步。",
           macGateLabel: "macOS 首次打开提示「无法验证开发者 / 已损坏」解决命令",
           macS1: "双击打开 .dmg，将 MyDouyin.app 拖进「应用程序」文件夹（需 macOS 13 Ventura 及以上）。",
           macS2: "首次打开如被 Gatekeeper 拦截，运行上方命令或在「系统设置 › 隐私与安全性」点击「仍要打开」。",
@@ -2612,10 +2758,11 @@
         },
         en: {
           navWhat: "Overview", navModes: "Seven Modes", navCompare: "Comparison", navInstall: "Download",
-          releaseDesc: "Free & Open Source · 7-in-1 Native Desktop · macOS 13+ (Apple Silicon / Intel) & Windows 10/11",
+          releaseDesc: "Desktop · macOS / Windows / Linux",
+          mobileReleaseDesc: "Mobile · Android APK / TV & iOS IPA",
           heroTitle: '<span class="accent-word">Douyin · Hongguo · TikTok · bilibili · YouTube · Renren · TVBox</span><br>in One Native Desktop App.',
           heroSub: "MyDouyin is an open-source 7-in-1 native video client built with Go and MyGo for macOS 13 Ventura+ (Apple Silicon / Intel) and Windows 10/11. No Electron, Android emulators, FFmpeg, Node, or yt-dlp. Play all six platforms, plus the TVBox subscriptions, drives, and live sources you add yourself, with OS hardware decode. Domestic platforms connect directly and overseas platforms go through a proxy.",
-          dlMac: "Free Download for macOS (Apple Silicon)", dlWin: "Free Download for Windows (x64)", dlWinArm: "Free Download for Windows (ARM64)", allInstall: "Install Guide ↓",
+          dlMac: "Free Download for macOS (Apple Silicon)", dlWin: "Free Download for Windows (x64)", dlWinArm: "Free Download for Windows (ARM64)", dlAndroid: "Download Android / TV (APK)", dlAndroidArm64: "Download Android 64-bit (arm64-v8a)", dlIos: "Download iOS Sideload (IPA)", allInstall: "iOS & All Platforms ↓", allInstallMobile: "All Builds & Desktop ↓",
           badge1: "Cmd+1–Cmd+7 instant mode switch · Lazy zero-traffic startup", badge2: "No Android emulators, FFmpeg, yt-dlp, or Store codecs", badge3: "Four domestic modes direct · Shared overseas proxy for TikTok, YouTube & MyTV",
           tabSplit: "Douyin / Hongguo Curtain", tabPlayer: "Douyin Player & Danmaku", tabHgDetail: "Hongguo Episodes & Reviews", tabHgPlayer: "Hongguo Series Player",
           splitHint: "↔ Drag the curtain to preview themes and modes inside one native window", orbitLabel: "Douyin Orbit", dualOrbitLabel: "Hongguo Dual-Wing Orbit",
@@ -2706,9 +2853,19 @@
           r3k: "No-login & privacy", r3a: "Hongguo and MyTV need no account; public browsing on Douyin/bilibili/YouTube/Renren; isolated local sessions, zero telemetry", r3b: "Frequent login popups and tracking scripts", r3c: "Typically requires mobile sign-in inside a VM",
           r4k: "Decode & dependencies", r4a: "~65 MB macOS zero-disk-cache decode, native Windows decode; no FFmpeg / yt-dlp / Node", r4b: "Memory climbs and disk caches grow across video tabs", r4c: "500 MB–2 GB+ resident memory and loud fans",
           r5k: "Subtitles, danmaku & PiP", r5a: "Bilingual subs, bilibili segmented danmaku, Renren curated danmaku, unified history & Always on Top", r5b: "Fragmented UX patched together with userscripts", r5c: "Huge installers and full manual re-downloads",
-          instTitle: "How to Download and Install MyDouyin on macOS and Windows", instSub: "Downloads are served directly from Cloudflare R2 edge nodes and mirrored on GitHub Releases with SHA256SUMS verification and one-click signed delta updates.",
+          instTitle: "Download & Install MyDouyin on Desktop, Android & iOS", instSub: "Desktop and mobile ship on independent release tracks. All installers are served from Cloudflare R2 edge nodes and mirrored on GitHub Releases with SHA256SUMS verification and in-app updates.",
+          osTabAndroid: "Android Phone / Tablet / TV (APK)", osTabIos: "iOS Sideload (IPA)",
           macDmgName: "macOS Disk Image (Apple Silicon, Recommended)", macIntelName: "macOS Disk Image (Intel)", macTarName: "macOS Portable Archive", winExeName: "Windows Installer (x64, Recommended)", winArmExeName: "Windows Installer (ARM64 / Snapdragon)", winTarName: "Windows Portable Archive (x64)", winArmTarName: "Windows Portable Archive (ARM64)",
+          andUniName: "Android Universal APK (Recommended · Phone / Tablet / TV)", andArm64Name: "Android 64-bit APK (arm64-v8a)", andArmv7Name: "Android 32-bit APK (armeabi-v7a)", andApi22Name: "Android 5.1 Legacy TV APK (API 22)", iosIpaName: "iOS Unsigned IPA (Sideload · iOS 17+)", mobileGhName: "GitHub Mobile Mirror (mobile-latest)",
           shaName: "Checksums (SHA256SUMS)", copyBtn: "Copy", copied: "Copied",
+          andAdbLabel: "Install via ADB (PC to Phone or TV)",
+          andS1: "For Android 6.0+ phones, tablets, and TVs, install universal.apk (or the smaller arm64-v8a / armeabi-v7a build if you know your ABI). Use the separate API 22 build only for Android 5.1 legacy TVs.",
+          andS2: "One APK ships both the touch UI for phones/tablets and the D-pad remote UI for Android TV, adapting automatically with built-in R2 self-updates.",
+          andS3: "On TCL / Thunderbird China Android 11+ TVs that block adb install, copy the APK to a USB drive and install from the TV file manager or TV Guard.",
+          iosSideLabel: "iOS Sideload Instructions (TrollStore / SideStore / AltStore / Sideloadly)",
+          iosS1: "Download the unsigned .ipa above (requires iOS 17.0+, native UIKit + AVFoundation hardware decode with the shared Go core).",
+          iosS2: "Install permanently with TrollStore, or sign and sideload to iPhone/iPad via SideStore, AltStore, Sideloadly, or your own certificate.",
+          iosS3: "All sessions and history stay strictly inside the local app sandbox with zero telemetry, and can pair with desktop or NAS companion servers on LAN.",
           macGateLabel: "Fix macOS Gatekeeper warning on first launch",
           macS1: "Open the .dmg and drag MyDouyin.app into Applications (requires macOS 13 Ventura or later).",
           macS2: "If macOS blocks the unnotarized build, run the command above or click Open Anyway in System Settings › Privacy & Security.",
@@ -2970,52 +3127,112 @@
         applyLang(currentLang === "zh" ? "en" : "zh");
       });
 
-      // Preserve legacy deep-link hashes (#douyin, #hongguo, #tiktok, #bili, #youtube, #renren, #tv)
+      // Preserve legacy deep-link hashes (#douyin..#tv) and add OS download deep-links (#android, #ios, #win, #mac)
+      const osOrder = ["mac", "win", "android", "ios"];
       function syncHashMode() {
         const h = location.hash.replace(/^#/, "").toLowerCase();
         if (modeOrder.includes(h)) setMode(h, false, true);
+        if (osOrder.includes(h)) {
+          selectOSTab(h);
+          const sec = document.getElementById("install");
+          if (sec) sec.scrollIntoView({ behavior: "smooth", block: "start" });
+        }
       }
       window.addEventListener("hashchange", syncHashMode);
 
-      const isWin = /Windows/i.test(navigator.userAgent);
-      let isWinArm64 = isWin && /\b(?:ARM64|AArch64)\b/i.test(navigator.userAgent);
+      const ua = navigator.userAgent || "";
+      const isAndroid = /Android/i.test(ua);
+      const isIOS = !isAndroid && (/iPhone|iPad|iPod/i.test(ua) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1));
+      const isWin = !isAndroid && !isIOS && /Windows/i.test(ua);
+      let isWinArm64 = isWin && /\b(?:ARM64|AArch64)\b/i.test(ua);
       const cfBase = "https://dl.imclawd.tech/mydouyin/";
       let latestUrls = {
-        macDmg: cfBase + "mydouyin-0.2.57-arm64.dmg",
-        macIntel: cfBase + "mydouyin-0.2.57-amd64.dmg",
-        macTar: cfBase + "mydouyin-0.2.57-darwin-arm64.tar.gz",
-        winExe: cfBase + "mydouyin-setup-0.2.57-amd64.exe",
-        winArmExe: cfBase + "mydouyin-setup-0.2.57-arm64.exe",
-        winTar: cfBase + "mydouyin-0.2.57-windows-amd64.tar.gz",
-        winArmTar: cfBase + "mydouyin-0.2.57-windows-arm64.tar.gz",
+        macDmg: cfBase + "mydouyin-0.3.20-arm64.dmg",
+        macIntel: cfBase + "mydouyin-0.3.20-amd64.dmg",
+        macTar: cfBase + "mydouyin-0.3.20-darwin-arm64.tar.gz",
+        winExe: cfBase + "mydouyin-setup-0.3.20-amd64.exe",
+        winArmExe: cfBase + "mydouyin-setup-0.3.20-arm64.exe",
+        winTar: cfBase + "mydouyin-0.3.20-windows-amd64.tar.gz",
+        winArmTar: cfBase + "mydouyin-0.3.20-windows-arm64.tar.gz",
+        androidUniversal: cfBase + "mydouyin-tv-0.4.0-universal.apk",
+        androidArm64: cfBase + "mydouyin-tv-0.4.0-arm64-v8a.apk",
+        androidArmv7: cfBase + "mydouyin-tv-0.4.0-armeabi-v7a.apk",
+        androidApi22: cfBase + "mydouyin-tv-api22-0.4.0-universal.apk",
+        iosIpa: cfBase + "mydouyin-ios-0.4.0-unsigned.ipa",
         sha: cfBase + "SHA256SUMS"
       };
 
       function selectOSTab(os) {
+        if (!osOrder.includes(os)) return;
         document.querySelectorAll(".os-tab").forEach((t) => {
-          t.setAttribute("aria-selected", String(t.dataset.os === os));
+          const active = t.dataset.os === os;
+          t.setAttribute("aria-selected", String(active));
+          t.tabIndex = active ? 0 : -1;
+          if (active && t.scrollIntoView) {
+            try { t.scrollIntoView({ block: "nearest", inline: "nearest", container: "nearest" }); } catch (_) {}
+          }
         });
         document.querySelectorAll(".os-pane").forEach((p) => {
-          p.hidden = p.dataset.osPane !== os;
+          const active = p.dataset.osPane === os;
+          if (active) {
+            p.removeAttribute("hidden");
+            p.setAttribute("tabindex", "0");
+          } else {
+            p.setAttribute("hidden", "until-found");
+            p.removeAttribute("tabindex");
+          }
         });
       }
       document.querySelectorAll(".os-tab").forEach((t) => {
         t.addEventListener("click", () => selectOSTab(t.dataset.os));
+        t.addEventListener("keydown", (e) => {
+          if (e.key !== "ArrowRight" && e.key !== "ArrowLeft" && e.key !== "Home" && e.key !== "End") return;
+          e.preventDefault();
+          const idx = osOrder.indexOf(t.dataset.os);
+          const next = e.key === "Home" ? 0
+            : e.key === "End" ? osOrder.length - 1
+            : (idx + (e.key === "ArrowRight" ? 1 : -1) + osOrder.length) % osOrder.length;
+          const nextOS = osOrder[next];
+          selectOSTab(nextOS);
+          document.getElementById("ostab-" + nextOS)?.focus();
+        });
+      });
+      document.querySelectorAll(".os-pane").forEach((panel) => {
+        panel.addEventListener("beforematch", () => {
+          selectOSTab(panel.dataset.osPane);
+        });
       });
 
       function applyOSPrimaryCTA() {
         const d = i18n[currentLang];
         const pBtn = document.getElementById("primaryDl");
         const sBtn = document.getElementById("secondaryDl");
+        const mBtn = document.getElementById("mobileDl");
         const pTxt = document.getElementById("primaryDlText");
         const sTxt = document.getElementById("secondaryDlText");
-        if (isWin) {
+        const mTxt = document.getElementById("mobileDlText");
+        const ghost = document.querySelector(".hero-ctas .btn-ghost");
+        if (isAndroid) {
+          pBtn.href = latestUrls.androidUniversal; pTxt.textContent = d.dlAndroid;
+          sBtn.href = latestUrls.androidArm64; sTxt.textContent = d.dlAndroidArm64;
+          mBtn.href = latestUrls.iosIpa; mTxt.textContent = d.dlIos;
+          if (ghost) ghost.textContent = d.allInstallMobile;
+        } else if (isIOS) {
+          pBtn.href = latestUrls.iosIpa; pTxt.textContent = d.dlIos;
+          sBtn.href = latestUrls.androidUniversal; sTxt.textContent = d.dlAndroid;
+          mBtn.href = latestUrls.macDmg; mTxt.textContent = d.dlMac;
+          if (ghost) ghost.textContent = d.allInstallMobile;
+        } else if (isWin) {
           pBtn.href = isWinArm64 ? latestUrls.winArmExe : latestUrls.winExe;
           pTxt.textContent = isWinArm64 ? d.dlWinArm : d.dlWin;
           sBtn.href = latestUrls.macDmg; sTxt.textContent = d.dlMac;
+          mBtn.href = latestUrls.androidUniversal; mTxt.textContent = d.dlAndroid;
+          if (ghost) ghost.textContent = d.allInstall;
         } else {
           pBtn.href = latestUrls.macDmg; pTxt.textContent = d.dlMac;
           sBtn.href = latestUrls.winExe; sTxt.textContent = d.dlWin;
+          mBtn.href = latestUrls.androidUniversal; mTxt.textContent = d.dlAndroid;
+          if (ghost) ghost.textContent = d.allInstall;
         }
       }
 
@@ -3068,7 +3285,39 @@
           if (armExe) { latestUrls.winArmExe = cfUrl(armExe); document.getElementById("dlWinArmExe").href = cfUrl(armExe); document.getElementById("winArmExeFile").textContent = armExe.name; }
           if (wtar) { latestUrls.winTar = cfUrl(wtar); document.getElementById("dlWinTar").href = cfUrl(wtar); document.getElementById("winTarFile").textContent = wtar.name; }
           if (armWtar) { latestUrls.winArmTar = cfUrl(armWtar); document.getElementById("dlWinArmTar").href = cfUrl(armWtar); document.getElementById("winArmTarFile").textContent = armWtar.name; }
-          if (sha) { latestUrls.sha = cfUrl(sha); document.getElementById("dlSha1").href = cfUrl(sha); document.getElementById("dlSha2").href = cfUrl(sha); }
+          if (sha) { latestUrls.sha = cfUrl(sha); document.getElementById("dlSha1").href = cfUrl(sha); document.getElementById("dlSha2").href = cfUrl(sha); const sha3 = document.getElementById("dlSha3"); if (sha3) sha3.href = cfUrl(sha); }
+          applyOSPrimaryCTA();
+        })
+        .catch(() => {});
+
+      fetch("https://api.github.com/repos/margbug01/MyDouyin/releases/tags/mobile-latest")
+        .then((r) => (r.ok ? r.json() : null))
+        .then((rel) => {
+          if (!rel) return;
+          const assets = Array.isArray(rel.assets) ? rel.assets : [];
+          const find = (re) => assets.find((a) => re.test(a.name));
+          const uni = find(/^mydouyin-tv-[0-9.]+-universal\.apk$/i);
+          const arm64 = find(/^mydouyin-tv-[0-9.]+-arm64-v8a\.apk$/i);
+          const armv7 = find(/^mydouyin-tv-[0-9.]+-armeabi-v7a\.apk$/i);
+          const api22 = find(/^mydouyin-tv-api22-[0-9.]+-universal\.apk$/i);
+          const ipa = find(/^mydouyin-ios-[0-9.]+-unsigned\.ipa$/i);
+          const cfUrl = (asset) => cfBase + encodeURIComponent(asset.name);
+          const verMatch = (uni && uni.name.match(/mydouyin-tv-([0-9.]+)-/)) || (ipa && ipa.name.match(/mydouyin-ios-([0-9.]+)-/));
+          if (verMatch) {
+            document.getElementById("mobileReleaseTag").textContent = "mobile-v" + verMatch[1];
+          }
+          if (uni) {
+            latestUrls.androidUniversal = cfUrl(uni);
+            document.getElementById("dlAndroidUniversal").href = cfUrl(uni);
+            document.getElementById("andUniFile").textContent = uni.name;
+            const adbCmd = "adb install " + uni.name;
+            document.getElementById("adbCode").textContent = adbCmd;
+            document.getElementById("copyAdbBtn").dataset.copy = adbCmd;
+          }
+          if (arm64) { latestUrls.androidArm64 = cfUrl(arm64); document.getElementById("dlAndroidArm64").href = cfUrl(arm64); document.getElementById("andArm64File").textContent = arm64.name; }
+          if (armv7) { latestUrls.androidArmv7 = cfUrl(armv7); document.getElementById("dlAndroidArmv7").href = cfUrl(armv7); document.getElementById("andArmv7File").textContent = armv7.name; }
+          if (api22) { latestUrls.androidApi22 = cfUrl(api22); document.getElementById("dlAndroidApi22").href = cfUrl(api22); document.getElementById("andApi22File").textContent = api22.name; }
+          if (ipa) { latestUrls.iosIpa = cfUrl(ipa); document.getElementById("dlIosIpa").href = cfUrl(ipa); document.getElementById("iosIpaFile").textContent = ipa.name; }
           applyOSPrimaryCTA();
         })
         .catch(() => {});
@@ -3084,7 +3333,7 @@
       document.querySelectorAll(".reveal").forEach((el) => io.observe(el));
 
       syncThemeChrome();
-      selectOSTab(isWin ? "win" : "mac");
+      selectOSTab(isAndroid ? "android" : isIOS ? "ios" : isWin ? "win" : "mac");
       applyLang(currentLang);
       syncHashMode();
     })();

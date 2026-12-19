@@ -5,11 +5,15 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -36,16 +40,25 @@ type depotError struct {
 func (e *depotError) Error() string { return e.err.Error() }
 func (e *depotError) Unwrap() error { return e.err }
 
-// LoadConfig fetches a TVBox subscription (remote URL or local file), decodes
-// the FongMi-compatible wrappers, and resolves multi-repo depots.
+type configLoader struct {
+	*Client
+	anonymous bool
+}
+
+// LoadConfig retains the anonymous source client's HTTP fallback for legacy
+// configurations. Saved subscriptions use LoadSubscription instead.
 func (c *Client) LoadConfig(ctx context.Context, subURL string, depotURL string) (*LoadedConfig, error) {
-	return c.LoadSubscription(ctx, Subscription{URL: subURL}, depotURL)
+	return configLoader{Client: c, anonymous: true}.load(ctx, Subscription{URL: subURL}, depotURL)
 }
 
 // LoadSubscription fetches sub (applying sub.UserAgent when set to both the
 // config request and any live sources it produces), decodes FongMi wrappers,
 // and resolves multi-repo depots.
 func (c *Client) LoadSubscription(ctx context.Context, sub Subscription, depotURL string) (*LoadedConfig, error) {
+	return configLoader{Client: c}.load(ctx, sub, depotURL)
+}
+
+func (c configLoader) load(ctx context.Context, sub Subscription, depotURL string) (*LoadedConfig, error) {
 	subURL := strings.TrimSpace(sub.URL)
 	if subURL == "" {
 		return nil, ErrEmptySubscription
@@ -57,6 +70,37 @@ func (c *Client) LoadSubscription(ctx context.Context, sub Subscription, depotUR
 	return c.useConfig(c.loadConfig(ctx, subURL, strings.TrimSpace(depotURL), strings.TrimSpace(sub.UserAgent), 0, allowLocal))
 }
 
+// SubscriptionErrorMessage describes a failed load without repeating a URL,
+// a nested depot address or any server-controlled error text.
+func SubscriptionErrorMessage(err error) string {
+	var host x509.HostnameError
+	var invalid x509.CertificateInvalidError
+	var cert *tls.CertificateVerificationError
+	var dns *net.DNSError
+	var network net.Error
+	var syntax *json.SyntaxError
+	switch {
+	case errors.As(err, &host):
+		return "订阅域名与 HTTPS 证书不匹配。请检查地址，或更换可用的加速镜像或原始链接。"
+	case errors.As(err, &invalid) && invalid.Reason == x509.Expired:
+		return "订阅站点的 HTTPS 证书已过期或尚未生效。请检查设备时间，或更换订阅链接。"
+	case errors.As(err, &cert):
+		return "无法验证订阅站点的 HTTPS 证书。请检查网络或更换可信的订阅链接。"
+	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &network) && network.Timeout():
+		return "连接订阅站点超时。请检查网络或代理设置后重试。"
+	case errors.As(err, &dns):
+		return "无法解析订阅域名。请检查地址和网络设置后重试。"
+	case errors.As(err, &network):
+		return "无法连接订阅站点。请检查地址、网络或代理设置后重试。"
+	case HTTPStatus(err) != 0:
+		return fmt.Sprintf("订阅站点返回 HTTP %d。请检查链接是否有效或更换镜像。", HTTPStatus(err))
+	case errors.As(err, &syntax):
+		return "订阅 JSON 格式有误。请检查链接是否指向有效的 TVBox 配置。"
+	default:
+		return "无法读取订阅。请检查订阅地址和配置内容后重试。"
+	}
+}
+
 // ParseTextConfig parses pasted config text: a TVBox JSON config, a JSON array
 // of sites, an M3U/TXT live playlist, or "名称|接口地址" lines.
 func (c *Client) ParseTextConfig(ctx context.Context, rawText string) (*LoadedConfig, error) {
@@ -64,7 +108,7 @@ func (c *Client) ParseTextConfig(ctx context.Context, rawText string) (*LoadedCo
 	if text == "" {
 		return nil, ErrEmptySubscription
 	}
-	return c.useConfig(c.parseConfig(ctx, text, "", "", "", "", 0, false))
+	return c.useConfig(configLoader{Client: c}.parseConfig(ctx, text, "", "", "", "", 0, false))
 }
 
 // useConfig makes cfg's parse rules the ones Play uses.
@@ -78,7 +122,7 @@ func (c *Client) useConfig(cfg *LoadedConfig, err error) (*LoadedConfig, error) 
 	return cfg, nil
 }
 
-func (c *Client) loadConfig(ctx context.Context, subURL, depotURL, customUA string, depth int, allowLocal bool) (*LoadedConfig, error) {
+func (c configLoader) loadConfig(ctx context.Context, subURL, depotURL, customUA string, depth int, allowLocal bool) (*LoadedConfig, error) {
 	if !isHTTP(subURL) {
 		return c.loadConfigWithHeaders(ctx, subURL, depotURL, customUA, depth, allowLocal, nil)
 	}
@@ -93,14 +137,24 @@ func (c *Client) loadConfig(ctx context.Context, subURL, depotURL, customUA stri
 		return cfg, err
 	}
 	var de *depotError
-	if errors.As(err, &de) {
+	var cert *tls.CertificateVerificationError
+	if errors.As(err, &de) || errors.As(err, &cert) {
 		return nil, err
 	}
 	return c.loadConfigWithHeaders(ctx, subURL, depotURL, customUA, depth, allowLocal, nil)
 }
 
-func (c *Client) loadConfigWithHeaders(ctx context.Context, subURL, depotURL, customUA string, depth int, allowLocal bool, headers map[string]string) (*LoadedConfig, error) {
-	body, finalURL, err := c.fetchSource(ctx, subURL, headers, maxConfigBytes, allowLocal)
+func (c configLoader) loadConfigWithHeaders(ctx context.Context, subURL, depotURL, customUA string, depth int, allowLocal bool, headers map[string]string) (*LoadedConfig, error) {
+	var body []byte
+	var finalURL string
+	var err error
+	if !c.anonymous && isHTTP(subURL) {
+		// Subscription paths and queries may carry credentials. Never use a
+		// site's cached HTTP preference, downgrade retry or insecure redirect.
+		body, finalURL, err = c.sendNoDowngrade(ctx, http.MethodGet, subURL, nil, "", headers, c.ua, maxConfigBytes)
+	} else {
+		body, finalURL, err = c.fetchSource(ctx, subURL, headers, maxConfigBytes, allowLocal)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -138,7 +192,7 @@ func fixRelativeRefs(base, data string) string {
 
 // parseConfig parses decoded config text fetched from finalURL (empty for
 // pasted text, where relative references stay as written).
-func (c *Client) parseConfig(ctx context.Context, text, subURL, finalURL, depotURL, customUA string, depth int, allowLocal bool) (*LoadedConfig, error) {
+func (c configLoader) parseConfig(ctx context.Context, text, subURL, finalURL, depotURL, customUA string, depth int, allowLocal bool) (*LoadedConfig, error) {
 	var defaultLiveHeaders map[string]string
 	if customUA != "" {
 		defaultLiveHeaders = map[string]string{"User-Agent": customUA}
@@ -242,6 +296,9 @@ func (c *Client) parseConfig(ctx context.Context, text, subURL, finalURL, depotU
 		t := SiteType(rs.Type.v)
 		if t == SiteSpider && !spiders {
 			cfg.Diag.SkippedType3++
+			if rs.Hide.v != 1 && DexSpider(string(rs.API), firstNonEmpty(string(rs.Jar), string(rc.Spider))) {
+				cfg.Diag.SkippedDex++
+			}
 			if len(cfg.Diag.SkippedNames) < maxSkipNames {
 				cfg.Diag.SkippedNames = append(cfg.Diag.SkippedNames, firstNonEmpty(string(rs.Name), string(rs.Key)))
 			}

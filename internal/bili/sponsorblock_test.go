@@ -62,6 +62,51 @@ func TestSponsorClientQueriesByPrefixOnce(t *testing.T) {
 	}
 }
 
+// #926: a protocol 404, JSON or plain, is a video with no segments; a web
+// page's 404 (bsbsb.top since it shut down), a mangled answer or a 500 is no
+// server, and a hung server gives up with the caller, never holding it.
+func TestSponsorClientSegmentsResilience(t *testing.T) {
+	t.Parallel()
+	const bvid = "BV1bY4y1v7Mb"
+	reply := func(status int, ctype, body string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", ctype)
+			w.WriteHeader(status)
+			io.WriteString(w, body)
+		}))
+	}
+	for _, tc := range []struct {
+		name    string
+		srv     *httptest.Server
+		wantErr bool
+	}{
+		{"404 json", reply(404, "application/json; charset=utf-8", "[]"), false},
+		{"404 plain", reply(404, "text/plain; charset=utf-8", "Not Found"), false},
+		{"404 html", reply(404, "text/html", "<html><center><h1>404 Not Found</h1></center>nginx</html>"), true},
+		{"malformed", reply(200, "application/json", `[{"videoID":`), true},
+		{"500", reply(500, "text/plain", "oops"), true},
+	} {
+		c := &SponsorClient{HTTP: tc.srv.Client()}
+		segs, err := c.Segments(context.Background(), tc.srv.URL, bvid)
+		cerr := c.Check(context.Background(), tc.srv.URL)
+		tc.srv.Close()
+		if len(segs) != 0 || (err != nil) != tc.wantErr || (cerr != nil) != tc.wantErr {
+			t.Errorf("%s: segments %v, %v; 测试连接 %v", tc.name, segs, err, cerr)
+		}
+	}
+
+	block := make(chan struct{})
+	slow := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-block }))
+	defer slow.Close()
+	defer close(block)
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if _, err := (&SponsorClient{HTTP: slow.Client()}).Segments(ctx, slow.URL, bvid); err == nil || time.Since(start) > time.Second {
+		t.Fatalf("a hung server: %v after %v", err, time.Since(start))
+	}
+}
+
 // 测试连接 passes on a server with nothing for the prefix (404) and fails on
 // a web page.
 func TestSponsorClientCheck(t *testing.T) {

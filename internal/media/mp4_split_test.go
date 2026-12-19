@@ -66,6 +66,95 @@ func TestMP4SplitStartsOnPreflightConnection(t *testing.T) {
 	}
 }
 
+func TestSlowMP4PlaysMuxedOverOneContinuousResponse(t *testing.T) {
+	t.Run("cold", func(t *testing.T) { testSlowMP4(t, false) })
+	t.Run("preloaded fallback", func(t *testing.T) { testSlowMP4(t, true) })
+}
+
+func testSlowMP4(t *testing.T, warm bool) {
+	old := splitAudioSupported
+	splitAudioSupported = true
+	t.Cleanup(func() { splitAudioSupported = old })
+	data, _ := mp4SplitFixture("mp4a", false, 3<<20)
+	var hits, sent atomic.Int64
+	closed := make(chan struct{})
+	const chunk = 16 << 10
+	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/expired" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		hit := hits.Add(1)
+		if warm && hit == 1 && r.Header.Get("Range") != fmt.Sprintf("bytes=0-%d", vodHeadCacheSize-1) {
+			t.Errorf("unbounded preload %q", r.Header.Get("Range"))
+		}
+		if (!warm && hit == 1) || (warm && hit == 2) {
+			defer close(closed)
+		}
+		start, end, _, _ := parseSingleByteRange(r.Header.Get("Range"), int64(len(data)))
+		w.Header().Set("Content-Type", "video/mp4")
+		w.Header().Set("Content-Length", fmt.Sprint(end-start+1))
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(data)))
+		w.WriteHeader(http.StatusPartialContent)
+		for pos := start; pos <= end; pos += chunk {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(chunk * time.Second / (150 << 10)):
+			}
+			n, err := w.Write(data[pos:min(pos+chunk, end+1)])
+			sent.Add(int64(n))
+			if err != nil {
+				return
+			}
+			w.(http.Flusher).Flush()
+		}
+	}))
+	defer cdn.Close()
+	proxy := &streamProxy{routes: make(map[string]*proxyRoute), client: cdn.Client()}
+	source, opts, wantHits := cdn.URL+"/stream.mp4", StreamOptions{SplitMP4Audio: true}, int64(1)
+	if warm {
+		opts.FallbackSources = []string{source}
+		source, opts, wantHits = cdn.URL+"/expired", opts.forPreload(), 2
+	}
+	pu, release, err := proxy.registerOptions(t.Context(), source, opts, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	route := proxy.routeOf(pu)
+	if route.mp4 != nil {
+		t.Error("started separate audio despite a block taking longer than the audio stall budget")
+	}
+	live := &Live{route: route}
+	if live.CanPreload(time.Second, 100*time.Second) {
+		t.Error("next video started with less than a head buffered")
+	}
+	if got := readMP4ProxyRange(t, pu, 0, chunk-1); !bytes.Equal(got, data[:chunk]) || hits.Load() != 1 {
+		t.Fatal("cached prefix was not reused")
+	}
+	for i := 0; i < 3; i++ {
+		pos := vodHeadCacheSize + i*chunk
+		if got := readMP4ProxyRange(t, pu, pos, pos+chunk-1); !bytes.Equal(got, data[pos:pos+chunk]) {
+			t.Fatal("wrong media bytes")
+		}
+	}
+	if !live.CanPreload(time.Second, 100*time.Second) {
+		t.Error("did not allow preload after buffer filled")
+	}
+	release()
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("old stream still downloading after release")
+	}
+	n, _ := route.progress()
+	t.Logf("CDN requests=%d sent=%d consumed=%d", hits.Load(), sent.Load(), n)
+	if hits.Load() != wantHits || n != vodHeadCacheSize+3*chunk {
+		t.Error("sequential reads reopened the CDN response or miscounted progress")
+	}
+}
+
 func TestMP4SplitSharesRanges(t *testing.T) {
 	data, soundType := mp4SplitFixture("mp4a", false, 2*(mp4SplitBlock+vodHeadCacheSize))
 	var chunks atomic.Int32
@@ -107,28 +196,39 @@ func TestMP4SplitSharesRanges(t *testing.T) {
 }
 
 func TestMP4SplitWithMovieIndexBeyondPreflight(t *testing.T) {
-	data, soundType := mp4SplitFixture("mp4a", false, 2*vodHeadCacheSize)
-	padding := buildMP4Box("free", make([]byte, vodHeadCacheSize+4096))
-	data = bytes.Join([][]byte{data[:soundType-4], padding, data[soundType-4:]}, nil)
-	moov := data[binary.BigEndian.Uint32(data):]
-	binary.BigEndian.PutUint32(moov, binary.BigEndian.Uint32(moov)+uint32(len(padding)))
-	soundType += len(padding)
-	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.ServeContent(w, r, "stream.mp4", time.Time{}, bytes.NewReader(data))
-	}))
-	t.Cleanup(cdn.Close)
-	proxyURL, route := openMP4SplitTestRoute(t, cdn)
-	route.dropHeadRest()
-	route.mp4.active.Store(true)
-	base := strings.TrimSuffix(proxyURL, "stream.mp4")
-	video := get(t, base+mp4SplitVideo)
-	wantVideo := bytes.Clone(data)
-	copy(wantVideo[soundType:], "free")
-	if !bytes.Equal(video, wantVideo) {
-		t.Fatal("video response did not remove only the audio track from the extended moov")
-	}
-	if audio := get(t, base+mp4SplitAudio); !bytes.Equal(audio, data) {
-		t.Fatal("audio response changed the original MP4")
+	for _, tc := range []struct {
+		name string
+		moov int
+	}{
+		{"past the preflight head", vodHeadCacheSize + 4096},
+		// Douyin's index grows about 48 KB a minute: an hour is 3 MB (#943).
+		{"an hour-long Douyin video", 3 << 20},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data, soundType := mp4SplitFixture("mp4a", false, 2*vodHeadCacheSize)
+			padding := buildMP4Box("free", make([]byte, tc.moov))
+			data = bytes.Join([][]byte{data[:soundType-4], padding, data[soundType-4:]}, nil)
+			moov := data[binary.BigEndian.Uint32(data):]
+			binary.BigEndian.PutUint32(moov, binary.BigEndian.Uint32(moov)+uint32(len(padding)))
+			soundType += len(padding)
+			cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.ServeContent(w, r, "stream.mp4", time.Time{}, bytes.NewReader(data))
+			}))
+			t.Cleanup(cdn.Close)
+			proxyURL, route := openMP4SplitTestRoute(t, cdn)
+			route.dropHeadRest()
+			route.mp4.active.Store(true)
+			base := strings.TrimSuffix(proxyURL, "stream.mp4")
+			video := get(t, base+mp4SplitVideo)
+			wantVideo := bytes.Clone(data)
+			copy(wantVideo[soundType:], "free")
+			if !bytes.Equal(video, wantVideo) {
+				t.Fatal("video response did not remove only the audio track from the extended moov")
+			}
+			if audio := get(t, base+mp4SplitAudio); !bytes.Equal(audio, data) {
+				t.Fatal("audio response changed the original MP4")
+			}
+		})
 	}
 }
 

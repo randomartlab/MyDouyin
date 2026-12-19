@@ -2,7 +2,6 @@ package app
 
 import (
 	"encoding/json"
-	"log"
 	"os"
 	"path/filepath"
 
@@ -79,9 +78,7 @@ func (a *app) saveNoticeSeen() {
 		}
 	}
 	b, _ := json.Marshal(a.noticeSeen)
-	if err := writeFileAtomic(filepath.Dir(file), file, b); err != nil {
-		log.Printf("douyin: notice seen not kept: %v", err)
-	}
+	a.saveInBackground(file, "notice seen", b)
 }
 
 func (a *app) markNoticesSeen(accountID string, rawUnread int, ns []dy.Notice) {
@@ -184,4 +181,17 @@ func countNewerNotices(ns []dy.Notice, lastTime int64, lastID string) int {
 		}
 	}
 	return nNew
+}
+
+// unreadBesidesLikes is unread less the likes among top's newest unread,
+// for 点赞不计入通知红点 (#766). Unread ones past top, which the count has
+// but the page does not, still count.
+func unreadBesidesLikes(top []dy.Notice, unread int) int {
+	n := unread
+	for _, x := range top[:min(unread, len(top))] {
+		if x.Kind == dy.NoticeLike {
+			n--
+		}
+	}
+	return n
 }

@@ -1,5 +1,6 @@
 package dev.margbug.mydouyin.tv.ui
 
+import android.app.TimePickerDialog
 import android.os.SystemClock
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -18,6 +19,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -31,10 +33,13 @@ import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
+import dev.margbug.mydouyin.tv.ui.designsystem.PhoneChip
+import dev.margbug.mydouyin.tv.ui.phone.PhoneSleepTimerSheet
 import dev.margbug.mydouyin.tv.ui.theme.LocalAccent
 import dev.margbug.mydouyin.tv.ui.theme.TvColors
 import kotlinx.coroutines.CoroutineScope
@@ -63,10 +68,11 @@ sealed interface SleepTimerState {
     data object EndOfEpisode : SleepTimerState
     data class Countdown(val preset: SleepTimerPreset, val remainingSeconds: Int) : SleepTimerState
     data object Expired : SleepTimerState
+    data class Exiting(val seconds: Int) : SleepTimerState
 
     val activePreset: SleepTimerPreset
         get() = when (this) {
-            Off, Expired -> SleepTimerPreset.OFF
+            Off, Expired, is Exiting -> SleepTimerPreset.OFF
             EndOfEpisode -> SleepTimerPreset.END_OF_EPISODE
             is Countdown -> preset
         }
@@ -78,7 +84,7 @@ sealed interface SleepTimerState {
         get() = this is EndOfEpisode || this is Countdown
 
     val isExpired: Boolean
-        get() = this is Expired
+        get() = this is Expired || this is Exiting
 }
 
 /**
@@ -89,6 +95,8 @@ class SleepTimerController(
     private val scope: CoroutineScope,
     private val nowMs: () -> Long = SystemClock::elapsedRealtime,
     private val onExpired: () -> Unit,
+    private val autoExit: () -> Boolean = { false },
+    private val onExit: () -> Unit = {},
 ) {
     var state by mutableStateOf<SleepTimerState>(SleepTimerState.Off)
         private set
@@ -103,23 +111,7 @@ class SleepTimerController(
             preset == SleepTimerPreset.OFF -> state = SleepTimerState.Off
             preset == SleepTimerPreset.END_OF_EPISODE -> state = SleepTimerState.EndOfEpisode
             minutes != null -> {
-                val totalSec = minutes * 60
-                val deadlineMs = nowMs() + totalSec * 1_000L
-                state = SleepTimerState.Countdown(preset, totalSec)
-                tickerJob = scope.launch {
-                    while (true) {
-                        val leftMs = deadlineMs - nowMs()
-                        if (leftMs <= 0L) {
-                            expire()
-                            break
-                        }
-                        val leftSec = ((leftMs + 999L) / 1_000L).toInt()
-                        state = SleepTimerState.Countdown(preset, leftSec)
-                        val nextBoundaryMs = (leftSec - 1) * 1_000L
-                        val waitMs = (leftMs - nextBoundaryMs).coerceIn(1L, 1_000L)
-                        delay(waitMs)
-                    }
-                }
+                countdown(minutes * 60, { SleepTimerState.Countdown(preset, it) }, ::expire)
             }
         }
     }
@@ -135,8 +127,20 @@ class SleepTimerController(
     }
 
     fun dismissExpired() {
-        if (state == SleepTimerState.Expired) {
-            state = SleepTimerState.Off
+        if (state.isExpired) clear()
+    }
+
+    private fun countdown(seconds: Int, display: (Int) -> SleepTimerState, done: () -> Unit) {
+        val deadline = nowMs() + seconds * 1000L
+        state = display(seconds)
+        tickerJob = scope.launch {
+            while (true) {
+                val left = deadline - nowMs()
+                if (left <= 0) break
+                state = display(((left + 999) / 1000).toInt())
+                delay((left - 1) % 1000 + 1)
+            }
+            done()
         }
     }
 
@@ -146,26 +150,32 @@ class SleepTimerController(
         state = SleepTimerState.Off
     }
 
-    private fun expire() {
+    internal fun expire() {
+        if (state.isExpired) return
         tickerJob?.cancel()
         tickerJob = null
-        state = SleepTimerState.Expired
+        if (autoExit()) countdown(15, SleepTimerState::Exiting, onExit)
+        else state = SleepTimerState.Expired
         onExpired()
     }
 }
 
 /** Compact label for player overlay controls and drawer tabs. */
 internal fun sleepTimerButtonLabel(state: SleepTimerState): String = when (state) {
-    SleepTimerState.Off, SleepTimerState.Expired -> "定时"
+    SleepTimerState.Off, SleepTimerState.Expired, is SleepTimerState.Exiting -> "定时"
     SleepTimerState.EndOfEpisode -> "定时 · 播完本集"
     is SleepTimerState.Countdown -> "定时 · ${formatTime(state.remainingSeconds.toLong())}"
 }
 
 /** Descriptive status shown in Settings. */
-internal fun sleepTimerSettingsSummary(state: SleepTimerState): String = when (state) {
-    SleepTimerState.Off, SleepTimerState.Expired -> "已关闭"
-    SleepTimerState.EndOfEpisode -> "播完本集后暂停"
-    is SleepTimerState.Countdown -> "剩余 ${formatTime(state.remainingSeconds.toLong())}"
+internal fun sleepTimerSettingsSummary(state: SleepTimerState, settings: SleepSettings = SleepSettings()): String {
+    val daily = if (settings.daily) "每天 ${settings.timeLabel}" else ""
+    if (!state.isActive) return daily.ifEmpty { "已关闭" }
+    val single = when (state) {
+        is SleepTimerState.Countdown -> "剩余 ${formatTime(state.remainingSeconds.toLong())}"
+        else -> if (settings.autoExit) "播完本集后退出" else "播完本集后暂停"
+    }
+    return if (settings.daily) "$single · $daily" else single
 }
 
 /** Confirmation toast shown when the user picks a preset. */
@@ -175,20 +185,62 @@ internal fun sleepTimerSelectedToast(preset: SleepTimerPreset): String = when (p
     else -> "已设置：${preset.label}后暂停播放"
 }
 
-/** Once the sleep timer expires, release FLAG_KEEP_SCREEN_ON so the display can turn off naturally. */
+/** Keep the cancellation prompt visible. Release the screen only for the indefinite pause. */
 internal fun shouldKeepScreenOn(state: SleepTimerState): Boolean = state != SleepTimerState.Expired
+
+internal val SleepSettings.description: String
+    get() = if (autoExit) "到点暂停播放，15 秒内可取消退出" else "到时间后自动暂停播放，屏幕将按系统设定熄灭"
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun SleepOptions(vm: AppViewModel) {
+    val settings = vm.sleepSettings
+    val tv = LocalIsTv.current
+    var picking by remember { mutableStateOf(false) }
+    @Composable
+    fun Option(label: String, enabled: Boolean, toggle: () -> Unit) {
+        val text = "$label · ${if (enabled) "开" else "关"}"
+        if (tv) PillButton(text, toggle, selected = enabled)
+        else PhoneChip(text, enabled, toggle)
+    }
+    Option("到点自动退出应用", settings.autoExit) {
+        vm.updateSleepSettings(settings.copy(autoExit = !settings.autoExit))
+    }
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Option("每日固定时间", settings.daily) {
+            vm.updateSleepSettings(settings.copy(daily = !settings.daily))
+        }
+        if (tv) PillButton(settings.timeLabel, { picking = true })
+        else PhoneChip(settings.timeLabel, false, { picking = true })
+    }
+    if (picking) {
+        val context = LocalContext.current
+        DisposableEffect(context) {
+            // The spinner supports D-pad input on TVs without a touchscreen.
+            val dialog = TimePickerDialog(
+                context, if (tv) android.R.style.Theme_Holo_Dialog else 0,
+                { _, hour, minute -> vm.updateSleepSettings(settings.copy(minuteOfDay = hour * 60 + minute)) },
+                settings.minuteOfDay / 60, settings.minuteOfDay % 60, true,
+            )
+            dialog.setOnDismissListener { picking = false }
+            dialog.show()
+            onDispose { dialog.dismiss() }
+        }
+    }
+}
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun SleepTimerModal(vm: AppViewModel) {
     val isTv = LocalIsTv.current
+    if (!isTv) return PhoneSleepTimerSheet(vm)
     val state = vm.sleepTimer.state
     val currentPreset = state.activePreset
     val requesters = remember { SleepTimerPreset.entries.associateWith { FocusRequester() } }
     val targetFocus = requesters[currentPreset] ?: requesters.getValue(SleepTimerPreset.OFF)
     val subtitle = when (state) {
-        SleepTimerState.Off, SleepTimerState.Expired -> "到时间后自动暂停播放，屏幕将按系统设定熄灭"
-        SleepTimerState.EndOfEpisode -> "当前已开启：播完本集后暂停"
+        SleepTimerState.Off, SleepTimerState.Expired, is SleepTimerState.Exiting -> vm.sleepSettings.description
+        SleepTimerState.EndOfEpisode -> sleepTimerSettingsSummary(state, vm.sleepSettings)
         is SleepTimerState.Countdown -> "当前剩余：${formatTime(state.remainingSeconds.toLong())}"
     }
     OverlayFrame(TvColors.scrim, vm::closeModal) {
@@ -226,6 +278,7 @@ internal fun SleepTimerModal(vm: AppViewModel) {
                     )
                 }
             }
+            SleepOptions(vm)
             PillButton("返回", vm::closeModal)
         }
     }
@@ -243,6 +296,7 @@ internal fun SleepTimerModal(vm: AppViewModel) {
  */
 @Composable
 internal fun SleepExpiredOverlay(
+    seconds: Int?,
     onContinue: () -> Unit,
     onExit: () -> Unit,
 ) {
@@ -261,13 +315,13 @@ internal fun SleepExpiredOverlay(
         ) {
             Text("定时关闭", style = MaterialTheme.typography.labelLarge, color = TvColors.textDim)
             Text(
-                "定时关闭时间已到，已暂停播放",
+                if (seconds != null) "将在 $seconds 秒后自动退出应用" else "定时关闭时间已到，已暂停播放",
                 style = if (isTv) MaterialTheme.typography.headlineSmall else MaterialTheme.typography.titleLarge,
                 color = Color(0xFFD8D8DE),
                 textAlign = TextAlign.Center,
             )
             Text(
-                "屏幕将按系统设定自动熄灭",
+                if (seconds != null) "已暂停播放" else "屏幕将按系统设定自动熄灭",
                 style = MaterialTheme.typography.bodySmall,
                 color = TvColors.textFaint,
                 textAlign = TextAlign.Center,
@@ -278,7 +332,7 @@ internal fun SleepExpiredOverlay(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 PillButton(
-                    text = "继续观看",
+                    text = if (seconds != null) "取消本次退出" else "继续观看",
                     onClick = onContinue,
                     modifier = if (isTv) {
                         Modifier
@@ -295,7 +349,7 @@ internal fun SleepExpiredOverlay(
                     selected = true,
                 )
                 PillButton(
-                    text = "退出应用",
+                    text = if (seconds != null) "立即退出" else "退出应用",
                     onClick = onExit,
                     modifier = if (isTv) {
                         Modifier

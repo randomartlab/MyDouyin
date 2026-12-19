@@ -86,15 +86,11 @@ func TestHGHandoffOpensTheEpisodeInMpv(t *testing.T) {
 	if !tt.HasText("外部播放器") {
 		t.Fatalf("设置 → 播放与弹幕 has no 外部播放器: %q", tt.Texts())
 	}
-	if err := tt.Click("外部播放器高级选项（4K 超分 / 插帧）"); err != nil {
-		t.Fatalf("expand external player advanced: %v; %q", err, tt.Texts())
-	}
+	clickScrolled(t, tt, "外部播放器高级选项（4K 超分 / 插帧）")
 	tt.Frame()
 	shot(t, tt, "ext-settings.png")
 	rtx := extPresets(runtime.GOOS)[0]
-	if err := tt.Click("填入"); err != nil {
-		t.Fatalf("no preset to fill in: %v; %q", err, tt.Texts())
-	}
+	clickScrolled(t, tt, "填入")
 	tt.Frame()
 	if a.ext.args != rtx.args || a.current().ExtPlayerArgs != rtx.args {
 		t.Fatalf("启动参数 %q, kept %q; want %q", a.ext.args, a.current().ExtPlayerArgs, rtx.args)
@@ -539,9 +535,11 @@ func TestYTHandoffHandsTheStreamItPlays(t *testing.T) {
 
 			got := h.click(t, a, tt, 1)
 			if live {
+				// A broadcast goes over SABR too: its web HLS manifest's segments answer 403.
 				wantMpv(t, got.args, "", "Go 1.27 talk", "http://127.0.0.1:5000/s/tok0/stream.m3u8")
-				if got.src != "https://manifest.googlevideo.com/live.m3u8" || got.vod || got.opts.SABR != nil {
-					t.Fatalf("handed over %q vod=%v", got.src, got.vod)
+				s := got.opts.SABR
+				if got.src != "" || got.vod || s == nil || !s.Live || !strings.Contains(s.StreamingURL, "n=solvedN") || string(s.PoToken) != "po-token" {
+					t.Fatalf("handed over %q vod=%v SABR %+v", got.src, got.vod, s)
 				}
 			} else {
 				wantMpv(t, got.args, "40", "Go 1.27 talk", "http://127.0.0.1:5000/s/tok0/stream.m3u8")
@@ -614,9 +612,7 @@ func TestExtPlayerClearDropsTheProgramPickedByHand(t *testing.T) {
 	if !tt.HasText("mpvnet（自选）") || a.saved.ExtPlayerPath != bin {
 		t.Fatalf("picked program not shown or kept (%q): %q", a.saved.ExtPlayerPath, tt.Texts())
 	}
-	if err := tt.Click("清空"); err != nil {
-		t.Fatalf("清空: %v; %q", err, tt.Texts())
-	}
+	clickScrolled(t, tt, "清空")
 	tt.Frame()
 	shot(t, tt, "ext-cleared.png")
 	if tt.HasText("mpvnet（自选）") || tt.HasText("清空") {
@@ -666,6 +662,13 @@ func extFits(t *testing.T, tt *ui.Tester, timed bool) {
 		}
 		ext, ok := tt.Access("用 mpv 打开")
 		shown := ok && ext.Bounds.W > 0
+		if _, more := tt.Find("更多播放选项"); more && !shown {
+			openBarMore(t, tt)
+			ext, ok = tt.Access("用 mpv 打开")
+			shown = ok && ext.Bounds.W > 0
+			tt.Key(0, ui.KeyEscape)
+			tt.Frame()
+		}
 		if i == 0 && !shown {
 			t.Fatalf("外部播放 is not on the bar at %d wide: %q", w, tt.Texts())
 		}
@@ -769,19 +772,10 @@ func TestExtEnhanceSettingsPersistenceAndMpvArgs(t *testing.T) {
 
 	a.openSettings(settingsWatch)
 	tt.Frame()
-	if err := tt.Click("外部播放器高级选项（4K 超分 / 插帧）"); err != nil {
-		t.Fatalf("expand ext-adv: %v", err)
-	}
+	clickScrolled(t, tt, "外部播放器高级选项（4K 超分 / 插帧）")
 	tt.Frame()
-	// Scroll the settings body down enough to bring the three TV enhancement rows into view.
-	for range 3 {
-		tt.Scroll(640, 420, 0, 100)
-		tt.Frame()
-	}
 	for _, label := range []string{"画质超分", "清晰增强", "120 帧"} {
-		if err := tt.Click(label); err != nil {
-			t.Fatalf("click %q: %v; texts=%q", label, err, tt.Texts())
-		}
+		clickScrolled(t, tt, label)
 		tt.Frame()
 	}
 	want := extEnhance{Upscale: "hq", Picture: "vivid", Interp: "120"}
@@ -825,6 +819,7 @@ func TestDouyinHandoffVODLocalLiveAndAlbum(t *testing.T) {
 		tt.Frame()
 		tt.Frame()
 		extFits(t, tt, true)
+		openBarMore(t, tt)
 
 		got := h.click(t, a, tt, 1)
 		if got.src != "https://cdn.douyin.example/v1080.mp4" || !got.vod {

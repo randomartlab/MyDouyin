@@ -26,9 +26,8 @@ const (
 	albumSegmentMax = 20               // up to this many pictures the progress is a bar each; more, one scrubber and a count
 	albumMusicWait  = 8 * time.Second
 
-	// The pictures, up to 3000 px, keep a cache of their own: one 2400 px
-	// picture decodes to 12–23 MB, which in a.img's 12 MB budget would evict
-	// every cover each frame.
+	// A 2400 px picture decodes to 12–23 MB. Keep albums in their own
+	// cache so paging through them doesn't evict the feed's covers.
 	photoEdge   = 2400
 	photoKeep   = 6
 	photoBudget = 96 << 20
@@ -290,10 +289,28 @@ func (a *app) showPhoto(s *slot, i int) {
 	s.clock.show((i%len(ps)+len(ps))%len(ps), a.clockNow())
 }
 
-// stepPhoto shows s's next picture (d 1) or the last (-1), round the ends.
+// stepPhoto shows s's next picture (d 1) or the last (-1), round the ends,
+// and says so going round: 沉浸播放 hides the count that would tell (#992).
 func (a *app) stepPhoto(s *slot, d int) {
 	_, i := s.photoAt()
+	if n := len(s.photos()); n > 1 {
+		switch {
+		case i+d >= n:
+			a.toast = "已回到第一张"
+		case i+d < 0:
+			a.toast = "已回到最后一张"
+		}
+	}
 	a.showPhoto(s, i+d)
+}
+
+// rewindAlbum has s, a 图文 post put away on its last picture, start again
+// from its first: back on it, the last one's dwell would be over at once and
+// 连播 would go straight on again, as it did after a swipe away (#806, #992).
+func (s *slot) rewindAlbum(now time.Time) {
+	if n := len(s.photos()); n > 0 && s.clock.idx >= n-1 {
+		s.clock.show(0, now)
+	}
 }
 
 // tickAlbum moves s's slideshow on as now finds it and returns how long

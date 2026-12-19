@@ -1,11 +1,45 @@
 package dy
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"log"
+	"os"
 	"strings"
 	"testing"
 )
+
+// #864: every unconfirmed send tells the user the same thing, and the log says
+// which part never answered, without the comment or the reply.
+func TestSendLiveCommentLogsWhyItIsUnconfirmed(t *testing.T) {
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	room := Live{RoomID: "7709459422975970086", WebRID: "615189692839"}
+	for _, tc := range []struct {
+		value any
+		err   error
+		want  string
+	}{
+		{nil, errors.New("页面正在跳转刷新"), "page: 页面正在跳转刷新"},
+		{"<html>", nil, "page answered 6 bytes that are not JSON"},
+		{`{}`, nil, "no answer to room/chat"},
+		{`{"http":403,"body":"secret-reply"}`, nil, "room/chat HTTP 403, 12 bytes, status_code present false"},
+		{`{"http":200,"body":"{\"data\":{}}"}`, nil, "room/chat HTTP 200, 11 bytes, status_code present false"},
+	} {
+		logged.Reset()
+		_, err := SendLiveComment(t.Context(), func(context.Context, string) (any, error) { return tc.value, tc.err }, room, "hidden-draft")
+		if err == nil || err.Error() != "没收到抖音的发送确认，请先查看互动栏再重试" {
+			t.Fatalf("error %v", err)
+		}
+		if line := logged.String(); !strings.Contains(line, "dy: live comment unconfirmed: "+tc.want) ||
+			strings.Contains(line, "hidden-draft") || strings.Contains(line, "secret-reply") {
+			t.Fatalf("log %q, want %q", line, tc.want)
+		}
+	}
+}
 
 func TestSendLiveCommentRequiresExplicitConfirmation(t *testing.T) {
 	room := Live{RoomID: "7709459422975970086", WebRID: "615189692839"}

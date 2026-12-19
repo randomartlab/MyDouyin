@@ -11,14 +11,13 @@ import org.junit.Test
 
 class PlaybackNavigationTest {
     @Test
-    fun startupRestoresTheLastAvailablePlatformOrUsesTheDefault() {
-        val available = listOf(ModeInfo(Mode.TVBOX), ModeInfo(Mode.BILI), ModeInfo(Mode.YOUTUBE, ready = false))
+    fun startupUsesTheConfiguredDefaultOrTheFirstVisiblePlatformInListOrder() {
+        val available = listOf(ModeInfo(Mode.BILI), ModeInfo(Mode.TVBOX), ModeInfo(Mode.YOUTUBE, ready = false))
 
-        assertEquals(Mode.YOUTUBE, startupMode("youtube", Mode.BILI, available))
-        assertEquals(Mode.BILI, startupMode(null, Mode.BILI, available))
-        assertEquals(Mode.BILI, startupMode("unknown", Mode.BILI, available))
-        assertEquals(Mode.BILI, startupMode("tiktok", Mode.BILI, available))
-        assertEquals(Mode.TVBOX, startupMode("unknown", Mode.TIKTOK, available))
+        assertEquals(Mode.TVBOX, startupMode(Mode.TVBOX, available))
+        assertEquals(Mode.YOUTUBE, startupMode(Mode.YOUTUBE, available))
+        assertEquals(Mode.BILI, startupMode(Mode.TIKTOK, available))
+        assertEquals(Mode.TVBOX, startupMode(Mode.TIKTOK, emptyList()))
     }
 
     @Test

@@ -16,6 +16,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
+	"douyin/internal/dy"
 	"douyin/internal/fq"
 )
 
@@ -54,6 +55,20 @@ type fqReplyThread struct {
 	loading bool
 	err     string
 	gen     int
+	auto    autoPager
+}
+
+// Unlike ui.List, a plain scroll container has no EndReached event.
+// Only moving down can request a page, never a redraw after a response.
+type commentScroll struct {
+	ui.ScrollState
+	lastY float32
+}
+
+func (s *commentScroll) reachedEnd() bool {
+	down := s.Y > s.lastY
+	s.lastY = s.Y
+	return down && s.MaxY > 0 && s.MaxY-s.Y <= 160
 }
 
 type fqCommentThread struct {
@@ -71,11 +86,12 @@ type fqCommentThread struct {
 	loading    bool
 	err        string
 	authPrompt bool
-	scroll     ui.ScrollState
+	scroll     commentScroll
 	expanded   map[string]bool
 	replies    map[string]*fqReplyThread
 	liking     map[string]bool
 	gen        int
+	auto       autoPager
 }
 
 func (th *fqCommentThread) effectiveSort() int {
@@ -104,7 +120,7 @@ func (th *fqCommentThread) reset(targetKey string, sort int) {
 	th.loaded = false
 	th.loading = false
 	th.err = ""
-	th.scroll = ui.ScrollState{}
+	th.scroll = commentScroll{}
 	th.expanded = map[string]bool{}
 	th.replies = map[string]*fqReplyThread{}
 	th.liking = map[string]bool{}
@@ -130,9 +146,21 @@ func (th *fqCommentThread) appendUnique(items []fq.Comment) int {
 
 type fqParaBubbleText struct {
 	count     int
+	author    bool
 	countText string
 	label     string
 	tip       string
+	width     float32 // the pill's, as fqReaderRenderParaBubble draws it
+}
+
+// fqParaLastLine is where the last line of a paragraph's text ends, the
+// text shown laid out in font at width w.
+type fqParaLastLine struct {
+	shown string
+	font  ui.Font
+	w     float32
+
+	startX, endX, midY, bottom float32
 }
 
 type fqReaderCommentsState struct {
@@ -150,10 +178,30 @@ type fqReaderCommentsState struct {
 	summaryGen     int
 	bubbleCache    map[int]fqParaBubbleText
 	bubbleCacheEng bool
+	lastLines      map[int]fqParaLastLine // by paragraph, for the pills of 滚动 and 单页
 
 	paraThread fqCommentThread
 	chapThread fqCommentThread
 	bookThread fqCommentThread
+
+	plugin *pluginComments // a reader plugin's book: the plugin's comments (微信读书的书评)
+}
+
+// fqReaderPluginComments is the comment pane of a reader plugin's book, or
+// nil when the book is MyFanqie's or its plugin serves no comments.
+func (a *app) fqReaderPluginComments(rd *fqReaderState) (*pluginApp, *pluginComments) {
+	p := a.pluginOfSource(rd.sourceID)
+	if p == nil {
+		return nil, nil
+	}
+	if _, ok := p.commentsCapable(); !ok {
+		return nil, nil
+	}
+	cs := &rd.comments
+	if cs.plugin == nil || cs.plugin.workID != rd.bookID {
+		cs.plugin = newPluginComments(rd.bookID)
+	}
+	return p, cs.plugin
 }
 
 func (cs *fqReaderCommentsState) onChapterChanging(sameBook, sameChapter bool) {
@@ -173,6 +221,7 @@ func (cs *fqReaderCommentsState) onChapterChanging(sameBook, sameChapter bool) {
 		cs.summaryLoading = false
 		cs.summaryErr = ""
 		clear(cs.bubbleCache)
+		clear(cs.lastLines)
 		cs.paraThread.reset("", cs.paraThread.effectiveSort())
 		cs.chapThread.reset("", cs.chapThread.effectiveSort())
 	}
@@ -374,6 +423,9 @@ func (a *app) fqReaderToggleComments() {
 		return
 	}
 	rd := &f.reader
+	if p, _ := a.fqReaderPluginComments(rd); p == nil && fq.IsExternalSource(rd.sourceID) {
+		return // a reader plugin's book has no Fanqie comments
+	}
 	cs := &rd.comments
 	cs.open = !cs.open
 	if !cs.open {
@@ -815,6 +867,9 @@ func (a *app) fqToggleLikeComment(f *fqApp, th *fqCommentThread, commentID strin
 // --- Reader Top-Bar Button & Inline Paragraph Bubble ---
 
 func (a *app) fqReaderCommentsBarButton(c *ui.Context, f *fqApp, rd *fqReaderState, rp fqReaderPalette, compact bool) {
+	if p, _ := a.fqReaderPluginComments(rd); p == nil && fq.IsExternalSource(rd.sourceID) {
+		return
+	}
 	active := rd.comments.open
 	var count int64
 	if fqNormSource(rd.sourceID) == fq.BuiltinSourceID {
@@ -868,28 +923,80 @@ func (a *app) fqReaderCommentsBarButton(c *ui.Context, f *fqApp, rd *fqReaderSta
 	}
 }
 
-func (cs *fqReaderCommentsState) paraBubbleText(paraIdx, count int) fqParaBubbleText {
+func (cs *fqReaderCommentsState) paraBubbleText(paraIdx int, meta fq.ParagraphCommentMeta) fqParaBubbleText {
 	eng := uiEnglish.Load()
 	if cs.bubbleCache == nil || cs.bubbleCacheEng != eng {
 		cs.bubbleCache = make(map[int]fqParaBubbleText)
 		cs.bubbleCacheEng = eng
 	}
-	if cached, ok := cs.bubbleCache[paraIdx]; ok && cached.count == count {
+	count := meta.Count
+	if cached, ok := cs.bubbleCache[paraIdx]; ok && cached.count == count && cached.author == meta.IsAuthorComment {
 		return cached
 	}
 	cached := fqParaBubbleText{
 		count:     count,
+		author:    meta.IsAuthorComment,
 		countText: fqFormatCompactCount(int64(count)),
 		label:     tl(fmt.Sprintf("段评 %d", count)),
 		tip:       tl(fmt.Sprintf("查看第 %d 段想法（%d 条）", paraIdx+1, count)),
 	}
+	// The pill's width: its border, padding and what it holds, as drawn below.
+	w := float32(2*1 + 2*6)
+	if meta.IsAuthorComment {
+		aw, _ := ui.ShapeText(tl("作者"), ui.Font{Size: 9.5, Weight: 600}, 0).Size()
+		w += aw
+	}
+	if count > 0 {
+		cw, _ := ui.ShapeText(cached.countText, ui.Font{Size: 10, Weight: 600}, 0).Size()
+		w += cw
+		if meta.IsAuthorComment {
+			w += 3
+		}
+	}
+	cached.width = max(24, w)
 	cs.bubbleCache[paraIdx] = cached
 	return cached
 }
 
+// paraLastLine is where the last line of paragraph paraIdx ends, shown laid
+// out in font at width w, kept while those stay the same.
+func (cs *fqReaderCommentsState) paraLastLine(paraIdx int, shown string, font ui.Font, w float32) fqParaLastLine {
+	if ll, ok := cs.lastLines[paraIdx]; ok && ll.w == w && ll.font == font && ll.shown == shown {
+		return ll
+	}
+	ll := fqParaLastLine{shown: shown, font: font, w: w, midY: font.Size * font.LineHeight / 2}
+	if lines := ui.ShapeText(shown, font, w).Lines(); len(lines) > 0 {
+		last := lines[len(lines)-1]
+		ll.startX, ll.endX = last.Rect.X, last.Rect.X+last.Rect.W
+		ll.midY, ll.bottom = last.Rect.Y+last.Rect.H/2, last.Rect.Y+last.Rect.H
+	}
+	if cs.lastLines == nil {
+		cs.lastLines = make(map[int]fqParaLastLine)
+	}
+	cs.lastLines[paraIdx] = ll
+	return ll
+}
+
+// fqParaBubbleSpot is where a pill pillW wide goes by a paragraph whose
+// last line ends at ll, in the text's own space: fqDualBubbleGapX past the
+// last glyph, its middle on the line's, as the two-page spread puts it
+// (#1014). Where that would run past right, the edge the pill must keep
+// within, it goes under the last line at its start instead, and below is the
+// height that adds under the text.
+func fqParaBubbleSpot(ll fqParaLastLine, pillW, right float32) (left, top, below float32) {
+	if ll.endX+fqDualBubbleGapX+pillW <= right {
+		return ll.endX + fqDualBubbleGapX, max(0, ll.midY-fqDualBubbleHalfH), 0
+	}
+	return ll.startX, ll.bottom + fqParaBubbleWrapGap, 2*fqDualBubbleHalfH + fqParaBubbleWrapGap
+}
+
+// fqParaBubbleWrapGap is the space between a paragraph's last line and a
+// pill that went under it.
+const fqParaBubbleWrapGap = 2
+
 func (a *app) fqReaderRenderParaBubble(c *ui.Context, rd *fqReaderState, rp fqReaderPalette, paraIdx int, meta fq.ParagraphCommentMeta, place func(ui.Element)) {
 	isSelected := rd.comments.open && rd.comments.scope == fqCommentScopePara && rd.comments.paraIdx == paraIdx
-	bt := rd.comments.paraBubbleText(paraIdx, meta.Count)
+	bt := rd.comments.paraBubbleText(paraIdx, meta)
 
 	pill := ui.ButtonBase(c.Key("fq-para-bubble")).
 		Row().Height(18).MinWidth(24).PaddingX(6).Gap(3).Radius(9).Center().
@@ -922,12 +1029,6 @@ func (a *app) fqReaderRenderParaBubble(c *ui.Context, rd *fqReaderState, rp fqRe
 	if pill.Clicked() {
 		a.fqReaderOpenParagraphComments(paraIdx)
 	}
-}
-
-func (a *app) fqReaderParaBubble(c *ui.Context, rd *fqReaderState, rp fqReaderPalette, paraIdx int, meta fq.ParagraphCommentMeta, bottomOffset float32) {
-	a.fqReaderRenderParaBubble(c, rd, rp, paraIdx, meta, func(pill ui.Element) {
-		pill.Absolute().Right(0).Bottom(bottomOffset)
-	})
 }
 
 func (a *app) fqReaderParaBubbleInline(c *ui.Context, rd *fqReaderState, rp fqReaderPalette, paraIdx int, meta fq.ParagraphCommentMeta, leftOffset, topOffset float32) {
@@ -1051,8 +1152,9 @@ func (a *app) fqReaderCommentsDrawerContent(c *ui.Context, f *fqApp, rd *fqReade
 	isModal := a.fqCommentsLayoutValue() == fqCommentsLayoutModal
 
 	// Drawer header: title + inline bubble toggle + layout toggle + close
+	pluginBook := fq.IsExternalSource(rd.sourceID)
 	ui.Row(c.Key("fq-rd-cm-hdr")).Padding(12, 12, 10, 16).Gap(6).AlignItems(ui.Center).Children(func() {
-		ui.Text(c, tl("评论")).FontSize(15).FontWeight(700).TextColor(rp.strong).SingleLine()
+		ui.Text(c, tl(onOff(pluginBook, "书评", "评论"))).FontSize(15).FontWeight(700).TextColor(rp.strong).SingleLine()
 		if isBuiltin && cs.summary != nil && cs.summaryItemID == rd.itemID && cs.summary.TotalCount > 0 {
 			ui.Text(c, tl(fmt.Sprintf("本章 %s", fqFormatCompactCount(int64(cs.summary.TotalCount))))).
 				FontSize(11.5).TextColor(rp.faint).SingleLine().Shrink(1).MinWidth(0)
@@ -1096,6 +1198,13 @@ func (a *app) fqReaderCommentsDrawerContent(c *ui.Context, f *fqApp, rd *fqReade
 		}
 	})
 
+	if p, cm := a.fqReaderPluginComments(rd); p != nil {
+		ui.Box(c).Height(1).Background(rp.hairline)
+		ui.Scroll(c.Key("fq-rd-cm-plugin")).Fill().Padding(12, 16, 16, 16).Children(func() {
+			a.pluginCommentsSection(c, p, cm, "")
+		})
+		return
+	}
 	if !isBuiltin {
 		ui.Box(c).Height(1).Background(rp.hairline)
 		a.fqCustomSourceCommentsNotice(c, rp)
@@ -1505,6 +1614,7 @@ func (a *app) fqCommentThreadView(
 			}
 		})
 
+		a.fqCommentScaleButtons(c, rp, idPrefix)
 		if onRefresh != nil {
 			if refreshIconButton(c.Key("fq-cm-ref:"+idPrefix), 12.5, rp.muted, "刷新评论").Clicked() {
 				onRefresh()
@@ -1530,9 +1640,13 @@ func (a *app) fqCommentThreadView(
 
 	ui.Box(c).Height(1).Background(rp.hairline)
 
+	if th.scroll.reachedEnd() && len(th.items) > 0 && th.hasMore && !th.loading && th.err == "" && onMore != nil {
+		onMore()
+	}
+
 	// Scrollable body
 	ui.Scroll(c.Key("fq-cm-list:"+idPrefix+":"+th.targetKey)).Grow(1).MinHeight(0).
-		TrackScroll(&th.scroll).Padding(10, 12, 22, 12).Gap(8).Children(func() {
+		TrackScroll(&th.scroll.ScrollState).Padding(10, 12, 22, 12).Gap(8).Children(func() {
 		if topSlot != nil {
 			topSlot()
 		}
@@ -1562,7 +1676,7 @@ func (a *app) fqCommentThreadView(
 			}
 
 			// Pagination footer
-			ui.Column(c.Key("fq-cm-foot:"+idPrefix)).Padding(10, 8, 8, 8).Center().Gap(8).Children(func() {
+			foot := ui.Column(c.Key("fq-cm-foot:"+idPrefix)).Padding(10, 8, 8, 8).Center().Gap(8).Children(func() {
 				switch {
 				case th.loading:
 					ui.Text(c, tl("正在加载更多评论…")).FontSize(11.5).TextColor(rp.faint)
@@ -1581,6 +1695,9 @@ func (a *app) fqCommentThreadView(
 					ui.Text(c, tl("没有更多评论了")).FontSize(11).TextColor(rp.faint)
 				}
 			})
+			if onMore != nil {
+				th.auto.load(c, foot, len(th.items), th.hasMore && !th.loading && th.err == "", onMore)
+			}
 		}
 	})
 }
@@ -1604,47 +1721,48 @@ func (a *app) fqCommentAvatar(c *ui.Context, f *fqApp, rp fqReaderPalette, avata
 }
 
 func (a *app) fqCommentCard(c *ui.Context, f *fqApp, th *fqCommentThread, rp fqReaderPalette, idPrefix string, cm fq.Comment, now time.Time) {
+	fs := a.fqCommentSize
 	ui.Column(c.Key("fq-cm-card:"+idPrefix+":"+cm.ID)).Padding(11, 12).Gap(7).Radius(11).
 		Background(rp.chrome).Border(1, rp.hairline).Children(func() {
 		// Author row: avatar + nickname + badges + star score
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			a.fqCommentAvatar(c, f, rp, cm.AvatarURL, cm.Author, 26)
+			a.fqCommentAvatar(c, f, rp, cm.AvatarURL, cm.Author, fs(26))
 			ui.Row(c).Gap(5).AlignItems(ui.Center).Grow(1).Shrink(1).MinWidth(0).Wrap().Children(func() {
-				rawText(c, cm.Author).FontSize(12.5).FontWeight(600).TextColor(rp.strong).
+				rawText(c, cm.Author).FontSize(fs(12.5)).FontWeight(600).TextColor(rp.strong).
 					SingleLine().Shrink(1).MinWidth(0)
 				if cm.IsAuthor {
-					ui.Row(c).Height(17).PaddingX(5).Radius(4).AlignItems(ui.Center).
+					ui.Row(c).Height(fs(17)).PaddingX(5).Radius(4).AlignItems(ui.Center).
 						Background(rp.accent).Shrink(0).Children(func() {
-						ui.Text(c, tl("作者")).FontSize(9.5).FontWeight(700).TextColor(white).SingleLine()
+						ui.Text(c, tl("作者")).FontSize(fs(9.5)).FontWeight(700).TextColor(white).SingleLine()
 					})
 				}
 				if cm.AuthorPin {
-					ui.Row(c).Height(17).PaddingX(5).Radius(4).AlignItems(ui.Center).
+					ui.Row(c).Height(fs(17)).PaddingX(5).Radius(4).AlignItems(ui.Center).
 						Background(rp.accent.Alpha(0.14)).Shrink(0).Children(func() {
-						ui.Text(c, tl("置顶")).FontSize(9.5).FontWeight(600).TextColor(rp.accent).SingleLine()
+						ui.Text(c, tl("置顶")).FontSize(fs(9.5)).FontWeight(600).TextColor(rp.accent).SingleLine()
 					})
 				}
 				if cm.UserBadge != "" {
-					ui.Row(c).Height(17).PaddingX(5).Radius(4).AlignItems(ui.Center).
+					ui.Row(c).Height(fs(17)).PaddingX(5).Radius(4).AlignItems(ui.Center).
 						Background(rp.hover).Shrink(0).Children(func() {
-						rawText(c, cm.UserBadge).FontSize(9.5).TextColor(rp.muted).SingleLine()
+						rawText(c, cm.UserBadge).FontSize(fs(9.5)).TextColor(rp.muted).SingleLine()
 					})
 				}
 			})
 			if _, stars := fqCommentScoreDisplay(cm.Score); stars > 0 {
-				rawText(c, strings.Repeat("★", stars)).FontSize(10.5).TextColor(ui.Hex("#e6a23c")).Shrink(0).SingleLine()
+				rawText(c, strings.Repeat("★", stars)).FontSize(fs(10.5)).TextColor(ui.Hex("#e6a23c")).Shrink(0).SingleLine()
 			}
 		})
 
 		if cm.ScoreSuffixText != "" {
-			rawText(c, cm.ScoreSuffixText).FontSize(10.5).TextColor(rp.faint).SingleLine()
+			rawText(c, cm.ScoreSuffixText).FontSize(fs(10.5)).TextColor(rp.faint).SingleLine()
 		}
 
 		// Comment body text (foldable when long)
 		if cm.Text != "" {
 			isLong := utf8.RuneCountInString(cm.Text) > fqCommentTextFoldLen || strings.Count(cm.Text, "\n") > 6
 			expanded := th.expanded[cm.ID]
-			txt := rawText(c, cm.Text).FontSize(12.5).LineHeight(1.52).TextColor(rp.text).
+			txt := rawText(c, cm.Text).FontSize(fs(12.5)).LineHeight(1.52).TextColor(rp.text).
 				Selectable().SelectionColor(rp.accent.Alpha(0.28))
 			if isLong && !expanded {
 				txt.MaxLines(6)
@@ -1653,7 +1771,7 @@ func (a *app) fqCommentCard(c *ui.Context, f *fqApp, th *fqCommentThread, rp fqR
 				lbl := onOff(expanded, "收起", "展开全文")
 				eb := ui.ButtonBase(c.Key("fq-cm-exp:" + cm.ID)).FocusRing(false).Label(tl(lbl))
 				eb.Children(func() {
-					ui.Text(c, tl(lbl)).FontSize(11.5).FontWeight(500).TextColor(rp.accent).SingleLine()
+					ui.Text(c, tl(lbl)).FontSize(fs(11.5)).FontWeight(500).TextColor(rp.accent).SingleLine()
 				})
 				if eb.Clicked() {
 					if th.expanded == nil {
@@ -1666,23 +1784,7 @@ func (a *app) fqCommentCard(c *ui.Context, f *fqApp, th *fqCommentThread, rp fqR
 
 		// Attached comment images
 		if len(cm.Images) > 0 {
-			ui.Row(c).Gap(6).Wrap().Children(func() {
-				for ii, img := range cm.Images {
-					imgURL := fqFirstNonEmpty(img.ThumbURL, img.URL)
-					ui.Box(c.Key(fmt.Sprintf("img:%d", ii))).Size(76, 76).Radius(8).Clip().
-						Background(rp.popover).Border(1, rp.hairline).Children(func() {
-						if f != nil && f.img != nil && imgURL != "" {
-							if bmp := f.img.getSized(imgURL, thumbEdge); bmp != nil {
-								ui.Image(c, bmp).Fill().Fit(ui.Cover)
-								return
-							}
-						}
-						ui.Box(c).Fill().Center().Children(func() {
-							ui.Text(c, tl("图片")).FontSize(10.5).TextColor(rp.faint)
-						})
-					})
-				}
-			})
+			a.fqCommentImages(c, f, rp, "img", cm.Images, 76, rp.popover)
 		}
 
 		// Footer: timestamp, author-liked pill, reply toggle, like button
@@ -1694,13 +1796,13 @@ func (a *app) fqCommentCard(c *ui.Context, f *fqApp, th *fqCommentThread, rp fqR
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 			if !cm.CreatedAt.IsZero() {
 				if when := ago(cm.CreatedAt, now); when != "" {
-					ui.Text(c, tl(when)).FontSize(10.5).TextColor(rp.faint).SingleLine()
+					ui.Text(c, tl(when)).FontSize(fs(10.5)).TextColor(rp.faint).SingleLine()
 				}
 			}
 			if cm.AuthorDigg {
-				ui.Row(c).Height(17).PaddingX(5).Radius(4).AlignItems(ui.Center).
+				ui.Row(c).Height(fs(17)).PaddingX(5).Radius(4).AlignItems(ui.Center).
 					Background(rp.accent.Alpha(0.11)).Children(func() {
-					ui.Text(c, tl("作者赞过")).FontSize(9.5).FontWeight(600).TextColor(rp.accent).SingleLine()
+					ui.Text(c, tl("作者赞过")).FontSize(fs(9.5)).FontWeight(600).TextColor(rp.accent).SingleLine()
 				})
 			}
 			ui.Spacer(c)
@@ -1711,13 +1813,13 @@ func (a *app) fqCommentCard(c *ui.Context, f *fqApp, th *fqCommentThread, rp fqR
 				if repOpen {
 					repLabel = "收起回复"
 				}
-				rb := ui.ButtonBase(c.Key("fq-cm-rep-btn:" + cm.ID)).Row().Height(24).PaddingX(8).Gap(4).
+				rb := ui.ButtonBase(c.Key("fq-cm-rep-btn:" + cm.ID)).Row().Height(fs(24)).PaddingX(8).Gap(4).
 					Radius(6).AlignItems(ui.Center).FocusRing(false).AccessSelected(repOpen).Label(tl(repLabel))
 				if rb.Hovered() || repOpen {
 					rb.Background(rp.hover)
 				}
 				rb.Children(func() {
-					ui.Text(c, tl(repLabel)).FontSize(11).FontWeight(500).
+					ui.Text(c, tl(repLabel)).FontSize(fs(11)).FontWeight(500).
 						TextColor(onOff(repOpen, rp.accent, rp.muted)).SingleLine()
 				})
 				if rb.Clicked() {
@@ -1725,7 +1827,7 @@ func (a *app) fqCommentCard(c *ui.Context, f *fqApp, th *fqCommentThread, rp fqR
 				}
 			}
 
-			likeBtn := ui.ButtonBase(c.Key("fq-cm-like:" + cm.ID)).Row().Height(24).PaddingX(8).Gap(4).
+			likeBtn := ui.ButtonBase(c.Key("fq-cm-like:" + cm.ID)).Row().Height(fs(24)).PaddingX(8).Gap(4).
 				Radius(6).AlignItems(ui.Center).FocusRing(false).AccessSelected(cm.UserDigg).
 				Label(tl(onOff(cm.UserDigg, "取消点赞", "点赞")))
 			if cm.UserDigg {
@@ -1735,12 +1837,12 @@ func (a *app) fqCommentCard(c *ui.Context, f *fqApp, th *fqCommentThread, rp fqR
 			}
 			likeFg := onOff(cm.UserDigg, rp.accent, rp.muted)
 			likeBtn.Children(func() {
-				ui.Icon(c, onOff(cm.UserDigg, fqIconThumbF, fqIconThumbUp)).Size(12, 12).TextColor(likeFg)
+				ui.Icon(c, onOff(cm.UserDigg, fqIconThumbF, fqIconThumbUp)).Size(fs(12), fs(12)).TextColor(likeFg)
 				if cm.Likes > 0 {
-					rawText(c, fqFormatCompactCount(cm.Likes)).FontSize(11).
+					rawText(c, fqFormatCompactCount(cm.Likes)).FontSize(fs(11)).
 						FontWeight(onOff(cm.UserDigg, 600, 500)).TextColor(likeFg).SingleLine()
 				} else {
-					ui.Text(c, tl("赞")).FontSize(11).TextColor(likeFg).SingleLine()
+					ui.Text(c, tl("赞")).FontSize(fs(11)).TextColor(likeFg).SingleLine()
 				}
 			})
 			if likeBtn.Clicked() {
@@ -1756,58 +1858,43 @@ func (a *app) fqCommentCard(c *ui.Context, f *fqApp, th *fqCommentThread, rp fqR
 }
 
 func (a *app) fqCommentRepliesBlock(c *ui.Context, f *fqApp, th *fqCommentThread, rp fqReaderPalette, parent fq.Comment, rt *fqReplyThread, now time.Time) {
+	fs := a.fqCommentSize
 	ui.Column(c.Key("fq-cm-replies:"+parent.ID)).Margin(2, 0, 0, 0).Padding(8, 10).Gap(7).Radius(8).
 		Background(rp.popover).Border(1, rp.hairline).Children(func() {
 		for _, rep := range rt.items {
 			ui.Column(c.Key("rep:" + rep.ID)).Gap(3).Children(func() {
 				ui.Row(c).Gap(5).AlignItems(ui.Center).Wrap().Children(func() {
-					a.fqCommentAvatar(c, f, rp, rep.AvatarURL, rep.Author, 18)
-					rawText(c, rep.Author).FontSize(11.5).FontWeight(600).TextColor(rp.strong).SingleLine()
+					a.fqCommentAvatar(c, f, rp, rep.AvatarURL, rep.Author, fs(18))
+					rawText(c, rep.Author).FontSize(fs(11.5)).FontWeight(600).TextColor(rp.strong).SingleLine()
 					if rep.IsAuthor {
-						ui.Row(c).Height(15).PaddingX(4).Radius(3).AlignItems(ui.Center).
+						ui.Row(c).Height(fs(15)).PaddingX(4).Radius(3).AlignItems(ui.Center).
 							Background(rp.accent).Children(func() {
-							ui.Text(c, tl("作者")).FontSize(9).FontWeight(700).TextColor(white).SingleLine()
+							ui.Text(c, tl("作者")).FontSize(fs(9)).FontWeight(700).TextColor(white).SingleLine()
 						})
 					}
 					if rep.ReplyTo != "" {
-						ui.Text(c, tl("回复")).FontSize(11).TextColor(rp.faint).SingleLine()
-						rawText(c, "@"+rep.ReplyTo).FontSize(11).FontWeight(500).TextColor(rp.muted).SingleLine()
+						ui.Text(c, tl("回复")).FontSize(fs(11)).TextColor(rp.faint).SingleLine()
+						rawText(c, "@"+rep.ReplyTo).FontSize(fs(11)).FontWeight(500).TextColor(rp.muted).SingleLine()
 					}
 				})
 				if rep.Text != "" {
-					rawText(c, rep.Text).FontSize(12).LineHeight(1.46).TextColor(rp.text).
+					rawText(c, rep.Text).FontSize(fs(12)).LineHeight(1.46).TextColor(rp.text).
 						Selectable().SelectionColor(rp.accent.Alpha(0.26))
 				}
 				if len(rep.Images) > 0 {
-					ui.Row(c).Gap(4).Wrap().Children(func() {
-						for ii, img := range rep.Images {
-							imgURL := fqFirstNonEmpty(img.ThumbURL, img.URL)
-							ui.Box(c.Key(fmt.Sprintf("rimg:%d", ii))).Size(56, 56).Radius(6).Clip().
-								Background(rp.chrome).Border(1, rp.hairline).Children(func() {
-								if f != nil && f.img != nil && imgURL != "" {
-									if bmp := f.img.getSized(imgURL, thumbEdge); bmp != nil {
-										ui.Image(c, bmp).Fill().Fit(ui.Cover)
-										return
-									}
-								}
-								ui.Box(c).Fill().Center().Children(func() {
-									ui.Text(c, tl("图片")).FontSize(10).TextColor(rp.faint)
-								})
-							})
-						}
-					})
+					a.fqCommentImages(c, f, rp, "rimg", rep.Images, 56, rp.chrome)
 				}
 				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 					if !rep.CreatedAt.IsZero() {
 						if when := ago(rep.CreatedAt, now); when != "" {
-							ui.Text(c, tl(when)).FontSize(10).TextColor(rp.faint).SingleLine()
+							ui.Text(c, tl(when)).FontSize(fs(10)).TextColor(rp.faint).SingleLine()
 						}
 					}
 					if rep.Likes > 0 {
 						ui.Spacer(c)
 						ui.Row(c).Gap(3).AlignItems(ui.Center).Children(func() {
-							ui.Icon(c, fqIconThumbUp).Size(10.5, 10.5).TextColor(rp.faint)
-							rawText(c, fqFormatCompactCount(rep.Likes)).FontSize(10).TextColor(rp.faint).SingleLine()
+							ui.Icon(c, fqIconThumbUp).Size(fs(10.5), fs(10.5)).TextColor(rp.faint)
+							rawText(c, fqFormatCompactCount(rep.Likes)).FontSize(fs(10)).TextColor(rp.faint).SingleLine()
 						})
 					}
 				})
@@ -1816,28 +1903,98 @@ func (a *app) fqCommentRepliesBlock(c *ui.Context, f *fqApp, th *fqCommentThread
 
 		switch {
 		case rt.loading:
-			ui.Text(c, tl("正在加载回复…")).FontSize(11).TextColor(rp.faint)
+			ui.Text(c, tl("正在加载回复…")).FontSize(fs(11)).TextColor(rp.faint)
 		case rt.err != "":
 			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-				rawText(c, rt.err).FontSize(11).TextColor(rp.muted).Grow(1).Shrink(1).MinWidth(0).SingleLine()
+				rawText(c, rt.err).FontSize(fs(11)).TextColor(rp.muted).Grow(1).Shrink(1).MinWidth(0).SingleLine()
 				if fqReaderSmallBtn(c.Key("fq-rep-retry:"+parent.ID), rp, "重试", false).Clicked() {
 					a.fqLoadMoreReplies(f, th, parent, len(rt.items) == 0)
 				}
 			})
 		case rt.hasMore:
-			moreBtn := ui.ButtonBase(c.Key("fq-rep-more:" + parent.ID)).Height(24).PaddingX(8).Radius(6).
+			moreBtn := ui.ButtonBase(c.Key("fq-rep-more:" + parent.ID)).Height(fs(24)).PaddingX(8).Radius(6).
 				Center().FocusRing(false).Label(tl("加载更多回复"))
 			if moreBtn.Hovered() {
 				moreBtn.Background(rp.hover)
 			}
 			moreBtn.Children(func() {
-				ui.Text(c, tl("加载更多回复")).FontSize(11).FontWeight(500).TextColor(rp.accent).SingleLine()
+				ui.Text(c, tl("加载更多回复")).FontSize(fs(11)).FontWeight(500).TextColor(rp.accent).SingleLine()
 			})
 			if moreBtn.Clicked() {
 				a.fqLoadMoreReplies(f, th, parent, false)
 			}
+			rt.auto.load(c, moreBtn, len(rt.items), !rt.loading && rt.err == "", func() { a.fqLoadMoreReplies(f, th, parent, false) })
 		case rt.loaded && len(rt.items) == 0:
-			ui.Text(c, tl("暂无回复")).FontSize(11).TextColor(rp.faint)
+			ui.Text(c, tl("暂无回复")).FontSize(fs(11)).TextColor(rp.faint)
+		}
+	})
+}
+
+// fqCommentImages lays out a comment's or a reply's pictures as edge-point
+// thumbnails; a click opens them all in the picture viewer at the one
+// clicked, to page through, zoom and save (#946).
+func (a *app) fqCommentImages(c *ui.Context, f *fqApp, rp fqReaderPalette, key string, imgs []fq.CommentImage, edge float32, bg ui.Color) {
+	ui.Row(c).Gap(edge / 12).Wrap().Children(func() {
+		for i, img := range imgs {
+			thumb := fqFirstNonEmpty(img.ThumbURL, img.URL)
+			b := ui.ButtonBase(c.Key(fmt.Sprintf("%s:%d", key, i))).Size(edge, edge).Radius(edge/9).Clip().
+				Background(bg).Border(1, rp.hairline).FocusRing(false).Cursor(ui.CursorPointer).
+				Label(tl(fmt.Sprintf("查看第 %d 张评论图片", i+1)))
+			if b.Hovered() {
+				b.Border(1, rp.accent.Alpha(0.5))
+			}
+			b.Children(func() {
+				if f != nil && f.img != nil && thumb != "" {
+					if bmp := f.img.getSized(thumb, thumbEdge); bmp != nil {
+						ui.Image(c, bmp).Fill().Fit(ui.Cover)
+						return
+					}
+				}
+				ui.Box(c).Fill().Center().Children(func() {
+					ui.Text(c, tl("图片")).FontSize(10.5).TextColor(rp.faint)
+				})
+			})
+			if b.Clicked() && f != nil {
+				pics := make([]dy.CommentPic, len(imgs))
+				for j, im := range imgs {
+					pics[j] = dy.CommentPic{Thumb: fqFirstNonEmpty(im.ThumbURL, im.URL), Origin: im.URL}
+				}
+				a.openPicViewer(f.img, pics, i)
+			}
+		}
+	})
+}
+
+// fqCommentSize is a comment list's size v at 评论字号 (#946).
+func (a *app) fqCommentSize(v float32) float32 { return v * a.fqCommentScale() }
+
+// fqCommentScaleButtons are A− and A+, the 评论字号 a step smaller or larger
+// for every comment list (#946); each is dimmed at its end of the steps.
+func (a *app) fqCommentScaleButtons(c *ui.Context, rp fqReaderPalette, idPrefix string) {
+	pct := normalizeFQCommentScale(a.fqCommentScalePct)
+	ui.Row(c.Key("fq-cm-scale:" + idPrefix)).Gap(2).AlignItems(ui.Center).Children(func() {
+		for _, s := range []struct {
+			key, text, label string
+			d                int
+			can              bool
+		}{
+			{"smaller", "A−", "缩小评论字号", -1, pct > fqCommentScales[0]},
+			{"larger", "A+", "放大评论字号", 1, pct < fqCommentScales[len(fqCommentScales)-1]},
+		} {
+			b := ui.ButtonBase(c.Key("fq-cm-scale:" + idPrefix + ":" + s.key)).Height(22).PaddingX(6).Radius(6).Center().
+				FocusRing(false).Label(tl(s.label)).Tooltip(tl(fmt.Sprintf("评论字号 %d%%", pct)))
+			if !s.can {
+				b.Disabled(true)
+			} else if b.Hovered() {
+				b.Background(rp.hover)
+			}
+			b.Children(func() {
+				rawText(c, s.text).FontSize(onOff[float32](s.d > 0, 12.5, 11)).FontWeight(600).
+					TextColor(onOff(s.can, rp.muted, rp.faint)).SingleLine()
+			})
+			if s.can && b.Clicked() {
+				a.fqStepCommentScale(s.d)
+			}
 		}
 	})
 }

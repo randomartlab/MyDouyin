@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -26,23 +27,12 @@ func (p *Provider) ConnectDanmaku(ctx context.Context, roomID string, onMsg func
 		return errors.New("huya: empty room id")
 	}
 
-	numericRID, err := p.ResolveNumericRID(ctx, cleanID)
-	if err != nil && numericRID == "" {
-		return err
-	}
-	d, err := p.fetchMobileRoom(ctx, numericRID)
+	presenter, err := p.presenterUID(ctx, cleanID)
 	if err != nil {
 		return err
 	}
-	var ayyuid string
-	if d != nil {
-		ayyuid = firstNonEmpty(string(d.LiveData.UID), string(d.ProfileInfo.UID))
-	}
-	if ayyuid == "" || ayyuid == "0" {
-		return ErrMissingAnchorUID
-	}
 
-	joinPayload := EncodeJoin(ayyuid)
+	joinPayload := EncodeJoin(strconv.FormatInt(presenter, 10))
 	hbPayload := EncodeHeartbeat()
 
 	var msgSeq atomic.Uint64
@@ -53,7 +43,7 @@ func (p *Provider) ConnectDanmaku(ctx context.Context, roomID string, onMsg func
 			return err
 		}
 
-		opened, connErr := p.runSingleDanmakuSession(ctx, joinPayload, hbPayload, &msgSeq, onMsg)
+		opened, connErr := p.runSingleDanmakuSession(ctx, presenter, joinPayload, hbPayload, &msgSeq, onMsg)
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
@@ -115,6 +105,7 @@ func (p *Provider) wsHTTPClient() *http.Client {
 
 func (p *Provider) runSingleDanmakuSession(
 	ctx context.Context,
+	presenter int64,
 	joinPayload []byte,
 	hbPayload []byte,
 	msgSeq *atomic.Uint64,
@@ -135,9 +126,33 @@ func (p *Provider) runSingleDanmakuSession(
 	conn.SetReadLimit(MaxDecompressedBytes)
 
 	sessCtx, sessCancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	var emitMu sync.Mutex
+	emit := func(m live.DanmakuMsg) {
+		if onMsg == nil {
+			return
+		}
+		emitMu.Lock()
+		defer emitMu.Unlock()
+		if sessCtx.Err() != nil {
+			return
+		}
+		onMsg(m)
+	}
+
+	var boardMu sync.Mutex
+	var lastBoardFetch time.Time
+	var pendingTimer *time.Timer
 	defer func() {
 		sessCancel()
+		boardMu.Lock()
+		if pendingTimer != nil {
+			pendingTimer.Stop()
+			pendingTimer = nil
+		}
+		boardMu.Unlock()
 		_ = conn.Close(websocket.StatusNormalClosure, "")
+		wg.Wait()
 	}()
 
 	writeCtx, writeCancel := context.WithTimeout(sessCtx, 8*time.Second)
@@ -148,6 +163,50 @@ func (p *Provider) runSingleDanmakuSession(
 	}
 	opened = true
 	live.NotifyDanmakuStatus(ctx, true, nil)
+
+	var startBoardFetch func(backfill bool)
+	startBoardFetch = func(backfill bool) {
+		if onMsg == nil || presenter <= 0 || sessCtx.Err() != nil {
+			return
+		}
+		now := p.now()
+		boardMu.Lock()
+		if !backfill && !lastBoardFetch.IsZero() {
+			elapsed := now.Sub(lastBoardFetch)
+			if elapsed < huyaBoardRefreshMinGap {
+				if pendingTimer == nil {
+					wait := huyaBoardRefreshMinGap - elapsed
+					pendingTimer = time.AfterFunc(wait, func() {
+						boardMu.Lock()
+						pendingTimer = nil
+						boardMu.Unlock()
+						startBoardFetch(false)
+					})
+				}
+				boardMu.Unlock()
+				return
+			}
+		}
+		lastBoardFetch = now
+		boardMu.Unlock()
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			items, ferr := p.FetchMessageBoard(sessCtx, presenter)
+			if ferr != nil || sessCtx.Err() != nil {
+				return
+			}
+			for _, it := range items {
+				if sessCtx.Err() != nil {
+					return
+				}
+				it.SuperChatBackfill = backfill
+				emit(it)
+			}
+		}()
+	}
+	startBoardFetch(true)
 
 	hbInterval := p.heartbeatInterval
 	if hbInterval <= 0 {
@@ -172,7 +231,6 @@ func (p *Provider) runSingleDanmakuSession(
 		}
 	}()
 
-	var batch []live.DanmakuMsg
 	for {
 		typ, data, rerr := conn.Read(sessCtx)
 		if rerr != nil {
@@ -181,16 +239,23 @@ func (p *Provider) runSingleDanmakuSession(
 		if typ != websocket.MessageBinary {
 			continue
 		}
-		batch = DecodeFrameInto(data, batch[:0])
+		now := p.now()
+		batch, refreshBoard := DecodeFrameWithSC(data, now)
+		if refreshBoard {
+			startBoardFetch(false)
+		}
 		if len(batch) == 0 || onMsg == nil {
 			continue
 		}
-		now := p.now()
 		for i := range batch {
-			seq := msgSeq.Add(1)
-			batch[i].ID = "huya-" + strconv.FormatUint(seq, 10)
-			batch[i].At = now
-			onMsg(batch[i])
+			if !batch[i].SuperChat && batch[i].ID == "" {
+				seq := msgSeq.Add(1)
+				batch[i].ID = "huya-" + strconv.FormatUint(seq, 10)
+			}
+			if batch[i].At.IsZero() {
+				batch[i].At = now
+			}
+			emit(batch[i])
 		}
 	}
 }

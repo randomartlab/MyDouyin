@@ -19,6 +19,7 @@ type palette struct {
 	hairline            ui.Color
 	hover, press        ui.Color
 	accent              ui.Color
+	danger              ui.Color // error text (pal.accent doubles as it in a few mode UIs)
 	veil                []ui.GradientStop // 引力场's backdrop
 
 	searchTint, searchFocus, searchBorder, focusBorder, searchInset, searchShadow ui.Color
@@ -44,6 +45,7 @@ var (
 		hover:    ui.RGBA(15, 23, 42, 0.05),
 		press:    ui.RGBA(15, 23, 42, 0.08),
 		accent:   ui.Hex("#fe2c55"),
+		danger:   ui.Hex("#d92d20"),
 		// Porcelain: brightest at the center, cooling toward the edges.
 		veil: []ui.GradientStop{
 			{Color: ui.Hex("#ffffff"), At: 0},
@@ -91,6 +93,7 @@ var (
 		hover:    ui.RGBA(255, 255, 255, 0.06),
 		press:    ui.RGBA(255, 255, 255, 0.1),
 		accent:   ui.Hex("#fe2c55"),
+		danger:   ui.Hex("#ff453a"),
 		// Black, with a faint sheen ringing the center.
 		veil: []ui.GradientStop{
 			{Color: ui.Hex("#000000"), At: 0},

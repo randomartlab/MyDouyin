@@ -96,7 +96,7 @@ func TestUIFontInstalledDetectionAndVariants(t *testing.T) {
 	if !tt.HasText("系统未安装「HarmonyOS Sans SC」，已回退到系统默认字体") {
 		t.Fatalf("expected missing font toast, texts=%q", tt.Texts())
 	}
-	if !tt.HasText("当前系统未安装所选字体，已回退到系统默认字体；安装字体并重启后即可生效") {
+	if !tt.HasText("未安装所选字体，暂用系统字体。安装后重启应用即可使用") {
 		t.Fatalf("expected missing font hint row description, texts=%q", tt.Texts())
 	}
 }

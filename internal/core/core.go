@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -58,6 +59,9 @@ type Core struct {
 	plugins     *plugin.Registry
 	ownsPlugins bool
 
+	marketMu sync.Mutex
+	market   []plugin.MarketItem // the last market fetched, for installs by id
+
 	modesMu     sync.Mutex
 	modes       map[Mode]*lazyMode
 	pluginModes map[Mode]plugin.Manifest
@@ -69,6 +73,7 @@ type Core struct {
 	profileMu sync.RWMutex
 
 	api    *http.Server
+	apiLn  net.Listener
 	remote *http.Server
 	// remotePort is the phone remote's port on every interface.
 	remotePort string
@@ -77,18 +82,39 @@ type Core struct {
 	comp      *companionState
 	hidden    *hiddenStore
 	update    tvUpdater
+	downloads *downloads
 
+	resumeMu sync.Mutex
 	mu       sync.Mutex
+	stopped  bool
 	sessions []*PlayScope // newest last; the oldest beyond keepSessions are released
+
+	diagMu       sync.RWMutex
+	diagSnapshot DiagnosticsSnapshot
 }
 
 // keepSessions is how many play sessions keep their streams: the one
 // playing, the one before (a quick back), and one preloaded.
 const keepSessions = 3
 
+// maxKeepSessions returns the session retention budget for the current OS.
+// The iOS and Android phone apps keep 4 sessions so [prev, current, next1,
+// next2] coexist during 3-slot warm preloading without evicting one another.
+func maxKeepSessions() int {
+	if runtime.GOOS == "ios" || runtime.GOOS == "android" {
+		return 4
+	}
+	return keepSessions
+}
+
+// maxMultiLiveSessions is how many live sessions a KeepLive play keeps
+// pulling at once: the iOS app's 1+2 and 2x2 live grids.
+const maxMultiLiveSessions = 4
+
 // Start starts a core over dataDir and cacheDir. It points the process's
 // config, cache and temp directories there, as the packages find their
-// files through os.UserConfigDir (Douyin's and TikTok's cookies).
+// files through os.UserConfigDir (Douyin's and TikTok's cookies). iOS is
+// the exception: see checkIOSDataDir.
 func Start(dataDir, cacheDir string, cfg Config) (*Core, error) {
 	if dataDir == "" || cacheDir == "" {
 		return nil, errors.New("core: dataDir and cacheDir are required")
@@ -100,8 +126,14 @@ func Start(dataDir, cacheDir string, cfg Config) (*Core, error) {
 	}
 	// An update APK has served its purpose once the core starts again (#304).
 	_ = os.RemoveAll(filepath.Join(cacheDir, "update"))
-	for k, v := range map[string]string{"HOME": dataDir, "XDG_CONFIG_HOME": dataDir, "XDG_CACHE_HOME": cacheDir} {
-		os.Setenv(k, v)
+	if runtime.GOOS == "ios" {
+		if err := checkIOSDataDir(dataDir); err != nil {
+			return nil, err
+		}
+	} else {
+		for k, v := range map[string]string{"HOME": dataDir, "XDG_CONFIG_HOME": dataDir, "XDG_CACHE_HOME": cacheDir} {
+			os.Setenv(k, v)
+		}
 	}
 	if runtime.GOOS == "android" { // its default, /data/local/tmp, is not the app's to write
 		os.Setenv("TMPDIR", cacheDir)
@@ -162,6 +194,7 @@ func Start(dataDir, cacheDir string, cfg Config) (*Core, error) {
 	c.syncPluginModes()
 	c.env.settings.updateAllModes(c.allModes())
 	registerEnvCore(c.env, c)
+	c.downloads = openDownloads(c)
 	if err := c.listen(); err != nil {
 		c.Stop()
 		return nil, err
@@ -175,15 +208,22 @@ func (c *Core) listen() error {
 	if err != nil {
 		return err
 	}
-	c.env.apiBase = "http://" + ln.Addr().String()
-	c.api = &http.Server{Handler: c.routes(), ReadHeaderTimeout: 10 * time.Second}
-	go c.api.Serve(ln)
+	apiBase := "http://" + ln.Addr().String()
+	apiSrv := &http.Server{Handler: c.routes(), ReadHeaderTimeout: 10 * time.Second}
+	c.mu.Lock()
+	c.apiLn = ln
+	c.api = apiSrv
+	c.env.apiBase = apiBase
+	c.mu.Unlock()
+	go apiSrv.Serve(ln)
 
 	mediaAddr, err := media.LoopbackAddr()
 	if err != nil {
 		return err
 	}
-	c.info = Info{APIBaseURL: c.env.apiBase, MediaBaseURL: "http://" + mediaAddr, Token: c.env.token}
+	c.mu.Lock()
+	c.info = Info{APIBaseURL: apiBase, MediaBaseURL: "http://" + mediaAddr, Token: c.env.token}
+	c.mu.Unlock()
 
 	if c.cfg.EnableRemoteWeb {
 		rl, err := net.Listen("tcp", net.JoinHostPort("", strconv.Itoa(c.cfg.RemotePort)))
@@ -193,7 +233,9 @@ func (c *Core) listen() error {
 		_, c.remotePort, _ = net.SplitHostPort(rl.Addr().String())
 		c.remote = &http.Server{Handler: c.remoteRoutes(), ReadHeaderTimeout: 10 * time.Second}
 		go c.remote.Serve(rl)
+		c.mu.Lock()
 		c.info.RemoteWebURL = c.remoteWebURL()
+		c.mu.Unlock()
 	}
 	return nil
 }
@@ -273,7 +315,146 @@ func pickLANIP(routeIP net.IP, ifaces []companion.LANInterface) string {
 }
 
 // Info is the running core's addresses and token.
-func (c *Core) Info() Info { return c.info }
+func (c *Core) Info() Info {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.info
+}
+
+func closeDefaultIdleConnections() {
+	if tr, ok := http.DefaultTransport.(*http.Transport); ok && tr != nil {
+		tr.CloseIdleConnections()
+	}
+}
+
+func probeCoreAPIHealth(apiBase, token string, timeout time.Duration) bool {
+	tr := &http.Transport{
+		Proxy:             nil,
+		DisableKeepAlives: true,
+		DialContext: (&net.Dialer{
+			Timeout: timeout,
+		}).DialContext,
+	}
+	defer tr.CloseIdleConnections()
+	req, err := http.NewRequest(http.MethodGet, strings.TrimRight(apiBase, "/")+"/api/v1/health", nil)
+	if err != nil {
+		return false
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := (&http.Client{Transport: tr, Timeout: timeout}).Do(req)
+	if err != nil {
+		return false
+	}
+	_ = resp.Body.Close()
+	return resp.StatusCode == http.StatusOK
+}
+
+// Suspend prepares the core for OS background suspension (iOS): closes pooled
+// idle upstream connections and drops active media headRest streams while
+// keeping registered routes intact for fresh Range requests on resume.
+func (c *Core) Suspend() {
+	media.SuspendLoopback()
+	closeDefaultIdleConnections()
+	closeIdleImageConnections()
+}
+
+// Resume recovers the core after OS background suspension or network changes:
+// drops stale idle connections, probes /api/v1/health and the loopback media
+// proxy, and rebinds any reclaimed listener (preferring the previous port).
+func (c *Core) Resume() Info {
+	c.resumeMu.Lock()
+	defer c.resumeMu.Unlock()
+
+	closeDefaultIdleConnections()
+	closeIdleImageConnections()
+	media.DropIdleConnections()
+
+	c.mu.Lock()
+	if c.stopped {
+		info := c.info
+		c.mu.Unlock()
+		return info
+	}
+	apiBase := c.env.apiBase
+	token := c.env.token
+	c.mu.Unlock()
+
+	if apiBase == "" || !probeCoreAPIHealth(apiBase, token, 250*time.Millisecond) {
+		c.rebindAPI(apiBase)
+	}
+
+	if mediaAddr, err := media.EnsureLoopbackAlive(); err == nil && mediaAddr != "" {
+		c.mu.Lock()
+		c.info.MediaBaseURL = "http://" + mediaAddr
+		c.mu.Unlock()
+	}
+
+	return c.Info()
+}
+
+func (c *Core) rebindAPI(prevAPIBase string) {
+	c.mu.Lock()
+	if c.stopped {
+		c.mu.Unlock()
+		return
+	}
+	oldSrv := c.api
+	oldLn := c.apiLn
+	c.api = nil
+	c.apiLn = nil
+	c.mu.Unlock()
+
+	if oldSrv != nil {
+		_ = oldSrv.Close()
+	}
+	if oldLn != nil {
+		_ = oldLn.Close()
+	}
+
+	var preferAddr string
+	if u, err := url.Parse(prevAPIBase); err == nil && u.Host != "" {
+		if h, port, err := net.SplitHostPort(u.Host); err == nil && port != "" && port != "0" {
+			if h == "" {
+				h = "127.0.0.1"
+			}
+			preferAddr = net.JoinHostPort(h, port)
+		}
+	} else if c.cfg.APIPort > 0 {
+		preferAddr = net.JoinHostPort("127.0.0.1", strconv.Itoa(c.cfg.APIPort))
+	}
+
+	var (
+		ln  net.Listener
+		err error
+	)
+	if preferAddr != "" {
+		ln, err = net.Listen("tcp", preferAddr)
+	}
+	if ln == nil || err != nil {
+		ln, err = net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			return
+		}
+	}
+
+	srv := &http.Server{Handler: c.routes(), ReadHeaderTimeout: 10 * time.Second}
+	newBase := "http://" + ln.Addr().String()
+	c.mu.Lock()
+	if c.stopped {
+		c.mu.Unlock()
+		_ = ln.Close()
+		return
+	}
+	c.apiLn = ln
+	c.api = srv
+	c.env.apiBase = newBase
+	c.info.APIBaseURL = newBase
+	c.mu.Unlock()
+
+	go srv.Serve(ln)
+}
 
 // Plugins returns the core's dynamic plugin registry.
 func (c *Core) Plugins() *plugin.Registry { return c.plugins }
@@ -291,10 +472,23 @@ func (c *Core) Stop() {
 	if c.comp != nil {
 		c.comp.close()
 	}
-	for _, s := range []*http.Server{c.api, c.remote} {
+	c.mu.Lock()
+	c.stopped = true
+	apiSrv := c.api
+	apiLn := c.apiLn
+	c.api = nil
+	c.apiLn = nil
+	c.mu.Unlock()
+	for _, s := range []*http.Server{apiSrv, c.remote} {
 		if s != nil {
 			_ = s.Shutdown(ctx)
 		}
+	}
+	if apiLn != nil {
+		_ = apiLn.Close()
+	}
+	if c.downloads != nil {
+		c.downloads.close()
 	}
 	c.mu.Lock()
 	sessions := c.sessions
@@ -557,15 +751,30 @@ func (e *env) loadedPeerMode(m Mode) adapter {
 
 // addSession keeps s and releases the sessions it pushes out. When s is a live
 // session, older live sessions are released immediately so background FLV/TS/SABR
-// live pullers never stack up across channel switches (#468).
-func (c *Core) addSession(s *PlayScope) {
+// live pullers never stack up across channel switches (#468). A keepLive live
+// session joins a live grid instead: the older live sessions stay, up to
+// maxMultiLiveSessions with s, and do not count against keepSessions.
+func (c *Core) addSession(s *PlayScope, keepLive bool) {
 	c.mu.Lock()
 	var drop []*PlayScope
-	if s.isLive() {
-		kept := make([]*PlayScope, 0, len(c.sessions))
+	live := s.isLive()
+	grid := live && keepLive
+	if live {
+		older := 0 // older live sessions s keeps beside it
+		if grid {
+			older = maxMultiLiveSessions - 1
+		}
+		lives := 0
 		for _, old := range c.sessions {
 			if old.isLive() {
+				lives++
+			}
+		}
+		kept := make([]*PlayScope, 0, len(c.sessions))
+		for _, old := range c.sessions { // oldest first
+			if lives > older && old.isLive() {
 				drop = append(drop, old)
+				lives--
 			} else {
 				kept = append(kept, old)
 			}
@@ -573,7 +782,7 @@ func (c *Core) addSession(s *PlayScope) {
 		c.sessions = kept
 	}
 	c.sessions = append(c.sessions, s)
-	if n := len(c.sessions) - keepSessions; n > 0 {
+	if n := len(c.sessions) - maxKeepSessions(); n > 0 && !grid {
 		drop = append(drop, c.sessions[:n]...)
 		c.sessions = append([]*PlayScope(nil), c.sessions[n:]...)
 	}
@@ -581,6 +790,37 @@ func (c *Core) addSession(s *PlayScope) {
 	for _, old := range drop {
 		old.release()
 	}
+}
+
+// checkIOSDataDir holds the iOS path invariant: dataDir is the app's
+// Application Support directory. iOS keeps the process's HOME, the app
+// container that Foundation, WKWebView and UserDefaults read, so
+// os.UserConfigDir() is $HOME/Library/Application Support whatever the core
+// sets. dy and tiktok keep their cookies under it, and Start puts the profile
+// (Douyin/) and plugins beside them; with dataDir the same directory,
+// hub.json, tv-settings.json and crash.log join them, and the core's files
+// live in Application Support and cacheDir alone.
+//
+// A host that loads the app into its own process, as LiveContainer does,
+// can leave HOME unset (#953). dataDir, which Foundation resolved inside
+// the app's container, is then $HOME/Library/Application Support, so HOME
+// is set to its grandparent and every os.UserConfigDir() caller agrees.
+func checkIOSDataDir(dataDir string) error {
+	if os.Getenv("HOME") == "" {
+		os.Setenv("HOME", filepath.Dir(filepath.Dir(filepath.Clean(dataDir))))
+	}
+	profile, err := os.UserConfigDir()
+	if err != nil {
+		return err
+	}
+	d, err := os.Stat(dataDir)
+	if err != nil {
+		return err
+	}
+	if p, err := os.Stat(profile); err != nil || !os.SameFile(d, p) {
+		return errors.New("core: on iOS dataDir must be Application Support (" + profile + "), not " + dataDir)
+	}
+	return nil
 }
 
 // closeSession removes and releases the play session with id (#468).

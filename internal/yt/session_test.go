@@ -134,6 +134,22 @@ func checkSession(t *testing.T, c *Client, name string) {
 	check("reloaded", New(c.cfg))
 }
 
+func TestSessionRevocationNotifiesAfterClearing(t *testing.T) {
+	c, tr := newSessionTestClient(t)
+	tr.login(t, c, "A")
+	notified := false
+	c.cfg.OnSessionExpired = func() { notified = !c.HasSession() }
+	done := make(chan error, 1)
+	go func() {
+		_, err := c.ensureAccessToken(t.Context(), true)
+		done <- err
+	}()
+	tr.next(t, tokenPath).respond(http.StatusBadRequest, `{"error":"invalid_grant"}`)
+	if err := <-done; !errors.Is(err, ErrNeedLogin) || !notified {
+		t.Fatalf("revocation notification=%v, err=%v", notified, err)
+	}
+}
+
 func TestSessionRefreshAfterLogout(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

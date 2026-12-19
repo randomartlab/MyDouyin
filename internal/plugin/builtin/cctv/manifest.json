@@ -1,0 +1,88 @@
+{
+  "id": "cctv",
+  "version": "0.1.0",
+  "name": "MyCCTV",
+  "label": "央视直播",
+  "aliases": ["cctv", "tvlive", "央视", "电视直播", "tv", "cntv"],
+  "group": "live_hub",
+  "accentColor": "#C8281E",
+  "entry": "plugin.ts",
+  "icon": "icon.svg",
+  "iconPng": "icon.png",
+  "searchHint": "搜索频道名称、编号或节目名（如 CCTV-5、新闻、电影）…",
+  "network": {
+    "baseUrl": "https://api.cntv.cn",
+    "proxyPolicy": "direct",
+    "allowedHosts": [
+      "api.cntv.cn",
+      "vdnx.live.cntv.cn",
+      "vdnxbk.live.cntv.cn",
+      "vdn.live.cntv.cn",
+      "*.liveplay.myqcloud.com",
+      "*.kcdnvip.com",
+      "*.myalicdn.com",
+      "*.wscdns.com",
+      "*.volcfcdn.com",
+      "*.bdydns.com"
+    ],
+    "imageReferer": "https://tv.cctv.com/"
+  },
+  "capabilities": [
+    "home",
+    "catalog",
+    "detail",
+    "search",
+    "suggest"
+  ],
+  "channels": [
+    { "id": "home", "title": "推荐", "kind": "shelves" },
+    {
+      "id": "all",
+      "title": "全部频道",
+      "kind": "grid",
+      "filters": [
+        {
+          "key": "category",
+          "label": "分类",
+          "options": [
+            { "value": "", "label": "全部" },
+            { "value": "news", "label": "综合新闻" },
+            { "value": "ent", "label": "综艺影视" },
+            { "value": "sports", "label": "体育" },
+            { "value": "doc", "label": "纪实科教" },
+            { "value": "kids", "label": "少儿" },
+            { "value": "intl", "label": "国际" },
+            { "value": "uhd", "label": "超高清" }
+          ]
+        }
+      ]
+    }
+  ],
+  "routes": [
+    { "id": "auto", "name": "智能优选", "providerId": "" },
+    { "id": "primary", "name": "主线路", "providerId": "primary" },
+    { "id": "fallback", "name": "备用线路", "providerId": "fallback" }
+  ],
+  "catalogFilters": [
+    {
+      "key": "category",
+      "label": "分类",
+      "options": [
+        { "value": "", "label": "全部" },
+        { "value": "news", "label": "综合新闻" },
+        { "value": "ent", "label": "综艺影视" },
+        { "value": "sports", "label": "体育" },
+        { "value": "doc", "label": "纪实科教" },
+        { "value": "kids", "label": "少儿" },
+        { "value": "intl", "label": "国际" },
+        { "value": "uhd", "label": "超高清" }
+      ]
+    }
+  ],
+  "open": {
+    "urlHosts": ["tv.cctv.com"],
+    "idPattern": "\\b(cctv(?:5plus|jilu|child|4k|europe|america|1[0-7]|[1-9]))\\b",
+    "idQueryParams": ["id", "channel", "c"],
+    "searchQueryParams": ["q", "query"]
+  }
+}

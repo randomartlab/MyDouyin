@@ -113,6 +113,7 @@ class HongguoCloudSyncTest {
     @After
     fun tearDown() {
         server.shutdown()
+        ShadowLooper.idleMainLooper()
     }
 
     private fun jsonResponse(body: String): MockResponse =

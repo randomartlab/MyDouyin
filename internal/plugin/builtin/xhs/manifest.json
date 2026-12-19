@@ -1,0 +1,172 @@
+{
+  "id": "xhs",
+  "version": "0.2.5",
+  "name": "MyXHS",
+  "label": "小红书",
+  "aliases": [
+    "xhs",
+    "xiaohongshu",
+    "redbook",
+    "myxhs",
+    "小红书",
+    "red"
+  ],
+  "group": "video_community",
+  "accentColor": "#FF2442",
+  "layout": "waterfall",
+  "entry": "plugin.ts",
+  "icon": "icon.svg",
+  "iconPng": "icon.png",
+  "searchHint": "搜索笔记、博主或粘贴 xiaohongshu.com 链接直开…",
+  "network": {
+    "baseUrl": "https://edith.xiaohongshu.com",
+    "loginUrl": "https://edith.xiaohongshu.com/api/sns/web/v2/user/me",
+    "proxyPolicy": "system",
+    "allowedHosts": [
+      "*.xiaohongshu.com",
+      "*.xhscdn.com",
+      "*.xhscdn.net"
+    ],
+    "imageReferer": "https://www.xiaohongshu.com/"
+  },
+  "capabilities": [
+    "home",
+    "catalog",
+    "detail",
+    "search",
+    "suggest",
+    "cookie_auth",
+    "qr_login",
+    "comments",
+    "comment_post",
+    "interact"
+  ],
+  "channels": [
+    {
+      "id": "explore",
+      "title": "发现",
+      "kind": "grid",
+      "filters": [
+        {
+          "key": "category",
+          "label": "频道",
+          "options": [
+            {
+              "value": "home",
+              "label": "推荐"
+            },
+            {
+              "value": "fashion",
+              "label": "穿搭"
+            },
+            {
+              "value": "food",
+              "label": "美食"
+            },
+            {
+              "value": "cosmetics",
+              "label": "彩妆"
+            },
+            {
+              "value": "movie",
+              "label": "影视"
+            },
+            {
+              "value": "career",
+              "label": "职场"
+            },
+            {
+              "value": "love",
+              "label": "情感"
+            },
+            {
+              "value": "household",
+              "label": "家居"
+            },
+            {
+              "value": "gaming",
+              "label": "游戏"
+            },
+            {
+              "value": "travel",
+              "label": "旅行"
+            },
+            {
+              "value": "fitness",
+              "label": "健身"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "video",
+      "title": "视频",
+      "kind": "short_feed"
+    }
+  ],
+  "catalogFilters": [
+    {
+      "key": "sort",
+      "label": "排序",
+      "options": [
+        {
+          "value": "general",
+          "label": "综合"
+        },
+        {
+          "value": "latest",
+          "label": "最新"
+        },
+        {
+          "value": "hot",
+          "label": "最热"
+        },
+        {
+          "value": "comments",
+          "label": "评论最多"
+        },
+        {
+          "value": "collects",
+          "label": "收藏最多"
+        }
+      ]
+    },
+    {
+      "key": "note_type",
+      "label": "类型",
+      "options": [
+        {
+          "value": "",
+          "label": "全部"
+        },
+        {
+          "value": "video",
+          "label": "视频"
+        },
+        {
+          "value": "image",
+          "label": "图文"
+        }
+      ]
+    }
+  ],
+  "open": {
+    "urlHosts": [
+      "xiaohongshu.com",
+      "xhslink.com"
+    ],
+    "idPattern": "\\b([0-9a-f]{24})\\b",
+    "idQueryParams": [
+      "note_id",
+      "id",
+      "noteid"
+    ],
+    "searchQueryParams": [
+      "keyword",
+      "query",
+      "q",
+      "keyword="
+    ]
+  }
+}

@@ -78,6 +78,30 @@ func newPGCResumeApp(t *testing.T, svc *stubBiliService) (*app, *ui.Tester, *bil
 	return a, tt, opened
 }
 
+func TestBiliPGCDrawer(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		page bili.CommentPage
+		want int
+	}{
+		{"comments", bili.CommentPage{Total: 1, Items: []bili.Comment{{RPID: 1, Content: "首条评论"}}}, biliDrawerTabComments},
+		{"empty", bili.CommentPage{}, biliDrawerTabParts},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, tt, _ := newPGCResumeApp(t, &stubBiliService{
+				commentsFn: func(context.Context, int64, string, int) (bili.CommentPage, error) { return tc.page, nil },
+			})
+			a.biliOpenPGC(47836, 0, "测试番剧", "")
+			bp := a.bili.player
+			waitUntil(t, a, tt, "episode comments", func() bool { return bp.comments.loaded })
+			tt.Frame()
+			if bp.drawerTab != tc.want {
+				t.Fatalf("selected tab %d, want %d", bp.drawerTab, tc.want)
+			}
+		})
+	}
+}
+
 // Opened from a card, a season waits for B站's word, picks up where it was
 // left, says so once the picture shows, and 从头播放 takes the episode back
 // to its start (#302).

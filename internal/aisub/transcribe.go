@@ -23,7 +23,7 @@ type transcription struct {
 	Segments []transcriptionSegment `json:"segments"`
 }
 
-type transcriptionSegment = struct {
+type transcriptionSegment struct {
 	Start    float64 `json:"start"`
 	End      float64 `json:"end"`
 	Text     string  `json:"text"`
@@ -31,6 +31,9 @@ type transcriptionSegment = struct {
 }
 
 func transcribe(ctx context.Context, client *http.Client, cfg Config, pcm []int16) (transcription, error) {
+	if cfg.LocalASR {
+		return transcribeLocal(ctx, cfg, pcm)
+	}
 	reply, err := requestTranscription(ctx, client, cfg, pcm, "verbose_json", true)
 	var status endpointStatus
 	if errors.As(err, &status) && (status == 400 || status == 422) {

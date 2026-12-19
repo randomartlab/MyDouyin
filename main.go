@@ -15,6 +15,7 @@ func main() {
 	// the soft limit nudges the scavenger after bursty cover or JSON decodes.
 	debug.SetGCPercent(25)
 	debug.SetMemoryLimit(256 << 20)
+	app.InitRuntimePaths()
 	if code, handled := app.RunCLI(os.Args[1:], os.Stdout, os.Stderr); handled {
 		os.Exit(code)
 	}

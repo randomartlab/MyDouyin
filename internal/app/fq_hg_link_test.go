@@ -391,6 +391,7 @@ func TestHubSearchIncludesFanqieResultsAndOpenNative(t *testing.T) {
 	a.newFQService = func(cfg fq.Config) (*fq.Service, error) {
 		cfg.Dir = dir
 		cfg.DisableOHG = true
+		cfg.DisableAppChannel = true
 		cfg.WebBaseURL = srv.URL
 		cfg.SearchBaseURL = srv.URL
 		cfg.HTTPClient = srv.Client()
@@ -398,6 +399,7 @@ func TestHubSearchIncludesFanqieResultsAndOpenNative(t *testing.T) {
 		cfg.Burst = 100
 		return fq.NewService(cfg)
 	}
+	t.Cleanup(func() { a.fqClose() })
 
 	tt := newTester(a)
 	a.openHubSearch("十日")

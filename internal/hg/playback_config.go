@@ -83,8 +83,8 @@ func ptr[T any](v T) *T {
 func DefaultPlaybackConfig() PlaybackConfig {
 	return PlaybackConfig{
 		SchemaVersion: playbackConfigSchemaVersion,
-		Revision:      1,
-		Routes:        []PlaybackRoute{RouteV5Player, RouteVideoTab, RouteLegacy},
+		Revision:      2,
+		Routes:        []PlaybackRoute{RouteV5Player, RouteV5, RouteVideoTab, RouteLegacy},
 		V5PlayerPath:  defaultV5PlayerPath,
 		V5Path:        defaultV5Path,
 		VideoTabPath:  defaultVideoTabPath,
@@ -421,6 +421,15 @@ func mergePlaybackConfigDefaults(cfg PlaybackConfig) PlaybackConfig {
 	return out
 }
 
+// Upgrade only the signed copy of the original defaults, which omitted V5.
+// Keep the signed payload intact for verification and disk caching.
+func effectivePlaybackConfig(cfg PlaybackConfig) PlaybackConfig {
+	if cfg.Revision == 1 && cfg.Equal(PlaybackConfig{Routes: []PlaybackRoute{RouteV5Player, RouteVideoTab, RouteLegacy}}) {
+		return DefaultPlaybackConfig()
+	}
+	return cfg
+}
+
 type playbackConfigStore struct {
 	mu        sync.Mutex
 	diskMu    sync.Mutex
@@ -468,7 +477,7 @@ func newPlaybackConfigStore(url, pubKeyB64, diskPath string, hc *http.Client) *p
 	if diskPath != "" && len(pub) == ed25519.PublicKeySize {
 		if raw, err := readFileBounded(diskPath, playbackConfigMaxBytes+1); err == nil {
 			if cfg, err := VerifyPlaybackConfig(raw, pub); err == nil {
-				s.current = cfg
+				s.current = effectivePlaybackConfig(cfg)
 			}
 		}
 	}
@@ -632,7 +641,7 @@ func (s *playbackConfigStore) fetchAndVerify(ctx context.Context) (PlaybackConfi
 	if err != nil {
 		return PlaybackConfig{}, nil, err
 	}
-	return cfg, raw, nil
+	return effectivePlaybackConfig(cfg), raw, nil
 }
 
 func (s *playbackConfigStore) saveDisk(raw []byte, seq uint64) {

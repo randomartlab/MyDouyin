@@ -1,6 +1,10 @@
 package app
 
 import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
@@ -37,6 +41,41 @@ func clearDouyinSession(session string) {
 	}
 }
 
+// douyinAccountCookies reads the douyin.com cookies of an account's WebView
+// session; tests swap it, as the real one needs the WebView's store.
+var douyinAccountCookies = func(session string) ([]dy.Cookie, error) {
+	cs, err := sessionCookies(douyinSession(session), "douyin.com")
+	return dyCookies(cs), err
+}
+
+// douyinLoginsExport is every Douyin account kept under root (the config
+// dir), each with its session's cookies, as dy.LoginsFile holds them: a
+// phone or TV synced from here can switch between them (#787). Nil with
+// no account logged in.
+func douyinLoginsExport(root string) []byte {
+	raw, err := os.ReadFile(filepath.Join(root, "Douyin", "accounts.json"))
+	if err != nil {
+		return nil
+	}
+	var accs dy.Accounts
+	if json.Unmarshal(raw, &accs) != nil {
+		return nil
+	}
+	var list []dy.SavedLogin
+	for _, acc := range accs.List {
+		cs, err := douyinAccountCookies(acc.Session)
+		if err != nil || !dy.LoggedIn(cs) {
+			continue
+		}
+		list = append(list, dy.SavedLogin{UID: acc.UID, SecUID: acc.SecUID, Name: acc.Name, Avatar: acc.Avatar, Cookies: cs})
+	}
+	if len(list) == 0 {
+		return nil
+	}
+	b, _ := json.Marshal(list)
+	return b
+}
+
 func (a *app) saveAccounts() {
 	if err := a.c.SaveAccounts(a.accounts); err != nil {
 		a.toast = "账号列表没保存：" + err.Error()
@@ -54,15 +93,14 @@ func (a *app) enterSession(session string) {
 
 // resetAccount drops what the account in use showed and kept: its profile,
 // lists and follows, the state of its videos, and the lists loaded for it,
-// which load anew for the next.
+// which load anew for the next. The next account opens as a launch does, on
+// the settings' 默认首页 (#836).
 func (a *app) resetAccount() {
 	a.acctGen++
+	a.stopDMWatch()
 	a.signedIn = false
 	if !a.isTikTok() && len(a.pages) > 0 {
-		r := a.pages[0]
-		if a.isMine(r) {
-			r = a.picks
-		}
+		r := a.launchRoot()
 		if a.held != nil {
 			a.release(a.held)
 		}
@@ -145,6 +183,7 @@ func (a *app) switchAccount(session string) {
 				return
 			}
 			a.signedIn = true
+			a.syncDMWatch()
 			a.toast = "已切换账号"
 			a.loadAccount()
 			go a.c.RefreshGuard()
@@ -165,6 +204,8 @@ func (a *app) restoreLogin(session string) {
 			a.acctBusy = false
 			if err != nil {
 				a.toast = "登录状态没读到：" + err.Error()
+			} else {
+				a.syncDMWatch()
 			}
 		})
 	}()

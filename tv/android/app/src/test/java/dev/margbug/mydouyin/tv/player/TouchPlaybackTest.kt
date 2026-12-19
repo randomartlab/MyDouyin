@@ -7,6 +7,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
+import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.AspectRatioFrameLayout
 import dev.margbug.mydouyin.tv.core.InteractAction
@@ -18,6 +19,11 @@ import dev.margbug.mydouyin.tv.core.TvSettings
 import dev.margbug.mydouyin.tv.core.VideoScaleMode
 import dev.margbug.mydouyin.tv.ui.SleepTimerPreset
 import dev.margbug.mydouyin.tv.ui.SleepTimerState
+import dev.margbug.mydouyin.tv.ui.TouchScreenOrientation
+import dev.margbug.mydouyin.tv.ui.phone.phoneLongExitRotation
+import dev.margbug.mydouyin.tv.ui.TvPlayerClockMode
+import java.time.Instant
+import java.time.ZoneId
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import org.junit.Assert.assertEquals
@@ -58,6 +64,68 @@ class TouchPlaybackTest {
     }
 
     @Test
+    fun longPlayerExitRespectsLocksWhileAutoLeavesLandscape() {
+        fun afterExit(pref: TouchScreenOrientation) = touchPlayerOrientation(
+            412, 1.77f, phoneLongExitRotation(pref), ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED,
+            autoLandscape = false, orientationPref = pref,
+        )
+        assertEquals(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE, afterExit(TouchScreenOrientation.LANDSCAPE))
+        assertEquals(ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT, afterExit(TouchScreenOrientation.PORTRAIT))
+        assertEquals(ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT, afterExit(TouchScreenOrientation.AUTO))
+    }
+
+    @Test
+    fun mixedVideoSizesRespectTheDevicePreferenceUntilManuallyRotated() {
+        val original = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        val portrait = ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+        val landscape = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        assertEquals(original, TouchScreenOrientation.AUTO.baseActivityOrientation())
+        assertEquals(portrait, TouchScreenOrientation.PORTRAIT.baseActivityOrientation())
+        assertEquals(landscape, TouchScreenOrientation.LANDSCAPE.baseActivityOrientation())
+        for (width in listOf(390, 720)) {
+            for (aspect in listOf(1.77f, 0.56f, null)) {
+                for (auto in listOf(true, false)) {
+                    fun target(pref: TouchScreenOrientation, manual: Boolean? = null) =
+                        touchPlayerOrientation(width, aspect, manual, original, auto, pref)
+                    val expectedAuto = when {
+                        !auto || width == 720 -> original
+                        aspect == null -> null
+                        aspect == 1.77f -> landscape
+                        else -> original
+                    }
+                    assertEquals(expectedAuto, target(TouchScreenOrientation.AUTO))
+                    assertEquals(portrait, target(TouchScreenOrientation.PORTRAIT))
+                    assertEquals(landscape, target(TouchScreenOrientation.LANDSCAPE))
+                    assertEquals(landscape, target(TouchScreenOrientation.PORTRAIT, true))
+                    assertEquals(portrait, target(TouchScreenOrientation.LANDSCAPE, false))
+                }
+            }
+        }
+    }
+
+    @Test
+    fun tvClockFollowsControlsUnlessHiddenByCleanScreenOrRightPanel() {
+        for (chrome in listOf(false, true)) {
+            assertFalse(shouldShowTvPlayerClock(TvPlayerClockMode.OFF, chrome))
+            assertEquals(chrome, shouldShowTvPlayerClock(TvPlayerClockMode.WITH_CONTROLS, chrome))
+            assertTrue(shouldShowTvPlayerClock(TvPlayerClockMode.ALWAYS, chrome))
+            for (mode in TvPlayerClockMode.entries) {
+                assertFalse(shouldShowTvPlayerClock(mode, chrome, cleanScreen = true))
+                assertFalse(shouldShowTvPlayerClock(mode, chrome, rightDrawerOpen = true))
+            }
+        }
+    }
+
+    @Test
+    fun clockUsesLocal24HourTimeAcrossMidnightAndNoon() {
+        val zone = ZoneId.of("Asia/Shanghai")
+        val midnight = Instant.parse("2026-12-12T16:00:00Z").toEpochMilli()
+        assertEquals("23:59", formatWallClockHm(midnight - 1, zone))
+        assertEquals("00:00", formatWallClockHm(midnight, zone))
+        assertEquals("12:05", formatWallClockHm(midnight + 725 * 60_000L, zone))
+    }
+
+    @Test
     fun videoFitsBothScreenOrientationsWithoutCropping() {
         val wide = 16f / 9f
         val tall = 9f / 16f
@@ -73,7 +141,12 @@ class TouchPlaybackTest {
     fun videoScaleModesMapToExpectedResizeModeAndCoverScale() {
         assertEquals(AspectRatioFrameLayout.RESIZE_MODE_FIT, VideoScaleMode.FIT_CENTER.playerResizeMode())
         assertEquals(AspectRatioFrameLayout.RESIZE_MODE_FIT, VideoScaleMode.FIT_TOP.playerResizeMode())
-        assertEquals(AspectRatioFrameLayout.RESIZE_MODE_ZOOM, VideoScaleMode.CROP_ZOOM.playerResizeMode())
+        // 铺满裁切 keeps the view inside the stage and crops in the decoder (#866).
+        assertEquals(AspectRatioFrameLayout.RESIZE_MODE_FILL, VideoScaleMode.CROP_ZOOM.playerResizeMode())
+        assertEquals(C.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING, VideoScaleMode.CROP_ZOOM.videoScalingMode())
+        assertEquals(C.VIDEO_SCALING_MODE_SCALE_TO_FIT, VideoScaleMode.FIT_CENTER.videoScalingMode())
+        assertEquals(C.VIDEO_SCALING_MODE_SCALE_TO_FIT, VideoScaleMode.FIT_TOP.videoScalingMode())
+        assertEquals(C.VIDEO_SCALING_MODE_SCALE_TO_FIT, VideoScaleMode.STRETCH_FILL.videoScalingMode())
         assertEquals(AspectRatioFrameLayout.RESIZE_MODE_FILL, VideoScaleMode.STRETCH_FILL.playerResizeMode())
 
         assertEquals(ContentScale.Fit, VideoScaleMode.FIT_CENTER.coverContentScale())
@@ -105,7 +178,7 @@ class TouchPlaybackTest {
         assertFalse(pFitTop.fillsParent)
 
         val pCrop = resolveTouchStageLayout(VideoScaleMode.CROP_ZOOM, 412.dp, 915.dp, vertical, topSafeInset = 36.dp)
-        assertEquals(AspectRatioFrameLayout.RESIZE_MODE_ZOOM, pCrop.resizeMode)
+        assertEquals(AspectRatioFrameLayout.RESIZE_MODE_FILL, pCrop.resizeMode)
         assertEquals(ContentScale.Crop, pCrop.coverScale)
         assertEquals(Alignment.Center, pCrop.alignment)
         assertEquals(0.dp, pCrop.topPadding)
@@ -233,9 +306,18 @@ class TouchPlaybackTest {
     fun shortFeedShowsOnlySupportedInteractionsAndRetainsTheirSelection() {
         val actions = PlayActions(canLike = true, liked = true, likeCount = 27, canFollow = true)
         val buttons = shortFeedButtons(session(actions), clean = false).filter { it.action is DockAction.Interact }
-        assertEquals(listOf(InteractAction.LIKE, InteractAction.FOLLOW), buttons.map { (it.action as DockAction.Interact).action })
-        assertEquals(listOf("点赞 27", "关注"), buttons.map { it.text })
-        assertEquals(listOf(true, false), buttons.map { it.selected })
+        assertEquals(listOf(InteractAction.FOLLOW, InteractAction.LIKE), buttons.map { (it.action as DockAction.Interact).action })
+        assertEquals(listOf("关注", "点赞 27"), buttons.map { it.text })
+        assertEquals(listOf(false, true), buttons.map { it.selected })
+    }
+
+    @Test
+    fun followPrecedesLikeAndCollectEvenWhenAlreadyFollowing() {
+        val actions = PlayActions(canFollow = true, followed = true, canLike = true, canCollect = true)
+        val buttons = shortFeedButtons(session(actions), clean = false)
+        assertEquals(DockAction.Interact(InteractAction.FOLLOW), buttons.first().action)
+        assertEquals(listOf("已关注", "点赞", "收藏"), buttons.take(3).map { it.text })
+        assertTrue(buttons.first().selected)
     }
 
     @Test

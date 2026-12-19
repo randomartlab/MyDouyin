@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -57,7 +58,9 @@ func (a *app) hubProviders() []hub.Provider {
 		ps = append(ps, ttHubProvider{a: a})
 	}
 	if a.hg != nil && a.hg.svc != nil {
-		ps = append(ps, hgHubProvider{a: a, h: a.hg})
+		h := a.hg
+		ps = append(ps, hgHubProvider{svc: h.svc, hist: h.hist,
+			cloud: slices.Clone(h.auth.cloudHistory()), read: h.auth.histRead})
 	}
 	if a.bili != nil && a.bili.svc != nil {
 		ps = append(ps, biliHubProvider{a: a, b: a.bili})
@@ -75,27 +78,30 @@ func (a *app) hubProviders() []hub.Provider {
 		ps = append(ps, fqHubProvider{svc: a.fq.svc})
 	}
 	if a.ml != nil && a.ml.service() != nil {
-		ps = append(ps, liveHubProvider{a: a, l: a.ml})
+		ps = append(ps, newLiveHubProvider(a))
 	}
 	if a.xm != nil && a.xm.svc != nil {
 		ps = append(ps, xmHubProvider{x: a.xm})
 	}
 	for _, m := range a.pluginManifests() {
-		if strings.TrimSpace(m.ID) != "" {
-			ps = append(ps, pluginHubProvider{a: a, manifest: m})
+		if id := strings.TrimSpace(m.ID); id != "" {
+			p := pluginHubProvider{reg: a.pluginReg, manifest: m}
+			if pa := a.plugins[id]; pa != nil {
+				p.hist = pa.hist
+			}
+			if p.hist == nil {
+				p.histPath = a.pluginHistoryPath(id)
+			}
+			ps = append(ps, p)
 		}
 	}
 	return ps
 }
 
-// hubHistoryNow merges the local watch log with every server history ready,
-// newest first. Local always wins on time; a server copy adds metadata.
-func (a *app) hubHistoryNow(ctx context.Context) []hub.Item {
-	var local []hub.Item
-	if a.hub != nil {
-		local = a.hub.Recent(0)
-	}
-	server, _ := hub.RecentAll(ctx, a.hubProviders())
+// hubHistoryNow runs off the UI thread with providers captured before launch.
+func (a *app) hubHistoryNow(ctx context.Context, providers []hub.Provider) []hub.Item {
+	local := a.hub.Recent(0)
+	server, _ := hub.RecentAll(ctx, providers)
 	return a.hub.Visible(hub.Merge(local, server))
 }
 
@@ -133,6 +139,9 @@ func (p dyHubProvider) Search(_ context.Context, q string) ([]hub.Item, error) {
 func dyHubItems(vs []dy.Video, src hub.Source) []hub.Item {
 	out := make([]hub.Item, 0, len(vs))
 	for _, v := range vs {
+		if src == hub.Douyin && v.Live != nil {
+			v = normalizeLiveCardVideo(v)
+		}
 		if v.ID == "" {
 			continue
 		}
@@ -169,23 +178,29 @@ func (p ttHubProvider) Search(_ context.Context, q string) ([]hub.Item, error) {
 	return dyHubItems(vs, hub.TikTok), nil
 }
 
-// hgHubProvider serves MyHongguo. Its history is local already, so Recent
-// just reads the same store the 追剧 tab does.
+// Account fields belong to the UI thread. Recent can read the locked local
+// store and a snapshot of the signed-in account, including an offline fallback.
 type hgHubProvider struct {
-	a *app
-	h *hgApp
+	svc   hg.Service
+	hist  *hg.HistoryStore
+	cloud []hg.CloudProgress
+	read  *hgHistoryRead
 }
 
 func (p hgHubProvider) Source() hub.Source { return hub.Hongguo }
 
-func (p hgHubProvider) Recent(context.Context) ([]hub.Item, error) {
-	if p.h.hist == nil {
-		return nil, nil
+func (p hgHubProvider) Recent(ctx context.Context) ([]hub.Item, error) {
+	if p.read != nil {
+		select {
+		case <-p.read.done:
+			p.cloud = p.read.items
+		case <-ctx.Done():
+		}
 	}
-	entries := p.h.hist.Recent()
+	entries := hgMergeHistory(p.hist, p.cloud)
 	out := make([]hub.Item, 0, len(entries))
 	for _, e := range entries {
-		out = append(out, hgHubItem(e))
+		out = append(out, hgHubItem(e.WatchEntry))
 	}
 	return out, nil
 }
@@ -201,11 +216,12 @@ func hgHubItem(e hg.WatchEntry) hub.Item {
 		Duration:  e.Duration,
 		Progress:  e.Position,
 		WatchedAt: e.UpdatedAt,
+		RewoundAt: e.RewoundAt,
 	}
 }
 
 func (p hgHubProvider) Search(ctx context.Context, q string) ([]hub.Item, error) {
-	page, err := p.h.svc.Search(ctx, q, "", hg.SearchAll)
+	page, err := p.svc.Search(ctx, q, "", hg.SearchAll)
 	if err != nil {
 		return nil, err
 	}
@@ -470,18 +486,34 @@ func (p fqHubProvider) Search(ctx context.Context, q string) ([]hub.Item, error)
 // Recent returns watch log entries for hub.Live, while Search resolves direct live
 // links/commands via livehub.ResolveInput and matches subscribed channels.
 type liveHubProvider struct {
-	a *app
-	l *liveApp
+	log      *hub.Log
+	svc      liveService
+	channels []livepkg.Channel
+	statuses []livepkg.RoomStatus
+}
+
+// Take a UI-thread snapshot before Search runs on a worker.
+func newLiveHubProvider(a *app) liveHubProvider {
+	l := a.ml
+	p := liveHubProvider{log: a.hub, svc: l.service()}
+	if l.follows != nil {
+		p.channels = l.follows.List()
+		p.statuses = make([]livepkg.RoomStatus, len(p.channels))
+		for i, ch := range p.channels {
+			p.statuses[i], _ = l.roomStatus(ch)
+		}
+	}
+	return p
 }
 
 func (p liveHubProvider) Source() hub.Source { return hub.Live }
 
 func (p liveHubProvider) Recent(context.Context) ([]hub.Item, error) {
-	if p.a == nil || p.a.hub == nil {
+	if p.log == nil {
 		return nil, nil
 	}
 	var out []hub.Item
-	for _, it := range p.a.hub.Recent(0) {
+	for _, it := range p.log.Recent(0) {
 		if it.Source == hub.Live {
 			out = append(out, it)
 		}
@@ -491,26 +523,27 @@ func (p liveHubProvider) Recent(context.Context) ([]hub.Item, error) {
 
 func (p liveHubProvider) Search(ctx context.Context, q string) ([]hub.Item, error) {
 	q = strings.TrimSpace(q)
-	svc := p.l.service()
-	if q == "" || p.l == nil || svc == nil {
+	svc := p.svc
+	if q == "" || svc == nil {
 		return nil, nil
 	}
 	seen := map[string]bool{}
 	var out []hub.Item
 
 	if resolved, err := svc.ResolveInput(ctx, q, ""); err == nil && resolved.OK && livepkg.IsLivePlatform(resolved.Platform) && resolved.RoomID != "" {
-		id := liveEncodeHubID(resolved.Platform, resolved.RoomID)
+		id := liveEncodeHubID(resolved.Platform, resolved.RoomID, resolved.VideoID)
 		title := firstNonEmptyStr(resolved.SuggestedName, livePlatformLabel(resolved.Platform)+" "+resolved.RoomID)
 		author := resolved.SuggestedName
 		var cover string
 		sctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		if st, serr := svc.CheckStatus(sctx, resolved.Platform, resolved.RoomID); serr == nil {
+		target := firstNonEmptyStr(resolved.VideoID, resolved.RoomID)
+		if st, serr := svc.CheckStatus(sctx, resolved.Platform, target); serr == nil {
 			title = firstNonEmptyStr(st.Title, st.Anchor, title)
 			author = firstNonEmptyStr(st.Anchor, author)
 			cover = st.Cover
 		}
 		cancel()
-		seen[strings.ToLower(id)] = true
+		seen[liveSearchKey(livepkg.SearchRoom{Platform: resolved.Platform, RoomID: resolved.RoomID, VideoID: resolved.VideoID})] = true
 		out = append(out, hub.Item{
 			Source: hub.Live,
 			ID:     id,
@@ -521,36 +554,35 @@ func (p liveHubProvider) Search(ctx context.Context, q string) ([]hub.Item, erro
 		})
 	}
 
-	if p.l.follows != nil {
-		ql := strings.ToLower(q)
-		for _, ch := range p.l.follows.List() {
-			if !livepkg.IsLivePlatform(ch.Platform) {
-				continue
-			}
-			id := liveEncodeHubID(ch.Platform, ch.RoomID)
-			if id == "" || seen[strings.ToLower(id)] {
-				continue
-			}
-			st, _ := p.l.roomStatus(ch)
-			match := strings.Contains(strings.ToLower(ch.Name), ql) ||
-				strings.Contains(strings.ToLower(ch.RoomID), ql) ||
-				strings.Contains(strings.ToLower(ch.Group), ql) ||
-				strings.Contains(strings.ToLower(livePlatformLabel(ch.Platform)), ql) ||
-				strings.Contains(strings.ToLower(st.Title), ql) ||
-				strings.Contains(strings.ToLower(st.Anchor), ql)
-			if !match {
-				continue
-			}
-			seen[strings.ToLower(id)] = true
-			out = append(out, hub.Item{
-				Source: hub.Live,
-				ID:     id,
-				Title:  firstNonEmptyStr(st.Title, ch.Name),
-				Author: ch.Name,
-				Cover:  st.Cover,
-				Live:   true,
-			})
+	ql := strings.ToLower(q)
+	for i, ch := range p.channels {
+		if !livepkg.IsLivePlatform(ch.Platform) {
+			continue
 		}
+		id := liveEncodeHubID(ch.Platform, ch.RoomID, "")
+		key := liveSearchKey(livepkg.SearchRoom{Platform: ch.Platform, RoomID: ch.RoomID})
+		if id == "" || seen[key] {
+			continue
+		}
+		st := p.statuses[i]
+		match := strings.Contains(strings.ToLower(ch.Name), ql) ||
+			strings.Contains(strings.ToLower(ch.RoomID), ql) ||
+			strings.Contains(strings.ToLower(ch.Group), ql) ||
+			strings.Contains(strings.ToLower(livePlatformLabel(ch.Platform)), ql) ||
+			strings.Contains(strings.ToLower(st.Title), ql) ||
+			strings.Contains(strings.ToLower(st.Anchor), ql)
+		if !match {
+			continue
+		}
+		seen[key] = true
+		out = append(out, hub.Item{
+			Source: hub.Live,
+			ID:     id,
+			Title:  firstNonEmptyStr(st.Title, ch.Name),
+			Author: ch.Name,
+			Cover:  st.Cover,
+			Live:   true,
+		})
 	}
 	return out, nil
 }
@@ -616,8 +648,10 @@ func (p xmHubProvider) Search(ctx context.Context, q string) ([]hub.Item, error)
 }
 
 type pluginHubProvider struct {
-	a        *app
+	reg      *plugin.Registry
 	manifest plugin.Manifest
+	hist     *plugin.HistoryStore
+	histPath string
 }
 
 func (p pluginHubProvider) Source() hub.Source {
@@ -625,32 +659,19 @@ func (p pluginHubProvider) Source() hub.Source {
 }
 
 func (p pluginHubProvider) Recent(context.Context) ([]hub.Item, error) {
-	if p.a == nil {
-		return nil, nil
-	}
-	id := strings.TrimSpace(p.manifest.ID)
-	if id == "" {
-		return nil, nil
-	}
-	var hist *plugin.HistoryStore
-	if p.a.plugins != nil {
-		if pa := p.a.plugins[id]; pa != nil && pa.hist != nil {
-			hist = pa.hist
-		}
-	}
+	hist := p.hist
 	if hist == nil {
-		hp := p.a.pluginHistoryPath(id)
-		if !localFileExists(hp) {
+		if !localFileExists(p.histPath) {
 			return nil, nil
 		}
 		var err error
-		hist, err = plugin.NewHistoryStore(hp)
+		hist, err = plugin.NewHistoryStore(p.histPath)
 		if err != nil || hist == nil {
 			return nil, nil
 		}
 	}
 	entries := hist.List()
-	src := hub.Source(id)
+	src := p.Source()
 	out := make([]hub.Item, 0, len(entries))
 	for _, e := range entries {
 		if strings.TrimSpace(e.VariantID) == "" {
@@ -672,7 +693,7 @@ func (p pluginHubProvider) Recent(context.Context) ([]hub.Item, error) {
 }
 
 func (p pluginHubProvider) Search(ctx context.Context, q string) ([]hub.Item, error) {
-	if p.a == nil {
+	if p.reg == nil {
 		return nil, nil
 	}
 	id := strings.TrimSpace(p.manifest.ID)
@@ -682,11 +703,7 @@ func (p pluginHubProvider) Search(ctx context.Context, q string) ([]hub.Item, er
 	if len(p.manifest.Capabilities) > 0 && !p.manifest.HasCapability(plugin.CapSearch) {
 		return nil, nil
 	}
-	reg := p.a.ensurePluginRegistry()
-	if reg == nil {
-		return nil, nil
-	}
-	inst, err := reg.Open(id)
+	inst, err := p.reg.Open(id)
 	if err != nil || inst == nil {
 		return nil, err
 	}
@@ -709,11 +726,12 @@ func (p pluginHubProvider) Search(ctx context.Context, q string) ([]hub.Item, er
 		}
 		meta := strings.TrimSpace(strings.Join(rrNonEmpty(c.Area, pluginKindLabel(c.ContentKind), c.Remarks), " · "))
 		out = append(out, hub.Item{
-			Source: src,
-			ID:     c.ID,
-			Title:  c.Title,
-			Author: meta,
-			Cover:  c.PosterURL,
+			Source:      src,
+			ID:          c.ID,
+			Title:       c.Title,
+			Author:      meta,
+			Cover:       c.PosterURL,
+			ContentKind: c.ContentKind,
 		})
 	}
 	return out, nil

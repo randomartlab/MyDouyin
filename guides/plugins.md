@@ -14,6 +14,14 @@
 
 ---
 
+## 桌面端插件首页预加载
+
+在插件的 `manifest.json` 顶层加入 `"homePreload": true`。用户向下滚动到距首页底部约一屏时，桌面端会提前调用 `homeFeed(cursor)`。默认关闭，未开启的插件仍在页尾附近自动加载。此选项不影响分类、搜索或短剧列表。
+
+返回下一页时设置 `has_more` 和 `next_cursor`。同一分区可沿用原来的 `id`。续页按卡片的 `work_id` 去重，没有时使用 `id`。游标不变或没有新卡片时暂停自动加载。还有下一页时可点「加载更多」。请求失败会保留列表和滚动位置，点「重试」从原游标继续。
+
+---
+
 ## 首批上线：懂片帝（Dongpian）插件
 
 **懂片帝**（插件 ID `dongpian`，CLI 别名 `dp` / `mydongpian`）是首批通过插件市场提供的影视站点插件，能力包括：
@@ -22,6 +30,22 @@
 - **毫秒级全量弹幕**：支持毫秒级时间轴全量弹幕解析与原生画面叠加渲染。
 - **独立历史与会话**：插件观看记录与会话保存在本机配置目录（如 `dongpian-history.json`、`dongpian-session.json`），同步汇入跨平台全局历史（`hub.json`）。
 - **直链识别与 AI 字幕**：搜索框可直接粘贴 `dongpian.ai/watch/...` 链接直开播放，并接入桌面全局 AI 字幕管线。
+
+---
+
+## 小红书（MyXHS）插件
+
+**小红书**（插件 ID `xhs`，CLI 别名 `xhs` / `xiaohongshu` / `red`）把小红书 Web 端（`edith.xiaohongshu.com` / `so.xiaohongshu.com`）的完整请求签名栈还原进了 `moejs` 插件，覆盖图文与视频笔记：
+
+- **信息流与频道**：推荐首页 cursor 翻页（含穿搭/美食/美妆/旅行/健身/职场/数码/宠物/直播频道），视频频道走沉浸式 `short_feed` 播单。
+- **搜索**：综合/最新/最热/评论最多/收藏最多 排序与全部/视频/图文类型筛选，搜索联想直达。
+- **详情**：视频笔记给多码率流（`video.media.stream.h264/h265/av1`，含 `origin_video_key` 兜底）；图文笔记按 `gallery` 图集打开，优先 `ci.xiaohongshu.com` 无水印原图。
+- **登录**：原生**扫码登录**（小红书 App 扫一扫 → `qrcode/create`+`status` 轮询 → `web_session` 落盘）与 Cookie 导入双通道；`a1`/`webId` 本地生成、`webSsk`（X25519+AES-256-GCM）激活、`_dsl`/`b1`/`gid` 会话材料在插件内自举。
+- **签名栈**：`x-s`（`XYS_`+自定义Base64 信封、MNS 0101/0201/0301 三档）、`x-s-common`、`x-rap-param`（指纹模板+自研 AES S-box+gzip+XOR 信封）、`xy-direction`、XYW_ 回退签名，全部在纯 TypeScript 里实现。
+
+签名算法与常量基线见 `docs/xhs-web-signing-spec.md`（signVersion 4.4.3 / webBuild 6.57.6）。⚠小红书发版后 signVersion/envConst/指纹模板等「易变常量」需要对齐 `reference_profile.json` 重新抓取。
+
+> 人机验证/风控（HTTP 461/471、`{"code":-1}`）时插件提示去浏览器/App 完成验证或改用 Cookie 导入；扫码被风控时请走「手机扫码助手/桌面伴侣」导入登录态。
 
 ---
 
@@ -37,15 +61,15 @@ mydouyin plugin market
 mydouyin plugin list
 
 # 从插件市场、远程直链 / GitHub 或本地目录一键安装插件
-mydouyin plugin install dongpian
+mydouyin plugin install xhs
 mydouyin plugin install <URL或本地目录>
 
 # 卸载已安装插件
-mydouyin plugin remove dongpian
+mydouyin plugin remove xhs
 
 # 校验插件清单、频道与生命周期（可选 --probe 探测首页）
-mydouyin plugin verify dongpian --probe
+mydouyin plugin verify xhs --probe
 
-# 通过 CLI 直接切到懂片帝并搜索
-mydouyin dp 凡人修仙传
+# 通过 CLI 直接切到小红书并搜索
+mydouyin xhs 露营
 ```

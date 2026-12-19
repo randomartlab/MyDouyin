@@ -22,6 +22,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/beilunyang/openhongguo/sdk"
 )
 
 const (
@@ -295,7 +297,7 @@ func (c *Client) postCommentAPI(ctx context.Context, relPath string, payload map
 	fullURL := fmt.Sprintf("%s/novel/commentapi/%s/v1/?%s", origin, relPath, encodedQuery)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, fullURL, bytes.NewReader(bodyBytes))
 	if err != nil {
-		return nil, err
+		return nil, sdk.ErrTransport
 	}
 	req.Header.Set("User-Agent", commentUserAgent)
 	req.Header.Set("Accept", "application/json")
@@ -310,19 +312,31 @@ func (c *Client) postCommentAPI(ctx context.Context, relPath string, payload map
 
 	resp, err := hc.Do(req)
 	if err != nil {
-		return nil, err
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, sdk.ErrTransport
 	}
 	defer resp.Body.Close()
 
+	switch resp.StatusCode {
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return nil, sdk.ErrAuthenticationRequired
+	case http.StatusTooManyRequests:
+		return nil, sdk.ErrRateLimited
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("hg: comment api HTTP %d", resp.StatusCode)
+		return nil, fmt.Errorf("评论服务请求失败（HTTP %d）", resp.StatusCode)
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxCommentRespBytes+1))
 	if err != nil {
-		return nil, err
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, sdk.ErrTransport
 	}
 	if len(raw) > maxCommentRespBytes {
-		return nil, fmt.Errorf("hg: comment response exceeds %d bytes", maxCommentRespBytes)
+		return nil, errInvalidCommentResponse
 	}
 	return raw, nil
 }
@@ -499,21 +513,35 @@ func validateNumCursor(cursor string) (int64, error) {
 	return n, nil
 }
 
-func parseCommentListResponse(raw []byte, seriesID, groupID, cursor string, seriesDim bool) (CommentPage, error) {
+var errInvalidCommentResponse = errors.New("评论服务返回的数据格式异常")
+
+func decodeCommentData(raw []byte) (map[string]any, error) {
 	root, err := decodeJSONObject(raw)
+	if err != nil || !json.Valid(raw) {
+		return nil, errInvalidCommentResponse
+	}
+	codeText := stringField(root, "code")
+	if codeText == "" {
+		codeText = stringField(root, "Code")
+	}
+	code, err := strconv.ParseInt(codeText, 10, 64)
 	if err != nil {
-		return CommentPage{}, fmt.Errorf("hg: decode comment response: %w", err)
+		return nil, errInvalidCommentResponse
 	}
-	code, ok := int64Field(root, "code")
-	if !ok {
-		code, ok = int64Field(root, "Code")
+	if code != 0 {
+		return nil, fmt.Errorf("评论服务拒绝了请求（错误码 %d）", code)
 	}
-	if !ok || code != 0 {
-		msg := stringField(root, "message")
-		if msg == "" {
-			msg = stringField(root, "msg")
-		}
-		return CommentPage{}, fmt.Errorf("hg: comment api rejected request (code=%d %s)", code, msg)
+	data := mapField(root, "data")
+	if data == nil {
+		return nil, errInvalidCommentResponse
+	}
+	return data, nil
+}
+
+func parseCommentListResponse(raw []byte, seriesID, groupID, cursor string, seriesDim bool) (CommentPage, error) {
+	data, err := decodeCommentData(raw)
+	if err != nil {
+		return CommentPage{}, err
 	}
 
 	prevOffset, err := validateJSONCursor(cursor)
@@ -521,7 +549,6 @@ func parseCommentListResponse(raw []byte, seriesID, groupID, cursor string, seri
 		return CommentPage{}, err
 	}
 
-	data := mapField(root, "data")
 	info := mapField(data, "common_list_info")
 	if info == nil {
 		info = mapField(data, "comment_list_info")
@@ -655,16 +682,9 @@ func parseCommentListResponse(raw []byte, seriesID, groupID, cursor string, seri
 }
 
 func parseReplyListResponse(raw []byte, seriesID, groupID, cursor string) (CommentPage, error) {
-	root, err := decodeJSONObject(raw)
+	data, err := decodeCommentData(raw)
 	if err != nil {
-		return CommentPage{}, fmt.Errorf("hg: decode reply response: %w", err)
-	}
-	code, ok := int64Field(root, "code")
-	if !ok {
-		code, ok = int64Field(root, "Code")
-	}
-	if !ok || code != 0 {
-		return CommentPage{}, fmt.Errorf("hg: reply api rejected request (code=%d)", code)
+		return CommentPage{}, err
 	}
 
 	prevNum, err := validateNumCursor(cursor)
@@ -672,7 +692,6 @@ func parseReplyListResponse(raw []byte, seriesID, groupID, cursor string) (Comme
 		return CommentPage{}, err
 	}
 
-	data := mapField(root, "data")
 	if parent := mapField(data, "comment"); parent != nil {
 		if bid := stringField(mapField(parent, "expand"), "book_id"); bid != "" && bid != seriesID {
 			return CommentPage{}, errors.New("hg: reply series mismatch")

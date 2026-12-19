@@ -82,7 +82,10 @@ func (t *tvboxMode) vodDetail(ctx context.Context, site tvbox.Site, vodID string
 	if err != nil {
 		return nil, t.siteErr(site, err)
 	}
-	if len(d.Routes) == 0 {
+	if len(d.Routes) == 0 || len(d.Routes[tvbox.PickDefaultRoute(d.Routes, "")].Episodes) == 0 {
+		if site.Type == tvbox.SiteSpider {
+			return nil, ErrUnsupported("片源未返回剧集。若是网盘资源，请在配置中心登录对应网盘后重试。")
+		}
 		return nil, ErrUnsupported("这部影片没有可播放的剧集")
 	}
 	t.mu.Lock()
@@ -103,7 +106,7 @@ func (t *tvboxMode) vodDetail(ctx context.Context, site tvbox.Site, vodID string
 // find is the title on the subscription's sites: the first hit named so,
 // else the first hit. Douban's and TMDB's cards open this way.
 func (t *tvboxMode) find(ctx context.Context, title string) (tvbox.Vod, error) {
-	cfg, err := t.config(ctx)
+	cfg, err := t.vodConfig(ctx)
 	if err != nil {
 		return tvbox.Vod{}, err
 	}
@@ -130,6 +133,9 @@ func (t *tvboxMode) find(ctx context.Context, title string) (tvbox.Vod, error) {
 		}
 	})
 	if best.ID == "" {
+		if _, skipped := t.searchDiagnostics(cfg); len(skipped) > 0 && len(t.searchSites(cfg)) == 0 {
+			return tvbox.Vod{}, t.engineError(cfg.Sites, cfg.Diag.SkippedDex, true)
+		}
 		return tvbox.Vod{}, errNotFound("片源里没有找到「" + title + "」")
 	}
 	return best, nil

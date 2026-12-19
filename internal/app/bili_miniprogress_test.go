@@ -61,6 +61,9 @@ func TestBiliMiniProgressWhenControlsHide(t *testing.T) {
 // once, and shows the frame there above the time, as bilibili.com does.
 func TestBiliSeekPreviewFrame(t *testing.T) {
 	var shots atomic.Int32
+	// Encoded once, up front: under -race the encode alone takes 2.6 s of
+	// waitUntil's 5 s.
+	sheet := pngBytes(4800, 2700)
 	svc := &stubBiliService{
 		videoShotFn: func(bvid string, cid int64) (*media.Frames, error) {
 			shots.Add(1)
@@ -71,7 +74,7 @@ func TestBiliSeekPreviewFrame(t *testing.T) {
 			// size a sheet is decoded to.
 			return media.VideoshotFrames([]string{"https://bimp.hdslb.com/videoshotpvhdboss/3001-0001.jpg"}, 10, 10, 480, 270, []int64{0, 0, 10, 20, 30, 40, 50}), nil
 		},
-		fetchImageFn: func(string) ([]byte, error) { return pngBytes(4800, 2700), nil },
+		fetchImageFn: func(string) ([]byte, error) { return sheet, nil },
 	}
 	a, tt := newBiliPlayingApp(t, svc)
 	waitUntil(t, a, tt, "stream", func() bool { return a.bili.player.pl.vp != nil })

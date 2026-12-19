@@ -345,9 +345,7 @@ func (a *app) tvSyncCurrentPanCookies() {
 	p := tvPanProviderByID(t.panProvider)
 	if p.domain == "" {
 		a.tvClosePanLogin()
-		if t.player != nil && t.player.errMsg != "" {
-			a.tvRetry(t.player)
-		}
+		a.tvAfterPanLogin(t.player)
 		return
 	}
 	cs, err := siteCookies(p.domain)
@@ -405,9 +403,7 @@ func (a *app) tvPushPanCookie(p tvPanProvider, cookie string) {
 			}
 			a.tvClosePanLogin()
 			a.toast = p.name + " Cookie 已统一同步到所有 T3 源，正在重试播放"
-			if t.player != nil && t.player.errMsg != "" {
-				a.tvRetry(t.player)
-			}
+			a.tvAfterPanLogin(t.player)
 		})
 	}()
 }
@@ -482,6 +478,9 @@ func (a *app) tvPanLoginOverlay(c *ui.Context, t *tvApp) {
 				}
 			}
 			if a.rrPill(c, "tv-pan-close", "关闭", false) {
+				if t.player != nil {
+					t.player.pendingRoute = ""
+				}
 				a.tvClosePanLogin()
 			}
 		})

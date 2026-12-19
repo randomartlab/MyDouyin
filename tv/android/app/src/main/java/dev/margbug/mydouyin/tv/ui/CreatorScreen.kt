@@ -43,6 +43,7 @@ import dev.margbug.mydouyin.tv.core.MediaCard
 import dev.margbug.mydouyin.tv.remote.KeyInput
 import dev.margbug.mydouyin.tv.remote.KeyPhase
 import dev.margbug.mydouyin.tv.remote.RemoteKey
+import dev.margbug.mydouyin.tv.ui.phone.PhoneCreatorScreen
 import dev.margbug.mydouyin.tv.ui.theme.TvColors
 import dev.margbug.mydouyin.tv.ui.theme.TvDims
 import kotlinx.serialization.json.booleanOrNull
@@ -56,6 +57,21 @@ import kotlinx.serialization.json.jsonPrimitive
 fun CreatorScreen(vm: AppViewModel, blocked: Boolean) {
     val ui = vm.creator ?: return
     val isTv = LocalIsTv.current
+    if (!isTv) {
+        // A phone keeps the phone page in landscape too; only a tablet gets the wide layout.
+        if (LocalTouchLayout.current == TouchLayout.Phone) {
+            PhoneCreatorScreen(vm = vm, ui = ui, blocked = blocked)
+        } else {
+            WideCreatorScreen(vm = vm, ui = ui, blocked = blocked, isTv = false)
+        }
+        return
+    }
+    WideCreatorScreen(vm = vm, ui = ui, blocked = blocked, isTv = true)
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun WideCreatorScreen(vm: AppViewModel, ui: CreatorUi, blocked: Boolean, isTv: Boolean) {
     val key = vm.feedKey(ui.source, ui.channel)
     val state = vm.feeds[key] ?: FeedState(Load.Loading)
     val page = state.load.valueOrNull
@@ -165,6 +181,7 @@ fun CreatorScreen(vm: AppViewModel, blocked: Boolean) {
                                         width = null,
                                         modifier = if (isTv && i == 0) Modifier.focusRequester(firstFocus) else Modifier,
                                         onClick = { vm.openCard(card, items, key) },
+                                        onLongClick = { vm.openCardMenu(card, focusKey, items, key) },
                                         onFocused = {
                                             vm.onCardFocused(card, focusKey, items, key)
                                             if (isTv && nearGridEnd(i, items.size, columns)) vm.loadMore(ui.source, ui.channel)

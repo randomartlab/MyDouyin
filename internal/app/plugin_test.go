@@ -747,6 +747,7 @@ func newPluginTestEnv(t *testing.T) *pluginTestEnv {
 			return players{vp: vp}, nil
 		},
 	})
+	stubOfflineServices(a)
 	env.dp = registerFakeDPPlugin(a)
 	a.openHubLog()
 	t.Cleanup(func() {
@@ -764,6 +765,16 @@ func newPluginTestEnv(t *testing.T) *pluginTestEnv {
 	tt.Frame()
 	env.a = a
 	env.tt = tt
+	t.Cleanup(func() {
+		a.pluginsClose()
+		a.fqClose()
+		a.hgClose()
+		a.biliClose()
+		a.settingsSave.cancel()
+		if a.hub != nil {
+			_ = a.hub.Flush()
+		}
+	})
 	return env
 }
 
@@ -950,6 +961,49 @@ func TestPluginDongpianCatalogCalendarShortDramaAISearchAndAuth(t *testing.T) {
 	env.wait(t, "logged out", func() bool {
 		return !p.authOpen && !p.authInfo.SignedIn
 	})
+}
+
+func TestPluginDongpianSkipIntroOutro(t *testing.T) {
+	env := newPluginTestEnv(t)
+	a, tt := env.a, env.tt
+	a.switchMode(pluginMode("dongpian"))
+	p := a.activePlugin()
+	env.wait(t, "home", func() bool { return p.homeLoaded })
+	if err := tt.Click("凡人修仙传"); err != nil {
+		t.Fatal(err)
+	}
+	playing := func() bool { return p.player != nil && p.player.pl.vp != nil && len(p.player.episodes) > 1 }
+	env.wait(t, "first episode", playing)
+	card := p.player.card
+	for _, label := range []string{"片头片尾", "片头 60s", "片尾 120s"} {
+		if err := tt.Click(label); err != nil {
+			t.Fatalf("click %s: %v", label, err)
+		}
+		tt.Frame()
+	}
+	a.pluginOpenWorkAt(p, card, "", 1, "", 0)
+	env.wait(t, "reopened work", playing)
+	if got := env.lastVideo().Position(); got != time.Minute {
+		t.Fatalf("reopened at %v, want 1m", got)
+	}
+	a.pluginSeek(p, p.player, 10*time.Second)
+	tt.Frame()
+	tt.Frame()
+	if got := env.lastVideo().Position(); got != 10*time.Second {
+		t.Fatalf("skipped intro twice: %v", got)
+	}
+	env.lastVideo().setPos(22 * time.Minute)
+	env.wait(t, "outro advance", func() bool { return playing() && p.player.epIdx == 1 })
+	if got := env.lastVideo().Position(); got != time.Minute {
+		t.Fatalf("episode 2 started at %v", got)
+	}
+	if err := tt.Click("第二季"); err != nil {
+		t.Fatal(err)
+	}
+	env.wait(t, "another season", func() bool { return playing() && p.player.card.ID != card.ID })
+	if got := env.lastVideo().Position(); got != 0 {
+		t.Fatalf("another work inherited the intro: %v", got)
+	}
 }
 
 func TestPluginDongpianPlayerChunkedEpisodesLineSwitchingVariantsAndHistory(t *testing.T) {
@@ -1890,7 +1944,6 @@ func TestPluginFastFirstPageStartupSeamlessLineSwitchAndInlineLineExpand(t *test
 	}
 	env.lastVideo().setPos(33 * time.Second)
 	close(gated.resolveGate)
-	gated.resolveGate = nil
 	env.wait(t, "switched seamlessly to 专享4K-Y", func() bool {
 		return !pl.loading && pl.stream.ProviderID == "bytevod-lv5"
 	})
@@ -2399,13 +2452,16 @@ func TestPluginPlayerLiveAudioRadioStageAndTransportBar(t *testing.T) {
 	if _, hasScrub := tt.Find("进度"); hasScrub {
 		t.Fatal("live radio transport bar should hide VOD seek scrub bar")
 	}
+	if tt.HasText("片头片尾") {
+		t.Fatal("live radio should hide intro/outro settings")
+	}
 	if tt.HasText("倍速") {
 		t.Fatal("live radio transport bar should hide playback speed selector")
 	}
 
 	// Seeking is a no-op for live streams.
 	seekBefore := fakeAudio.Position()
-	a.pluginSeek(pl, 5*time.Minute)
+	a.pluginSeek(p, pl, 5*time.Minute)
 	if fakeAudio.Position() != seekBefore {
 		t.Fatalf("pluginSeek mutated live stream position: got %v, want %v", fakeAudio.Position(), seekBefore)
 	}

@@ -21,7 +21,7 @@ func TestSearchVerifyNoFrameRetryStorm(t *testing.T) {
 	p := &page{
 		title:      "搜索：顾潇然",
 		grid:       true,
-		verifyPath: dy.SearchGeneralVerifyPath("顾潇然"),
+		verifyPath: dy.SearchGeneralVerifyPath("顾潇然", dy.SearchFilter{}),
 		next: func() ([]dy.Video, error) {
 			calls.Add(1)
 			return nil, dy.ErrVerify
@@ -114,7 +114,7 @@ func TestSearchVerifyCancelHaltsAutoFetch(t *testing.T) {
 	p := &page{
 		title:      "搜索：顾潇然",
 		grid:       true,
-		verifyPath: dy.SearchGeneralVerifyPath("顾潇然"),
+		verifyPath: dy.SearchGeneralVerifyPath("顾潇然", dy.SearchFilter{}),
 		next: func() ([]dy.Video, error) {
 			calls.Add(1)
 			return nil, dy.ErrVerify
@@ -293,7 +293,7 @@ func TestRunVerificationLoopWaitsForCaptchaAfterVerifyJSON(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	if !runVerificationLoop(ctx, 10*time.Millisecond, 200*time.Millisecond, stateFn, probeFn, nil) {
+	if !runVerificationLoop(ctx, 10*time.Millisecond, 200*time.Millisecond, time.Minute, verifyPage{state: stateFn, probe: probeFn}) {
 		t.Fatal("runVerificationLoop returned false, want true after captcha solved")
 	}
 	if got := probes.Load(); got != 2 {
@@ -303,10 +303,10 @@ func TestRunVerificationLoopWaitsForCaptchaAfterVerifyJSON(t *testing.T) {
 	// Cancelled context stops cleanly when probes never pass.
 	cctx, ccancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer ccancel()
-	if runVerificationLoop(cctx, 10*time.Millisecond, 100*time.Millisecond,
-		func(context.Context) captchaState { return captchaNone },
-		func(context.Context) bool { return false },
-		nil) {
+	if runVerificationLoop(cctx, 10*time.Millisecond, 100*time.Millisecond, time.Minute, verifyPage{
+		state: func(context.Context) captchaState { return captchaNone },
+		probe: func(context.Context) bool { return false },
+	}) {
 		t.Fatal("runVerificationLoop returned true on cancelled context")
 	}
 	if !errors.Is(cctx.Err(), context.DeadlineExceeded) {

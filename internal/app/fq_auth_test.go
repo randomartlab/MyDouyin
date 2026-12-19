@@ -102,6 +102,90 @@ func TestFQKeychainReadsOnce(t *testing.T) {
 	}
 }
 
+type reentrantFQKeychainBackend struct {
+	onGet func(key string) ([]byte, error)
+}
+
+func (b *reentrantFQKeychainBackend) Get(key string) ([]byte, error) {
+	return b.onGet(key)
+}
+func (b *reentrantFQKeychainBackend) Set(string, []byte) error { return nil }
+func (b *reentrantFQKeychainBackend) Delete(string) error      { return nil }
+
+func TestFQKeychainReentrantGetDoesNotDeadlock(t *testing.T) {
+	t.Parallel()
+
+	var s *fqKeychainSecretStore
+	var reentered bool
+	s = newFQKeychainSecretStore(&reentrantFQKeychainBackend{
+		onGet: func(key string) ([]byte, error) {
+			if key == "session" && !reentered {
+				reentered = true
+				// Simulate mygo.Secrets pumping the native event loop on the
+				// main goroutine and re-entering Get for both the same key and
+				// another key.
+				if _, err := s.Get("session"); !errors.Is(err, fq.ErrSecretNotFound) {
+					t.Errorf("reentrant same-key Get err = %v, want ErrSecretNotFound", err)
+				}
+				if v, err := s.Get("other"); err != nil || v != "other-val" {
+					t.Errorf("reentrant other-key Get = (%q, %v), want (other-val, nil)", v, err)
+				}
+				return []byte("session-val"), nil
+			}
+			if key == "other" {
+				return []byte("other-val"), nil
+			}
+			return nil, mygo.ErrSecretNotFound
+		},
+	})
+
+	v, err := s.Get("session")
+	if err != nil || v != "session-val" {
+		t.Fatalf("outer Get(session) = (%q, %v), want (session-val, nil)", v, err)
+	}
+	if !reentered {
+		t.Fatal("expected reentrant backend callback to execute")
+	}
+	// Outer result must now be cached.
+	v2, err := s.Get("session")
+	if err != nil || v2 != "session-val" {
+		t.Fatalf("cached Get(session) = (%q, %v), want (session-val, nil)", v2, err)
+	}
+}
+
+func TestEnsureFQReentrantDoesNotDuplicateService(t *testing.T) {
+	t.Parallel()
+
+	var calls int
+	a := &app{
+		settingsFile: filepath.Join(t.TempDir(), "settings.json"),
+	}
+	a.newFQService = func(cfg fq.Config) (*fq.Service, error) {
+		calls++
+		// Simulate a reentrant fqView() -> ensureFQ() triggered while
+		// fq.NewService is waiting on mygo.Secrets.Get.
+		reentrant := a.ensureFQ()
+		if reentrant == nil {
+			t.Error("reentrant ensureFQ returned nil")
+		}
+		return fq.NewService(cfg)
+	}
+
+	f := a.ensureFQ()
+	if f == nil || f.svc == nil {
+		t.Fatalf("ensureFQ failed: f=%v err=%q", f, func() string {
+			if f == nil {
+				return ""
+			}
+			return f.err
+		}())
+	}
+	if calls != 1 {
+		t.Fatalf("newFQService calls = %d, want 1", calls)
+	}
+	t.Cleanup(func() { a.fqClose() })
+}
+
 func TestFQAuthSecretStoreIsolationAndKeychainAdapter(t *testing.T) {
 	t.Parallel()
 

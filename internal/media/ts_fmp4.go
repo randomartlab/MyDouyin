@@ -29,9 +29,9 @@ const (
 )
 
 // enableHEVCToFMP4 controls whether the local proxy probes HLS TS playlists on
-// macOS and Windows to transparently remux HEVC-in-MPEG-TS into fMP4 for
+// macOS, iOS, and Windows to transparently remux HEVC-in-MPEG-TS into fMP4 for
 // AVFoundation and Media Foundation.
-var enableHEVCToFMP4 = runtime.GOOS == "darwin" || runtime.GOOS == "windows"
+var enableHEVCToFMP4 = runtime.GOOS == "darwin" || runtime.GOOS == "ios" || runtime.GOOS == "windows"
 
 // aacSampleRates maps MPEG-4 ADTS sampling_frequency_index to Hz.
 var aacSampleRates = [...]uint32{

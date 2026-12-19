@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"github.com/egoist/mygo/ui"
@@ -261,6 +262,7 @@ type fqReaderState struct {
 	preparedParaLen  int
 	trimmedParas     []string
 	indentedParas    []string
+	inlineAt         map[int][]int // byte offsets in trimmedParas[i] of the spaces standing for ch.InlineImages[i]
 	scrollKey        string
 	chapterWordCount int
 	chapterWordLabel string
@@ -282,6 +284,8 @@ type fqReaderState struct {
 	layoutDone     bool
 	viewportH      float32
 	pageIdx        int
+	turnID         int
+	turnDir        int
 	totalPages     int
 	pageStep       float32
 	pageSnap       bool
@@ -450,6 +454,7 @@ func (a *app) fqOpenChapterAt(sourceID, bookID, itemID string, order, targetPara
 	rd.paraYMonotonic = false
 	rd.layoutDone = false
 	rd.pageIdx = 0
+	rd.turnID, rd.turnDir = 0, 0
 	rd.totalPages = 1
 	rd.pageSnap = false
 	rd.bookLayout = nil
@@ -771,8 +776,25 @@ func (rd *fqReaderState) prepareChapter(ch *fq.ChapterContent) {
 		rd.indentedParas = rd.indentedParas[:n]
 	}
 	words := 0
+	clear(rd.inlineAt)
 	for i, raw := range ch.Paragraphs {
 		t := strings.TrimSpace(raw)
+		if strings.Contains(t, fqInlineMark) {
+			// A picture in the text takes an ideographic space, one character
+			// wide and the same three bytes, which fqReaderInlinePictures covers.
+			if rd.inlineAt == nil {
+				rd.inlineAt = map[int][]int{}
+			}
+			for off := 0; ; {
+				at := strings.Index(t[off:], fqInlineMark)
+				if at < 0 {
+					break
+				}
+				rd.inlineAt[i] = append(rd.inlineAt[i], off+at)
+				off += at + len(fqInlineMark)
+			}
+			t = strings.ReplaceAll(t, fqInlineMark, "\u3000")
+		}
 		rd.trimmedParas[i] = t
 		if t != "" && fqNeedsIndent(t) {
 			rd.indentedParas[i] = "\u3000\u3000" + t
@@ -1256,7 +1278,7 @@ func (a *app) fqReaderStepPage(delta int) {
 			}
 			return
 		}
-		rd.pageIdx = next
+		rd.turnPage(next)
 		return
 	}
 	next := rd.pageIdx + delta
@@ -1280,11 +1302,44 @@ func (a *app) fqReaderStepPage(delta int) {
 		}
 		return
 	}
-	rd.pageIdx = next
+	rd.turnPage(next)
 	if rd.pageStep > 0 {
 		rd.scroll.Y = min(rd.scroll.MaxY, float32(rd.pageIdx)*rd.pageStep)
 	}
 	rd.pageSnap = true
+}
+
+// Only a page turn gets a new view identity. Restoring progress, resizing
+// and changing the font can also change pageIdx without turning a page.
+func (rd *fqReaderState) turnPage(next int) {
+	if next != rd.pageIdx {
+		rd.turnID++
+		rd.turnDir = onOff(next > rd.pageIdx, 1, -1)
+		rd.pageIdx = next
+	}
+}
+
+func (a *app) fqPageBody(c *ui.Context, rd *fqReaderState, rp fqReaderPalette, body func()) {
+	if a.fqPageAnimation == "" || !a.fqIsPagedMode() {
+		body()
+		return
+	}
+	var enter, exit ui.Motion
+	// Fade the old text out before showing the new lines to avoid ghosting.
+	duration := 90 * time.Millisecond
+	if a.fqPageAnimation == "slide" {
+		duration *= 2
+		dx := 100 * float32(rd.turnDir)
+		enter = ui.Motion{XPercent: dx, Opacity: 1}
+		exit = ui.Motion{XPercent: -dx, Opacity: 1}
+	}
+	// mygo retains the outgoing frame without its input handlers. The live
+	// page owns the scroll state even when the next key arrives mid-turn.
+	ui.Box(c.Key("fq-turn:" + rd.itemID + ":" + rd.lastPageMode + ":" + a.fqPageAnimation)).Fill().Clip().ChildExit(exit).Children(func() {
+		ui.Box(c.Key(rd.turnID)).Fill().Background(rp.bg).Transition(ui.ElementTransition{
+			Duration: duration, Enter: &enter, Exit: &exit, AfterExits: a.fqPageAnimation == "fade",
+		}).Children(body)
+	})
 }
 
 func (rd *fqReaderState) applyPageModeTransition(prevMode, nextMode string, step float32) {
@@ -1841,6 +1896,9 @@ func fqSourceBadge(f *fqApp, rd *fqReaderState, ch *fq.ChapterContent) (label st
 	if ch.SourceName == fq.SourceSidecar {
 		return "Sidecar", true
 	}
+	if fq.IsExternalSource(rd.sourceID) && ch.SourceName != "" {
+		return ch.SourceName, true // the reader plugin's name (微信读书)
+	}
 	if fqNormSource(rd.sourceID) != fq.BuiltinSourceID {
 		return f.sourceLabel(rd.sourceID), true
 	}
@@ -2077,6 +2135,13 @@ func (a *app) fqReaderView(c *ui.Context) {
 			bindFQ(actFQNextChapter, true, nextChapter)
 			bindFQ(actFQBookmark, true, func() { a.fqReaderToggleQuickBookmark() })
 			bindFQ(actFQTTSToggle, true, func() { a.fqTTSToggle() })
+			if a.fqTTSActiveForReader(f, rd) {
+				nudge := a.nudgeVolume
+				if a.fqBeside() {
+					nudge = a.nudgeSideVolume
+				}
+				a.volumeKeys(c, false, nudge)
+			}
 		}
 	}
 
@@ -2164,14 +2229,17 @@ func (a *app) fqReaderView(c *ui.Context) {
 						ui.Text(c, tl("暂无章节内容")).FontSize(13.5).TextColor(rp.muted)
 					})
 				default:
-					if dual {
-						a.fqReaderDualBody(c, f, rd, rp, nb, bodyW, stageH, fontSize, lineH)
-						a.fqReaderPageEdgeZones(c, rd, rp, nb, rd.dualEdgeZonePad(bodyW))
-					} else {
-						a.fqReaderBody(c, f, rd, rp, nb, bodyW, sidePad, fontSize, lineH, singlePaged)
-						if singlePaged {
-							a.fqReaderPageEdgeZones(c, rd, rp, nb, sidePad)
+					a.fqPageBody(c, rd, rp, func() {
+						if dual {
+							a.fqReaderDualBody(c, f, rd, rp, nb, bodyW, stageH, fontSize, lineH)
+						} else {
+							a.fqReaderBody(c, f, rd, rp, nb, bodyW, sidePad, fontSize, lineH, singlePaged)
 						}
+					})
+					if dual {
+						a.fqReaderPageEdgeZones(c, rd, rp, nb, rd.dualEdgeZonePad(bodyW))
+					} else if singlePaged {
+						a.fqReaderPageEdgeZones(c, rd, rp, nb, sidePad)
 					}
 				}
 				a.fqTTSFloatingBar(c, f, rd, rp, nb, bodyW)
@@ -2353,11 +2421,10 @@ func (a *app) fqReaderBody(c *ui.Context, f *fqApp, rd *fqReaderState, rp fqRead
 	highlightActive := rd.searchOpen && !rd.searchBookMode && len(rd.matches) > 0 && len(rd.paraMatchRange) == len(rd.trimmedParas)
 	ttsPara, ttsHighlighted := a.fqTTSHighlightPara(f, rd)
 	ttsBarOpen := a.fqTTSActiveForReader(f, rd)
-	customFont := rd.fontFamily
+	customFont := a.fqBodyFont(rd)
 	selectable := !ch.FontUnmapped && !rd.autoRead.active && !tapTurnOn
 	indentOn := !rd.noIndent
 	paraGap := fontSize * 0.72
-	bubbleBottom := max(float32(1), paraGap-2)
 	bubbleMinY := rd.scroll.Y - rd.viewportH
 	bubbleMaxY := rd.scroll.Y + 2*rd.viewportH
 	measuredAny := false
@@ -2372,6 +2439,9 @@ func (a *app) fqReaderBody(c *ui.Context, f *fqApp, rd *fqReaderState, rp fqRead
 			}
 			if strings.TrimSpace(ch.Title) != "" {
 				t := rawText(c, ch.Title).FontSize(fontSize + 7).FontWeight(700).TextColor(rp.strong).LineHeight(1.32)
+				if customFont != "" {
+					t.Font(customFont)
+				}
 				if selectable {
 					t.Selectable().SelectionColor(selColor)
 				}
@@ -2427,6 +2497,21 @@ func (a *app) fqReaderBody(c *ui.Context, f *fqApp, rd *fqReaderState, rp fqRead
 				monotonic = false
 			}
 			if p == "" {
+				if im, ok := ch.Images[i]; ok {
+					textW := bodyW - 2*sidePad + extraRight - bubbleGutter
+					w, h := fqReaderImageSize(im, textW, max(rd.viewportH*0.85, 240))
+					// Paged: a picture a little too tall for the rest of its page
+					// shrinks to fit there rather than run onto the next one.
+					// Its place is last frame's, which its own height never moves.
+					if step := rd.pageStep; paged && step > 0 && i < len(rd.paraY) && rd.paraY[i] > 0 {
+						top := rd.paraY[i] - float32(math.Floor(float64(rd.paraY[i]/step)))*step
+						if left := rd.viewportH - top - paraGap; h > left && left >= h*0.6 {
+							w, h = fqReaderImageSize(im, textW, left)
+						}
+					}
+					row.Children(func() { a.fqReaderImage(c, f, rp, im, w, h) })
+					continue
+				}
 				row.Height(fontSize * 0.5)
 				continue
 			}
@@ -2476,6 +2561,55 @@ func (a *app) fqReaderBody(c *ui.Context, f *fqApp, rd *fqReaderState, rp fqRead
 					el.Selectable().SelectionColor(selColor)
 				}
 			}
+			if offs := rd.inlineAt[i]; len(offs) > 0 {
+				// The text in a box of its own, whose last width is the one it wraps at.
+				text := renderPara
+				renderPara = func() {
+					tb := ui.Box(c.Key("fq-para-inline"))
+					w := tb.Bounds().W
+					tb.Children(func() {
+						shown := p
+						if indentOn && i < len(rd.indentedParas) {
+							shown = rd.indentedParas[i]
+						}
+						prefix := len(shown) - len(p)
+						at := make([]int, len(offs))
+						for k, off := range offs {
+							at[k] = prefix + off
+						}
+						a.fqReaderInlinePictures(c, f, shown, at, ch.InlineImages[i], ui.Font{Family: customFont, Size: fontSize, LineHeight: lineH}, w)
+						text()
+					})
+				}
+			}
+			// A paragraph's 段评 pill follows the last glyph of its last line, as
+			// on the two-page spread (#1014), in the row's right gutter when that
+			// line is full; the text sits inset in a TTS or comment highlight.
+			var bubbleLeft, bubbleTop float32
+			if hasParaBubble {
+				var inX, inY float32
+				switch {
+				case isTTSPara:
+					inX, inY = 10, 6
+				case isCommentPara:
+					inX, inY = 8, 4
+				}
+				textW := row.Bounds().W - bubbleGutter // last frame's; 0 or less before one
+				if textW <= 0 {
+					textW = bodyW - 2*sidePad + extraRight - bubbleGutter
+				}
+				shown := p
+				if indentOn && i < len(rd.indentedParas) {
+					shown = rd.indentedParas[i]
+				}
+				ll := rd.comments.paraLastLine(i, shown, ui.Font{Family: customFont, Size: fontSize, LineHeight: lineH}, textW-2*inX)
+				pillW := rd.comments.paraBubbleText(i, paraMeta).width
+				left, top, below := fqParaBubbleSpot(ll, pillW, textW+bubbleGutter-inX)
+				bubbleLeft, bubbleTop = inX+left, inY+top
+				if below > 0 {
+					row.Padding(0, bubbleGutter, paraGap+below, 0)
+				}
+			}
 			row.Children(func() {
 				switch {
 				case isTTSPara:
@@ -2483,22 +2617,16 @@ func (a *app) fqReaderBody(c *ui.Context, f *fqApp, rd *fqReaderState, rp fqRead
 						Background(rp.accent.Alpha(onOff[float32](rp.dark, 0.16, 0.10))).Children(func() {
 						renderPara()
 					})
-					if hasParaBubble {
-						a.fqReaderParaBubble(c, rd, rp, i, paraMeta, paraGap+6)
-					}
 				case isCommentPara:
 					ui.Box(c.Key("fq-cm-active-para")).Padding(4, 8, 4, 8).Radius(6).
 						Background(rp.accent.Alpha(onOff[float32](rp.dark, 0.11, 0.065))).Children(func() {
 						renderPara()
 					})
-					if hasParaBubble {
-						a.fqReaderParaBubble(c, rd, rp, i, paraMeta, paraGap+4)
-					}
 				default:
 					renderPara()
-					if hasParaBubble {
-						a.fqReaderParaBubble(c, rd, rp, i, paraMeta, bubbleBottom)
-					}
+				}
+				if hasParaBubble {
+					a.fqReaderParaBubbleInline(c, rd, rp, i, paraMeta, bubbleLeft, bubbleTop)
 				}
 			})
 		}
@@ -2582,18 +2710,48 @@ func (a *app) fqReaderFontBanner(c *ui.Context, f *fqApp, rd *fqReaderState, rp 
 	})
 }
 
-func (a *app) fqReaderLockedCard(c *ui.Context, rd *fqReaderState, rp fqReaderPalette, ch *fq.ChapterContent) {
-	isPaid := ch.LockReason == fq.LockReasonPaid || ch.PaidPublication || ch.PaidStory
-	title := "试读结束"
+// fqLockedCopy is a locked chapter's heading and explanation; a reader
+// plugin's book (MyWXRead) gives its own reason.
+func (a *app) fqLockedCopy(rd *fqReaderState, ch *fq.ChapterContent) (title, body string, isPaid bool) {
+	isPaid = ch.LockReason == fq.LockReasonPaid || ch.PaidPublication || ch.PaidStory
+	title = "试读结束"
 	if len(rd.trimmedParas) == 0 {
 		title = "受限章节"
 	}
-	body := "默认阅读通道暂不可用，当前已回退网页试读；可点击重新加载，或登录 SVIP 网页账号 / 配置外部解析"
+	body = "默认阅读通道暂不可用，当前已回退网页试读；可点击重新加载，或登录 SVIP 网页账号 / 配置外部解析"
 	if isPaid {
 		title = "付费章节"
 		body = "当前为付费章节，仅支持阅读已授权内容"
 	}
+	if a.pluginOfSource(rd.sourceID) != nil && strings.TrimSpace(ch.LockReason) != "" {
+		body = ch.LockReason
+	}
+	return title, body, isPaid
+}
 
+// fqLockedActions are a locked chapter's buttons: sign in (to Fanqie, or to
+// the reader plugin the book comes from), sources, reload.
+func (a *app) fqLockedActions(c *ui.Context, rd *fqReaderState, rp fqReaderPalette, isPaid bool) {
+	plugin := a.pluginOfSource(rd.sourceID)
+	if plugin != nil {
+		if !plugin.authInfo.SignedIn && fqReaderPrimaryBtn(c.Key("fq-rd-lock-plogin"), rp, iconUser, "登录").HandleInput(fqShieldPointer).Clicked() {
+			a.pluginOpenAuth(plugin)
+		}
+	} else if fqReaderPrimaryBtn(c.Key("fq-rd-lock-login"), rp, iconUser, "登录网页账号").HandleInput(fqShieldPointer).Clicked() {
+		a.fqOpenAuthDialog()
+	}
+	if !isPaid && plugin == nil {
+		if fqReaderOutlineBtn(c.Key("fq-rd-lock-src"), rp, iconLayers, "配置外部解析 / 书源").HandleInput(fqShieldPointer).Clicked() {
+			a.fqOpenSourcesDialog()
+		}
+	}
+	if fqReaderOutlineBtn(c.Key("fq-rd-lock-reload"), rp, nil, "重新加载").HandleInput(fqShieldPointer).Clicked() {
+		a.fqOpenChapterAt(rd.sourceID, rd.bookID, rd.itemID, rd.order, -1, false, true)
+	}
+}
+
+func (a *app) fqReaderLockedCard(c *ui.Context, rd *fqReaderState, rp fqReaderPalette, ch *fq.ChapterContent) {
+	title, body, isPaid := a.fqLockedCopy(rd, ch)
 	ui.Column(c.Key("fq-rd-locked")).Margin(6, 0, 20, 0).AlignItems(ui.Stretch).Children(func() {
 		if len(rd.trimmedParas) > 0 {
 			ui.Box(c).Height(32).Margin(-32, 0, 0, 0).
@@ -2607,17 +2765,7 @@ func (a *app) fqReaderLockedCard(c *ui.Context, rd *fqReaderState, rp fqReaderPa
 			ui.Text(c, tl(title)).FontSize(15).FontWeight(700).TextColor(rp.strong)
 			ui.Text(c, tl(body)).FontSize(13).LineHeight(1.55).TextColor(rp.muted).TextAlign(ui.Center).MaxWidth(440)
 			ui.Row(c).Margin(4, 0, 0, 0).Gap(10).Justify(ui.Center).AlignItems(ui.Center).Wrap().Children(func() {
-				if fqReaderPrimaryBtn(c.Key("fq-rd-lock-login"), rp, iconUser, "登录网页账号").HandleInput(fqShieldPointer).Clicked() {
-					a.fqOpenAuthDialog()
-				}
-				if !isPaid {
-					if fqReaderOutlineBtn(c.Key("fq-rd-lock-src"), rp, iconLayers, "配置外部解析 / 书源").HandleInput(fqShieldPointer).Clicked() {
-						a.fqOpenSourcesDialog()
-					}
-				}
-				if fqReaderOutlineBtn(c.Key("fq-rd-lock-reload"), rp, nil, "重新加载").HandleInput(fqShieldPointer).Clicked() {
-					a.fqOpenChapterAt(rd.sourceID, rd.bookID, rd.itemID, rd.order, -1, false, true)
-				}
+				a.fqLockedActions(c, rd, rp, isPaid)
 			})
 		})
 	})
@@ -2859,8 +3007,9 @@ func (a *app) fqReaderTypoPopover(c *ui.Context, rd *fqReaderState, rp fqReaderP
 	curTheme := a.fqPaperThemeValue()
 	curMode := a.fqPageModeValue()
 
-	ui.Column(c.Key("fq-rd-typo-pop")).Absolute().Top(topBarHeight+6).Right(rightInset).Width(316).
-		Padding(16).Gap(14).Radius(14).ZIndex(50).
+	_, winH := a.fqRoom(c)
+	ui.Scroll(c.Key("fq-rd-typo-pop")).Absolute().Top(topBarHeight+6).Right(rightInset).Width(316).
+		MaxHeight(max(120, winH-topBarHeight-16)).Padding(16).Gap(10).Radius(14).ZIndex(50).
 		Background(rp.popover).Border(1, rp.hairline).Shadow(0, 14, 34, -8, rp.shadow).Children(func() {
 		// Header
 		ui.Row(c).AlignItems(ui.Center).Children(func() {
@@ -2875,6 +3024,8 @@ func (a *app) fqReaderTypoPopover(c *ui.Context, rd *fqReaderState, rp fqReaderP
 				ui.Text(c, tl("恢复默认")).FontSize(11.5).TextColor(rp.muted).SingleLine()
 			})
 			if reset.Clicked() {
+				a.fqReaderFont, a.fqPageAnimation = "", ""
+				a.fqPaperTheme = fqDefaultPaperTheme
 				a.fqFontSize = fqDefaultFontSize
 				a.fqLineHeightPct = fqDefaultLineHeightPct
 				a.fqPageWidth = fqDefaultPageWidth
@@ -2884,6 +3035,33 @@ func (a *app) fqReaderTypoPopover(c *ui.Context, rd *fqReaderState, rp fqReaderP
 				a.fqSetSpineStyle(fqDefaultSpineStyle)
 			}
 		})
+
+		choose := func(key, title, current string, choices []fqChoice, pick func(string)) {
+			ui.Row(c.Key("fq-rd-" + key)).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, tl(title)).FontSize(12.5).TextColor(rp.text)
+				ui.Spacer(c)
+				ui.Row(c).Padding(2).Gap(2).Radius(9).Background(rp.chrome).Border(1, rp.hairline).Children(func() {
+					for _, option := range choices {
+						active := current == option.value
+						b := ui.ButtonBase(c.Key(key + ":" + option.value)).Height(26).PaddingX(onOff[float32](uiEnglish.Load(), 7, 9)).Radius(7).Center().
+							FocusRing(false).AccessSelected(active).Label(tl(option.label))
+						if active {
+							b.Background(rp.accent)
+						} else if b.Hovered() {
+							b.Background(rp.hover)
+						}
+						b.Children(func() {
+							ui.Text(c, tl(option.label)).FontSize(11.5).FontWeight(onOff(active, 600, 500)).
+								TextColor(onOff(active, white, rp.muted)).SingleLine()
+						})
+						if b.Clicked() && !active {
+							pick(option.value)
+						}
+					}
+				})
+			})
+		}
+		choose("font", "正文字体", a.fqReaderFont, fqReaderFonts, func(v string) { a.fqReaderFont = v })
 
 		// Font size stepper (13..32)
 		fqReaderStepperRow(c, rp, "font", "字号", fmt.Sprintf("%dpx", fontSize),
@@ -2977,85 +3155,13 @@ func (a *app) fqReaderTypoPopover(c *ui.Context, rd *fqReaderState, rp fqReaderP
 			})
 		})
 
-		segPadX := onOff[float32](uiEnglish.Load(), 8, 11)
-		ui.Row(c).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, tl("翻页模式")).FontSize(12.5).TextColor(rp.text)
-			ui.Spacer(c)
-			ui.Row(c.Key("fq-rd-mode-seg")).Padding(2).Gap(2).Radius(9).Background(rp.chrome).
-				Border(1, rp.hairline).Children(func() {
-				for _, m := range fqPageModes {
-					active := curMode == m.value
-					b := ui.ButtonBase(c.Key("fq-rd-mode:" + m.value)).Height(26).PaddingX(segPadX).Radius(7).Center().
-						FocusRing(false).AccessSelected(active).Label(tl(m.label))
-					if active {
-						b.Background(rp.accent)
-					} else if b.Hovered() {
-						b.Background(rp.hover)
-					}
-					b.Children(func() {
-						ui.Text(c, tl(m.label)).FontSize(11.5).FontWeight(onOff(active, 600, 500)).
-							TextColor(onOff(active, white, rp.muted)).SingleLine()
-					})
-					if b.Clicked() {
-						a.fqReaderSetPageMode(m.value)
-					}
-				}
-			})
-		})
-
+		choose("mode", "翻页模式", curMode, fqPageModes, a.fqReaderSetPageMode)
 		if curMode == fqPageModeDouble {
-			curSpine := a.fqSpineStyleValue()
-			ui.Row(c.Key("fq-rd-spine-row")).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, tl("双页书脊中缝")).FontSize(12.5).TextColor(rp.text)
-				ui.Spacer(c)
-				ui.Row(c.Key("fq-rd-spine-seg")).Padding(2).Gap(2).Radius(9).Background(rp.chrome).
-					Border(1, rp.hairline).Children(func() {
-					for _, sp := range fqSpineStyles {
-						active := curSpine == sp.value
-						b := ui.ButtonBase(c.Key("fq-rd-spine:" + sp.value)).Height(26).PaddingX(segPadX).Radius(7).Center().
-							FocusRing(false).AccessSelected(active).Label(tl(sp.label))
-						if active {
-							b.Background(rp.accent)
-						} else if b.Hovered() {
-							b.Background(rp.hover)
-						}
-						b.Children(func() {
-							ui.Text(c, tl(sp.label)).FontSize(11.5).FontWeight(onOff(active, 600, 500)).
-								TextColor(onOff(active, white, rp.muted)).SingleLine()
-						})
-						if b.Clicked() {
-							a.fqSetSpineStyle(sp.value)
-						}
-					}
-				})
-			})
+			choose("spine", "双页书脊中缝", a.fqSpineStyleValue(), fqSpineStyles, a.fqSetSpineStyle)
 		}
 		if isFQPagedMode(curMode) {
-			curTapTurn := a.fqTapTurnValue()
-			ui.Row(c.Key("fq-rd-tapturn-row")).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, tl("点击翻页")).FontSize(12.5).TextColor(rp.text)
-				ui.Spacer(c)
-				ui.Row(c.Key("fq-rd-tapturn-seg")).Padding(2).Gap(2).Radius(9).Background(rp.chrome).
-					Border(1, rp.hairline).Children(func() {
-					for _, tm := range fqTapTurnModes {
-						active := curTapTurn == tm.value
-						b := ui.ButtonBase(c.Key("fq-rd-tapturn:" + tm.value)).Height(26).PaddingX(segPadX).Radius(7).Center().
-							FocusRing(false).AccessSelected(active).Label(tl(tm.label))
-						if active {
-							b.Background(rp.accent)
-						} else if b.Hovered() {
-							b.Background(rp.hover)
-						}
-						b.Children(func() {
-							ui.Text(c, tl(tm.label)).FontSize(11.5).FontWeight(onOff(active, 600, 500)).
-								TextColor(onOff(active, white, rp.muted)).SingleLine()
-						})
-						if b.Clicked() {
-							a.fqSetTapTurn(tm.value)
-						}
-					}
-				})
-			})
+			choose("animation", "翻页动画", a.fqPageAnimation, fqPageAnimations, func(v string) { a.fqPageAnimation = v })
+			choose("tapturn", "点击翻页", a.fqTapTurnValue(), fqTapTurnModes, a.fqSetTapTurn)
 		}
 		a.fqReaderCloudAutoSyncRow(c, a.fq, rp)
 	})
@@ -3812,4 +3918,61 @@ func (f *fqApp) fqReaderInputFocused(c *ui.Context) bool {
 	}
 	return (f.reader.searchOpen && c.Focused(f.reader.searchBox)) ||
 		(f.reader.bookmarksOpen && c.Focused(f.reader.bmNoteBox))
+}
+
+// fqReaderImageSize is the box a chapter picture takes: the text width, or
+// narrower so it is no taller than maxH. A picture whose shape the source
+// does not say is laid out 4:3.
+func fqReaderImageSize(im fq.ChapterImage, textW, maxH float32) (w, h float32) {
+	ratio := float32(im.Ratio)
+	if ratio <= 0 {
+		ratio = 0.75
+	}
+	w = max(1, textW)
+	h = w * ratio
+	if maxH > 0 && h > maxH {
+		h = maxH
+		w = h / ratio
+	}
+	return w, h
+}
+
+// fqReaderImage draws a chapter picture, centred in its paragraph.
+func (a *app) fqReaderImage(c *ui.Context, f *fqApp, rp fqReaderPalette, im fq.ChapterImage, w, h float32) {
+	ui.Row(c).Justify(ui.Center).Children(func() {
+		box := ui.Box(c).Width(w).Height(h).Radius(4).Clip()
+		bmp := f.img.getSized(im.URL, photoEdge)
+		if bmp == nil {
+			box.Background(rp.hairline)
+			return
+		}
+		box.Children(func() { ui.Image(c, bmp).Fill().Fit(ui.Contain) })
+	})
+}
+
+// fqInlineMark stands for a picture inside a paragraph's text (U+FFFC,
+// OBJECT REPLACEMENT CHARACTER): a rare character the book has no glyph for.
+const fqInlineMark = "\uFFFC"
+
+// fqReaderInlinePictures draws a paragraph's inline pictures, a character
+// high, over the ideographic spaces standing for them at byte offsets at of
+// shown, which is laid out in font at width w as the text drawn after it.
+func (a *app) fqReaderInlinePictures(c *ui.Context, f *fqApp, shown string, at []int, pics []fq.ChapterImage, font ui.Font, w float32) {
+	if w <= 0 {
+		return
+	}
+	lt := ui.ShapeText(shown, font, w)
+	for k, off := range at {
+		if k >= len(pics) || off < 0 || off > len(shown) {
+			break
+		}
+		r := lt.CaretAt(ui.TextCaretPosition{Index: len(utf16.Encode([]rune(shown[:off]))), Affinity: ui.TextDownstream})
+		// A character wide; as tall as the picture's shape makes it there,
+		// which for a glyph drawn taller than wide is a little over a character.
+		h := font.Size * min(max(float32(pics[k].Ratio), 1), 1.3)
+		box := ui.Box(c).Absolute().Left(r.X).Top(r.Y+(r.H-h)/2).Size(font.Size, h).PassThrough()
+		if bmp := f.img.getSized(pics[k].URL, 160); bmp != nil {
+			box.Children(func() { ui.Image(c, bmp).Fill().Fit(ui.Contain) })
+		}
+	}
 }

@@ -15,6 +15,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.unit.DpSize
@@ -218,10 +219,17 @@ class TouchShortVideoScaleUiTest {
         composeRule.runOnIdle {
             pb.prepareEpisodeSwitch()
             pb.onVideoSize(VideoSize(1920, 1080))
-            pb.applyOpenedState(first.copy(sessionId = "next", currentEpisodeIndex = 1), request)
+            pb.applyOpenedState(first.copy(sessionId = "next", currentEpisodeIndex = 1), request.copy(episodeIndex = 1))
         }
         expect(ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT)
         composeRule.runOnIdle { pb.onVideoSize(VideoSize(1920, 1080)) }
+        expect(ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT)
+        val other = first.copy(sessionId = "other", id = "hg-scale-2")
+        composeRule.runOnIdle {
+            pb.prepareSwitch(MediaCard(other.source, other.id))
+            pb.applyOpenedState(other, request.copy(id = other.id))
+            pb.onVideoSize(VideoSize(1920, 1080))
+        }
         expect(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE)
         composeRule.runOnIdle {
             pb.applyOpenedState(first.copy(sessionId = "vertical"), request)
@@ -234,6 +242,9 @@ class TouchShortVideoScaleUiTest {
             pb.applyOpenedState(bili, PlayRequest(bili.source, bili.id))
             pb.onVideoSize(VideoSize(1920, 1080))
         }
+        // The phone long player opens in portrait; only its fullscreen button turns the phone.
+        expect(original)
+        composeRule.runOnIdle { pb.manualLandscape = true }
         expect(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE)
         composeRule.runOnIdle { vm.intent(UiIntent.ClosePlayer) }
         expect(original)
@@ -306,7 +317,7 @@ class TouchShortVideoScaleUiTest {
 
         val expectedOrder = listOf(
             VideoScaleMode.FIT_TOP to AspectRatioFrameLayout.RESIZE_MODE_FIT,
-            VideoScaleMode.CROP_ZOOM to AspectRatioFrameLayout.RESIZE_MODE_ZOOM,
+            VideoScaleMode.CROP_ZOOM to AspectRatioFrameLayout.RESIZE_MODE_FILL,
             VideoScaleMode.STRETCH_FILL to AspectRatioFrameLayout.RESIZE_MODE_FILL,
             VideoScaleMode.FIT_CENTER to AspectRatioFrameLayout.RESIZE_MODE_FIT,
         )
@@ -315,7 +326,7 @@ class TouchShortVideoScaleUiTest {
             val boundsByMode = LinkedHashMap<VideoScaleMode, PlayerBounds>()
             for ((targetMode, expectedResize) in expectedOrder) {
                 val beforeSaves = savedSettings.size
-                composeRule.onNodeWithText("倍速 1.0× · ${vm.settings.shortVideoScale.label}").performClick()
+                composeRule.onNodeWithContentDescription("分享和更多").performClick()
                 composeRule.waitForIdle()
                 assertEquals("$orientationLabel: options panel should open", ShortPhase.OPTIONS, (vm.remote as? RemoteState.ShortFeed)?.phase)
                 composeRule.onNodeWithText("画面缩放").assertExists()
@@ -387,6 +398,8 @@ class TouchShortVideoScaleUiTest {
         for (expected in cycleTargets) {
             val beforeSaves = savedSettings.size
             composeRule.onNodeWithText("短视频画面缩放").performClick()
+            // Touch settings pick from an option sheet.
+            composeRule.onNodeWithText(expected.label).performClick()
             composeRule.waitUntil(timeoutMillis = 5_000) {
                 ShadowLooper.idleMainLooper()
                 savedSettings.size > beforeSaves
