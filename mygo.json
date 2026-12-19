@@ -1,7 +1,7 @@
 {
   "name": "MyDouyin",
   "identifier": "dev.margbug.mydouyin",
-  "version": "0.3.24",
+  "version": "0.3.25",
   "out": "build.noindex",
   "macos": {
     "minimumSystemVersion": "13.0"
@@ -9,15 +9,5 @@
   "resourcesExclude": [
     "*.svg",
     "icon.png"
-  ],
-  "updates": {
-    "publicKey": "B7L0fiMl3NgA3GUVbRP8BQpLcQ2dQRgQYgwPjEd2164=",
-    "url": "https://dl.imclawd.tech/mydouyin",
-    "s3": {
-      "bucket": "almago-releases",
-      "prefix": "mydouyin",
-      "endpoint": "https://f89ce9ab40a8617053dbcbb255991ea3.r2.cloudflarestorage.com"
-    },
-    "deltas": 1
-  }
+  ]
 }
